@@ -741,6 +741,14 @@ class _HFShardUploader:
         self.uploaded_files: List[str] = []
 
         if upload_fn is None:
+            os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+            os.environ["HF_XET_DISABLE_PROGRESS_BARS"] = "1"
+            try:
+                from huggingface_hub.utils import disable_progress_bars
+
+                disable_progress_bars()
+            except Exception:
+                pass
             from huggingface_hub import HfApi
 
             self._api = HfApi()
@@ -786,7 +794,6 @@ class _HFShardUploader:
                     rel_path = os.path.basename(local_path)
                 self._upload_with_retry(local_path, rel_path)
                 self.uploaded_files.append(rel_path)
-                print(f"[Gate 1 HF Upload] Uploaded `{rel_path}` -> {self.repo_id}", flush=True)
                 if allow_delete and self.delete_after_upload and os.path.exists(local_path):
                     os.remove(local_path)
             except BaseException as exc:
@@ -823,7 +830,11 @@ class _HFShardUploader:
                     rel_path = os.path.basename(fpath)
                 self._upload_with_retry(fpath, rel_path)
                 self.uploaded_files.append(rel_path)
-                print(f"[Gate 1 HF Upload] Uploaded `{rel_path}` -> {self.repo_id}", flush=True)
+        if self.uploaded_files:
+            print(
+                f"[Gate 1 HF Upload] Uploaded {len(self.uploaded_files)} file(s) -> {self.repo_id}",
+                flush=True,
+            )
 
 
 class _TarAndManifestWriter:
@@ -1057,7 +1068,7 @@ def filter_and_prepare_records(
     max_duration_sec: float = 25.0,
     max_hours: Optional[float] = None,
     write_tar_shards: bool = False,
-    shard_size_mb: int = 512,
+    shard_size_mb: int = 1024,
     frame_rate_hz: float = 12.5,
     log_every: int = 1000,
     num_workers: Optional[int] = None,
@@ -1566,7 +1577,7 @@ def main() -> None:
     parser.add_argument("--max_hours", type=float, default=None, help="Cap exported hours (e.g., 50 for Gate 3)")
     parser.add_argument("--max_samples", type=int, default=None)
     parser.add_argument("--write_tar_shards", action="store_true")
-    parser.add_argument("--shard_size_mb", type=int, default=512)
+    parser.add_argument("--shard_size_mb", type=int, default=1024)
     parser.add_argument(
         "--num_workers",
         type=int,
