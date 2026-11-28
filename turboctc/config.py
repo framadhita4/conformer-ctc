@@ -46,9 +46,9 @@ class TurboCTCConfig:
         vocab_size: int = 2048,
         dropout: float = 0.1,
     ) -> "TurboCTCConfig":
-        """~74.8M param monolingual Indonesian Conformer-CTC config (12L, D=512, 8x64)."""
+        """~86.9M param monolingual Indonesian Conformer-CTC config (14L, D=512, 8x64)."""
         return cls(
-            num_layers=12,
+            num_layers=14,
             hidden_dim=512,
             num_heads=8,
             head_dim=64,
@@ -57,7 +57,7 @@ class TurboCTCConfig:
             conv_expansion_factor=2,
             attention_block_size=128,
             subsampling_layers=(0, 1),
-            intermediate_layer_idx=5,
+            intermediate_layer_idx=6,
             vocab_size=vocab_size,
             blank_id=0,
             intermediate_ctc_weight=0.2,

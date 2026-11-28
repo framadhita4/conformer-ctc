@@ -40,7 +40,7 @@ Format setiap baris `manifest.jsonl`:
 # Stage 1: Base model training (16-layer 470M, AdamW + OneCycleLR)
 python -m turboctc.train_stage1_base
 
-# Stage 1 Indonesian ~75M (12L x 512D, vocab=2048) — 4-Stage Gatekeeping Workflow (Kaggle):
+# Stage 1 Indonesian ~87M (14L x 512D, vocab=2048) — 4-Stage Gatekeeping Workflow (Kaggle):
 # Gate 1 (CPU): Prepare & filter GigaSpeech 2 Indonesian + train SentencePiece BPE (blank_id=0)
 python -m turboctc.prepare_gigaspeech2 --source hf --split train --output_dir data/gs2_id --train_tokenizer --vocab_size 2048 --write_tar_shards
 

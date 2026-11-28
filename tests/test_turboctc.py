@@ -202,15 +202,15 @@ class TestTurboCTC(unittest.TestCase):
 
     def test_indonesian_70m_config_and_text_utils(self):
         cfg = TurboCTCConfig.indonesian_70m(vocab_size=2048)
-        self.assertEqual(cfg.num_layers, 12)
+        self.assertEqual(cfg.num_layers, 14)
         self.assertEqual(cfg.hidden_dim, 512)
         self.assertEqual(cfg.num_heads, 8)
         self.assertEqual(cfg.head_dim, 64)
-        self.assertEqual(cfg.intermediate_layer_idx, 5)
+        self.assertEqual(cfg.intermediate_layer_idx, 6)
         model = GraniteTurboCTC(cfg)
         n_params = sum(p.numel() for p in model.parameters())
-        self.assertGreater(n_params, 65_000_000)
-        self.assertLess(n_params, 80_000_000)
+        self.assertGreater(n_params, 80_000_000)
+        self.assertLess(n_params, 95_000_000)
 
         norm = normalize_indonesian_text("Halo [MUSIC] Dunia! <UNK> Apa-kabar?")
         self.assertEqual(norm, "halo dunia apa kabar")
