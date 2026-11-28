@@ -1,0 +1,388 @@
+"""Unit and integration tests for Granite 5.0 TurboCTC PyTorch implementation."""
+
+import io
+import json
+import os
+import tarfile
+import tempfile
+import unittest
+import wave
+
+import numpy as np
+import torch
+from torch.optim import AdamW
+
+from turboctc.config import BaseTrainConfig, DistillTrainConfig, RobustTrainConfig, TurboCTCConfig
+from turboctc.data import BucketedDurationBatchSampler, WebDatasetTarStreamDataset, collate_ctc_batch
+from turboctc.features import AcousticFrontend, SpecAugment
+from turboctc.model import ChunkedBlockSelfAttention, GraniteTurboCTC
+from turboctc.optim import (
+    build_optimizer_and_scheduler,
+    partition_parameters_for_adamw,
+)
+from turboctc.text import compute_cer_wer_breakdown, is_ctc_length_valid, normalize_indonesian_text
+from turboctc.train_stage1_base import evaluate_validation, train_stage1
+from turboctc.train_stage2_distill import train_stage2
+from turboctc.train_stage3_robust import interpolate_state_dicts, train_stage3
+
+
+class TestTurboCTC(unittest.TestCase):
+    def test_architecture_subsampling_and_zero_init(self):
+        cfg = TurboCTCConfig(
+            hidden_dim=128,
+            num_layers=6,
+            num_heads=4,
+            head_dim=32,
+            intermediate_layer_idx=2,
+            vocab_size=256,
+            attention_block_size=16,
+        )
+        model = GraniteTurboCTC(cfg)
+
+        # Verify Section 3.1 zero-initialization
+        self.assertTrue(torch.all(model.output_proj.bias == 0.0))
+        self.assertTrue(torch.all(model.inter_proj.weight == 0.0))
+        self.assertTrue(torch.all(model.inter_proj.bias == 0.0))
+
+        # Verify 2x frame stack + 4x Conformer subsampling (50Hz -> 12.5Hz)
+        frontend = AcousticFrontend(
+            sample_rate=cfg.sample_rate,
+            n_mels=cfg.n_mels,
+            n_fft=cfg.n_fft,
+            win_length=cfg.win_length,
+            hop_length=cfg.hop_length,
+            frame_stack=cfg.frame_stack,
+        )
+        wavs = torch.randn(2, 16000 * 2)  # 2 seconds -> ~200 frames @100Hz -> 100 @50Hz -> 25 @12.5Hz
+        wav_lens = torch.tensor([16000, 32000])
+        feats, feat_lens = frontend(wavs, wav_lens)
+        self.assertEqual(feats.shape[-1], 320)
+
+        out = model(feats, feature_lengths=feat_lens)
+        self.assertEqual(out["logits"].shape[-1], cfg.vocab_size)
+        self.assertEqual(out["inter_logits"].shape, out["logits"].shape)
+        self.assertTrue((out["output_lengths"] < feat_lens).all())
+
+        # Greedy decoding runs cleanly
+        decoded = model.greedy_decode(feats, feature_lengths=feat_lens)
+        self.assertEqual(len(decoded), 2)
+
+    def test_padding_invariance_in_chunked_attention(self):
+        cfg = TurboCTCConfig(
+            hidden_dim=64,
+            num_layers=4,
+            num_heads=2,
+            head_dim=32,
+            intermediate_layer_idx=1,
+            vocab_size=128,
+            attention_block_size=16,
+            block_dropout=0.0,
+            ffn_hidden_dropout=0.0,
+            output_dropout=0.0,
+        )
+        model = GraniteTurboCTC(cfg).eval()
+        x_short = torch.randn(1, 20, 320)
+        len_short = torch.tensor([20])
+
+        x_padded = torch.cat([x_short, torch.randn(1, 30, 320)], dim=1)
+        with torch.no_grad():
+            out_short = model(x_short, len_short)["logits"]
+            out_padded = model(x_padded, len_short)["logits"]
+
+        valid_t = int(model(x_short, len_short)["output_lengths"].item())
+        self.assertTrue(torch.allclose(out_short[:, :valid_t], out_padded[:, :valid_t], atol=1e-4))
+
+    def test_flash_chunked_attention_mixed_blocks_and_backward(self):
+        attn = ChunkedBlockSelfAttention(
+            hidden_dim=64, num_heads=2, head_dim=32, block_size=8, dropout=0.0
+        )
+        # Batch with full blocks, partial block, and completely padded trailing blocks
+        x = torch.randn(2, 20, 64, requires_grad=True)
+        lengths = torch.tensor([16, 11])
+        out = attn(x, lengths=lengths)
+        self.assertEqual(out.shape, x.shape)
+        # Padded positions must remain zero
+        self.assertTrue(torch.all(out[0, 16:] == 0.0))
+        self.assertTrue(torch.all(out[1, 11:] == 0.0))
+        out.sum().backward()
+        self.assertIsNotNone(x.grad)
+        self.assertFalse(torch.isnan(x.grad).any())
+
+    def test_optimizer_partition_and_onecycle_momentum(self):
+        cfg = TurboCTCConfig(
+            hidden_dim=64, num_layers=4, num_heads=2, head_dim=32, intermediate_layer_idx=1, vocab_size=128
+        )
+        model = GraniteTurboCTC(cfg)
+        groups = partition_parameters_for_adamw(model)
+        self.assertGreater(len(groups["decay"]), 0)
+        self.assertGreater(len(groups["no_decay"]), 0)
+        self.assertEqual(
+            len(groups["decay"]) + len(groups["no_decay"]),
+            sum(1 for p in model.parameters() if p.requires_grad),
+        )
+
+        optimizer, scheduler = build_optimizer_and_scheduler(
+            model, warmup_steps=2, anneal_steps=4
+        )
+        self.assertIsInstance(optimizer, AdamW)
+        optimizer.step()
+        scheduler.step()
+
+    def test_spec_augment_identical_static_delta_mask(self):
+        sa = SpecAugment(freq_mask_skip_prob=0.0)
+        sa.train()
+        static = torch.ones(2, 100, 80)
+        delta = torch.ones(2, 100, 80) * 2.0
+        s_out, d_out = sa(static, delta, torch.tensor([100, 80]))
+        self.assertTrue(torch.allclose(s_out * 2.0, d_out))
+
+    def test_all_three_training_stages_smoke(self):
+        model_cfg = TurboCTCConfig(
+            hidden_dim=64,
+            num_layers=4,
+            num_heads=2,
+            head_dim=32,
+            intermediate_layer_idx=1,
+            vocab_size=128,
+            attention_block_size=16,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s1_ckpt = train_stage1(
+                model_cfg=model_cfg,
+                train_cfg=BaseTrainConfig(
+                    manifest_path=None,
+                    output_dir=os.path.join(tmpdir, "s1"),
+                    total_steps=2,
+                    use_amp=False,
+                    device="cpu",
+                    smoke_test=True,
+                ),
+            )
+            self.assertTrue(os.path.exists(s1_ckpt))
+
+            s2_ckpt = train_stage2(
+                model_cfg=model_cfg,
+                distill_cfg=DistillTrainConfig(
+                    stage1_ckpt=s1_ckpt,
+                    manifest_path=None,
+                    output_dir=os.path.join(tmpdir, "s2"),
+                    steps_per_epoch=2,
+                    use_amp=False,
+                    device="cpu",
+                    smoke_test=True,
+                    decoder_layers=2,
+                    decoder_dim=64,
+                    decoder_heads=2,
+                    teacher_vocab_size=256,
+                    epochs=1,
+                ),
+            )
+            self.assertTrue(os.path.exists(s2_ckpt))
+
+            s3_ckpt = train_stage3(
+                model_cfg=model_cfg,
+                robust_cfg=RobustTrainConfig(
+                    stage2_ckpt=s2_ckpt,
+                    manifest_path=None,
+                    output_dir=os.path.join(tmpdir, "s3"),
+                    total_steps=2,
+                    use_amp=False,
+                    device="cpu",
+                    smoke_test=True,
+                    epochs=1,
+                ),
+            )
+            self.assertTrue(os.path.exists(s3_ckpt))
+
+    def test_parameter_interpolation(self):
+        t0 = {"w": torch.zeros(4, 4)}
+        tr = {"w": torch.ones(4, 4)}
+        ti = interpolate_state_dicts(t0, tr, gamma=0.4)
+        self.assertTrue(torch.allclose(ti["w"], torch.full((4, 4), 0.4)))
+
+    def test_indonesian_70m_config_and_text_utils(self):
+        cfg = TurboCTCConfig.indonesian_70m(vocab_size=2048)
+        self.assertEqual(cfg.num_layers, 12)
+        self.assertEqual(cfg.hidden_dim, 512)
+        self.assertEqual(cfg.num_heads, 8)
+        self.assertEqual(cfg.head_dim, 64)
+        self.assertEqual(cfg.intermediate_layer_idx, 5)
+        model = GraniteTurboCTC(cfg)
+        n_params = sum(p.numel() for p in model.parameters())
+        self.assertGreater(n_params, 65_000_000)
+        self.assertLess(n_params, 80_000_000)
+
+        norm = normalize_indonesian_text("Halo [MUSIC] Dunia! <UNK> Apa-kabar?")
+        self.assertEqual(norm, "halo dunia apa kabar")
+
+        # 1.0s -> floor(12.5) = 12 frames; 10 tokens + 2 adjacent repeats = 12 >= 12 (invalid)
+        self.assertFalse(is_ctc_length_valid(1.0, [1, 1, 2, 2, 3, 4, 5, 6, 7, 8]))
+        self.assertTrue(is_ctc_length_valid(1.0, [1, 2, 3, 4, 5]))
+
+        metrics = compute_cer_wer_breakdown(["saya mau makan"], ["saya mau minum"])
+        self.assertAlmostEqual(metrics["wer"], 1.0 / 3.0, places=5)
+        self.assertAlmostEqual(metrics["wer_sub"], 1.0 / 3.0, places=5)
+        self.assertEqual(metrics["wer_del"], 0.0)
+        self.assertEqual(metrics["wer_ins"], 0.0)
+
+    def test_moderate_specaugment_and_bucketed_sampler(self):
+        sa = SpecAugment(
+            freq_mask_max=27,
+            freq_mask_num_choices=(2,),
+            freq_mask_skip_prob=0.0,
+            time_mask_max=100,
+            time_mask_width_ratio=0.05,
+            time_mask_num_range=(2, 5),
+        )
+        sa.train()
+        static = torch.ones(2, 200, 80)
+        delta = torch.ones(2, 200, 80) * 3.0
+        s_out, d_out = sa(static, delta, torch.tensor([200, 160]))
+        self.assertTrue(torch.allclose(s_out * 3.0, d_out))
+
+        from turboctc.data import UtteranceRecord
+
+        records = [
+            UtteranceRecord(audio_path=None, duration_sec=d, dataset_name="id", token_ids=[1, 2, 3])
+            for d in [1.0, 10.0, 1.2, 9.8, 1.1, 10.2]
+        ]
+        sampler = BucketedDurationBatchSampler(records, max_batch_duration_sec=15.0, shuffle=False)
+        batches = list(sampler)
+        # Short clips (~1s) and long clips (~10s) should be separated into distinct batches
+        self.assertGreaterEqual(len(batches), 2)
+        for batch in batches:
+            durs = [records[i].duration_sec for i in batch]
+            self.assertLessEqual(max(durs) - min(durs), 2.0)
+
+    def test_stage1_overfit_gate_and_checkpoint_resume(self):
+        model_cfg = TurboCTCConfig(
+            hidden_dim=64,
+            num_layers=4,
+            num_heads=2,
+            head_dim=32,
+            intermediate_layer_idx=1,
+            vocab_size=64,
+            attention_block_size=16,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            overfit_cfg = BaseTrainConfig.indonesian_overfit(
+                output_dir=os.path.join(tmpdir, "gate2"),
+                total_steps=3,
+                overfit_steps=3,
+                overfit_batch_size=4,
+                use_amp=False,
+                device="cpu",
+                smoke_test=True,
+                num_workers=0,
+                log_every_steps=1,
+            )
+            ckpt1 = train_stage1(model_cfg=model_cfg, train_cfg=overfit_cfg)
+            self.assertTrue(os.path.exists(ckpt1))
+            self.assertTrue(os.path.exists(os.path.join(overfit_cfg.output_dir, "metrics.jsonl")))
+
+            # Test mini run + checkpoint resume
+            mini_dir = os.path.join(tmpdir, "gate3")
+            mini_cfg = BaseTrainConfig.indonesian_mini_50h(
+                output_dir=mini_dir,
+                total_steps=2,
+                grad_accum_steps=1,
+                max_batch_duration_sec=10.0,
+                use_amp=False,
+                device="cpu",
+                smoke_test=True,
+                num_workers=0,
+                log_every_steps=1,
+                save_every_steps=2,
+            )
+            train_stage1(model_cfg=model_cfg, train_cfg=mini_cfg)
+            last_ckpt = torch.load(os.path.join(mini_dir, "last.pt"), map_location="cpu", weights_only=False)
+            self.assertEqual(last_ckpt["global_step"], 2)
+
+            resume_cfg = BaseTrainConfig.indonesian_mini_50h(
+                output_dir=mini_dir,
+                total_steps=4,
+                grad_accum_steps=1,
+                max_batch_duration_sec=10.0,
+                use_amp=False,
+                device="cpu",
+                smoke_test=True,
+                num_workers=0,
+                log_every_steps=1,
+                resume_from="auto",
+            )
+            train_stage1(model_cfg=model_cfg, train_cfg=resume_cfg)
+            resumed_ckpt = torch.load(os.path.join(mini_dir, "last.pt"), map_location="cpu", weights_only=False)
+            self.assertEqual(resumed_ckpt["global_step"], 4)
+
+    def test_tar_shard_streaming_and_eval_loop(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shard_path = os.path.join(tmpdir, "shard-000000.tar")
+            sr = 16000
+            samples = (np.sin(2 * np.pi * 220.0 * np.arange(sr) / sr) * 0.2 * 32767).astype(np.int16)
+            wav_buf = io.BytesIO()
+            with wave.open(wav_buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(samples.tobytes())
+            wav_bytes = wav_buf.getvalue()
+
+            with tarfile.open(shard_path, "w") as tf:
+                for idx in range(3):
+                    meta = json.dumps({"duration": 1.0, "text": f"halo {idx}", "token_ids": [2, 3, 4]}).encode("utf-8")
+                    for name, data in [(f"utt_{idx}.wav", wav_bytes), (f"utt_{idx}.json", meta)]:
+                        info = tarfile.TarInfo(name=name)
+                        info.size = len(data)
+                        tf.addfile(info, io.BytesIO(data))
+
+            # Verify streaming dataset produces valid collated batches
+            ds = WebDatasetTarStreamDataset(
+                shard_urls=shard_path,
+                max_batch_duration_sec=5.0,
+                min_duration_sec=0.5,
+                max_duration_sec=25.0,
+                shuffle_buffer_size=2,
+                bucket_pool_size=3,
+            )
+            batches = list(ds)
+            self.assertGreaterEqual(len(batches), 1)
+            self.assertIn("waveforms", batches[0])
+            self.assertIn("targets", batches[0])
+
+            cfg = TurboCTCConfig(
+                hidden_dim=64,
+                num_layers=4,
+                num_heads=2,
+                head_dim=32,
+                intermediate_layer_idx=1,
+                vocab_size=32,
+                attention_block_size=16,
+            )
+            model = GraniteTurboCTC(cfg)
+            frontend = AcousticFrontend(
+                sample_rate=cfg.sample_rate,
+                n_mels=cfg.n_mels,
+                n_fft=cfg.n_fft,
+                win_length=cfg.win_length,
+                hop_length=cfg.hop_length,
+                frame_stack=cfg.frame_stack,
+            )
+            eval_res = evaluate_validation(
+                raw_model=model,
+                frontend=frontend,
+                val_batches=batches,
+                device=torch.device("cpu"),
+                amp_enabled=False,
+                amp_dtype=torch.float32,
+                tokenizer=None,
+                num_fixed_samples=3,
+            )
+            self.assertIn("val_blank_ratio", eval_res)
+            self.assertIn("cer", eval_res)
+            self.assertIn("wer", eval_res)
+            self.assertIn("wer_sub", eval_res)
+            self.assertEqual(len(eval_res["fixed_samples"]), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

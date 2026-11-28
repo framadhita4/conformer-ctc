@@ -1,0 +1,339 @@
+"""Configuration dataclasses matching Table 1 and Section 3 of the Granite 5.0 TurboCTC paper."""
+
+from dataclasses import dataclass, field
+from typing import Optional, Tuple
+
+
+@dataclass
+class TurboCTCConfig:
+    """Architecture configuration for Granite 5.0 TurboCTC (~470M parameters)."""
+
+    # Acoustic front-end (Section 2 & Table 1)
+    sample_rate: int = 16000
+    n_mels: int = 80
+    n_fft: int = 400
+    win_length: int = 400  # 25 ms at 16 kHz
+    hop_length: int = 160  # 10 ms -> 100 Hz
+    frame_stack: int = 2   # 100 Hz -> 50 Hz; (80 logmels + 80 deltas) * 2 = 320
+    input_dim: int = 320
+
+    # Conformer backbone (Table 1)
+    num_layers: int = 16
+    hidden_dim: int = 1024
+    num_heads: int = 8
+    head_dim: int = 128
+    ff_mult: int = 4
+    conv_kernel_size: int = 7
+    conv_expansion_factor: int = 2
+    attention_block_size: int = 128
+    subsampling_layers: Tuple[int, ...] = (0, 1)  # First two Conformer blocks (stride=2 -> 12.5 Hz)
+
+    # Self-conditioning & CTC head (Section 2)
+    intermediate_layer_idx: int = 7  # 0-indexed 8th layer (middle layer)
+    vocab_size: int = 16384          # 16K BPE subword units (ID 0 reserved for CTC blank)
+    blank_id: int = 0
+    intermediate_ctc_weight: float = 0.2
+    final_ctc_weight: float = 0.8
+
+    # Dropout rates (Section 3.1)
+    block_dropout: float = 0.1
+    ffn_hidden_dropout: float = 0.1
+    output_dropout: float = 0.25
+
+    @classmethod
+    def indonesian_70m(
+        cls,
+        vocab_size: int = 2048,
+        dropout: float = 0.1,
+    ) -> "TurboCTCConfig":
+        """~74.8M param monolingual Indonesian Conformer-CTC config (12L, D=512, 8x64)."""
+        return cls(
+            num_layers=12,
+            hidden_dim=512,
+            num_heads=8,
+            head_dim=64,
+            ff_mult=4,
+            conv_kernel_size=7,
+            conv_expansion_factor=2,
+            attention_block_size=128,
+            subsampling_layers=(0, 1),
+            intermediate_layer_idx=5,
+            vocab_size=vocab_size,
+            blank_id=0,
+            intermediate_ctc_weight=0.2,
+            final_ctc_weight=0.8,
+            block_dropout=dropout,
+            ffn_hidden_dropout=dropout,
+            output_dropout=dropout,
+        )
+
+
+@dataclass
+class BaseTrainConfig:
+    """Stage 1: Base model CTC training configuration (Section 3.1)."""
+
+    # Paths & execution
+    manifest_path: Optional[str] = None
+    val_manifest_path: Optional[str] = None
+    shard_urls: Optional[str] = None
+    val_shard_urls: Optional[str] = None
+    tokenizer_path: Optional[str] = None
+    output_dir: str = "checkpoints/stage1"
+    total_steps: Optional[int] = None
+    use_amp: bool = True
+    amp_dtype: str = "auto"  # "auto" (bf16 on SM80+, fp16+GradScaler on T4/P100), "bf16", "fp16", "fp32"
+    device: Optional[str] = None
+    smoke_test: bool = False
+    mode: str = "full"  # "overfit", "mini", "full", "cooldown"
+    resume_from: Optional[str] = None  # None, "auto" (output_dir/last.pt), or explicit checkpoint path
+
+    # Data & batching
+    max_batch_duration_sec: float = 448.0
+    grad_accum_steps: int = 1
+    balance_alpha: float = 0.8
+    min_duration_sec: float = 0.5
+    max_duration_sec: float = 25.0
+    filter_ctc_invalid: bool = True
+    use_bucketed_sampler: bool = True
+    num_workers: int = 0
+    pin_memory: bool = True
+    shuffle_buffer_size: int = 1000
+
+    # Gate 2: Single-batch overfit settings
+    overfit_steps: int = 300
+    overfit_batch_size: int = 16
+
+    # Optimizer & OneCycleLR schedule (AdamW)
+    initial_lr: float = 5e-5
+    max_lr: float = 5e-4
+    final_lr: float = 1.5e-7
+    warmup_steps: int = 177_000
+    anneal_steps: int = 1_710_000
+    anneal_strategy: str = "linear"  # "linear" or "cos"
+    weight_decay: float = 0.01
+    grad_clip_norm: float = 10.0
+    adamw_betas: Tuple[float, float] = (0.9, 0.95)
+    adamw_eps: float = 1e-8
+
+    # SpecAugment (Section 3.1)
+    spec_augment_enabled: bool = True
+    freq_mask_max: int = 15
+    freq_mask_num_choices: Tuple[int, ...] = (1, 2)
+    freq_mask_skip_prob: float = 0.10
+    time_mask_max: int = 24
+    time_mask_max_ratio: float = 0.03125
+    time_mask_width_ratio: Optional[float] = None
+    time_mask_num_range: Optional[Tuple[int, int]] = None
+
+    # Waveform noise augmentation (Section 3.1)
+    noise_prob: float = 0.25
+    noise_snr_range: Tuple[float, float] = (-5.0, 20.0)
+
+    # Monitoring, evaluation, & Kaggle checkpoint survival
+    log_every_steps: int = 50
+    eval_every_steps: int = 500
+    save_every_steps: int = 1000
+    num_fixed_dev_samples: int = 3
+    use_tensorboard: bool = False
+    use_wandb: bool = False
+    wandb_project: str = "turboctc-id"
+    early_stop_patience: Optional[int] = None
+    abort_on_blank_collapse_step: Optional[int] = None
+
+    @classmethod
+    def indonesian_overfit(cls, **overrides) -> "BaseTrainConfig":
+        """Gate 2: Single-batch overfit test (dropout=0, SpecAugment off, 300 steps)."""
+        cfg = cls(
+            mode="overfit",
+            total_steps=300,
+            overfit_steps=300,
+            overfit_batch_size=16,
+            max_batch_duration_sec=160.0,
+            grad_accum_steps=1,
+            initial_lr=5e-5,
+            max_lr=5e-4,
+            final_lr=1e-6,
+            warmup_steps=30,
+            anneal_steps=270,
+            anneal_strategy="cos",
+            grad_clip_norm=5.0,
+            spec_augment_enabled=False,
+            noise_prob=0.0,
+            num_workers=2,
+            log_every_steps=25,
+            eval_every_steps=100,
+            save_every_steps=300,
+        )
+        for k, v in overrides.items():
+            setattr(cfg, k, v)
+        return cfg
+
+    @classmethod
+    def indonesian_mini_50h(cls, **overrides) -> "BaseTrainConfig":
+        """Gate 3: 50-hour validation mini-run on Kaggle T4 (moderate SpecAugment, cosine OneCycle)."""
+        cfg = cls(
+            mode="mini",
+            max_batch_duration_sec=150.0,
+            grad_accum_steps=3,
+            initial_lr=5e-5,
+            max_lr=5e-4,
+            final_lr=1e-6,
+            warmup_steps=500,
+            anneal_steps=9_500,
+            anneal_strategy="cos",
+            grad_clip_norm=5.0,
+            spec_augment_enabled=True,
+            freq_mask_max=27,
+            freq_mask_num_choices=(2,),
+            freq_mask_skip_prob=0.0,
+            time_mask_max=100,
+            time_mask_width_ratio=0.05,
+            time_mask_num_range=(2, 5),
+            noise_prob=0.15,
+            num_workers=2,
+            log_every_steps=100,
+            eval_every_steps=250,
+            save_every_steps=500,
+            abort_on_blank_collapse_step=2000,
+        )
+        for k, v in overrides.items():
+            setattr(cfg, k, v)
+        return cfg
+
+    @classmethod
+    def indonesian_full(cls, **overrides) -> "BaseTrainConfig":
+        """Gate 4: Full GigaSpeech2 Indonesian run with shard streaming & auto-checkpointing."""
+        cfg = cls(
+            mode="full",
+            max_batch_duration_sec=150.0,
+            grad_accum_steps=3,
+            initial_lr=5e-5,
+            max_lr=5e-4,
+            final_lr=1e-6,
+            warmup_steps=10_000,
+            anneal_steps=190_000,
+            anneal_strategy="cos",
+            grad_clip_norm=5.0,
+            spec_augment_enabled=True,
+            freq_mask_max=27,
+            freq_mask_num_choices=(2,),
+            freq_mask_skip_prob=0.0,
+            time_mask_max=100,
+            time_mask_width_ratio=0.05,
+            time_mask_num_range=(2, 5),
+            noise_prob=0.20,
+            num_workers=2,
+            log_every_steps=100,
+            eval_every_steps=500,
+            save_every_steps=1000,
+            resume_from="auto",
+            abort_on_blank_collapse_step=2000,
+        )
+        for k, v in overrides.items():
+            setattr(cfg, k, v)
+        return cfg
+
+    @classmethod
+    def indonesian_cooldown(cls, **overrides) -> "BaseTrainConfig":
+        """Optional Gate 4 final polish: cooldown on refined split with low LR & light SpecAugment."""
+        cfg = cls(
+            mode="cooldown",
+            max_batch_duration_sec=150.0,
+            grad_accum_steps=3,
+            initial_lr=1e-5,
+            max_lr=1e-5,
+            final_lr=1e-7,
+            warmup_steps=200,
+            anneal_steps=9_800,
+            anneal_strategy="linear",
+            grad_clip_norm=5.0,
+            spec_augment_enabled=True,
+            freq_mask_max=15,
+            freq_mask_num_choices=(1,),
+            freq_mask_skip_prob=0.25,
+            time_mask_max=40,
+            time_mask_width_ratio=0.025,
+            time_mask_num_range=(1, 2),
+            noise_prob=0.0,
+            num_workers=2,
+            log_every_steps=100,
+            eval_every_steps=500,
+            save_every_steps=1000,
+        )
+        for k, v in overrides.items():
+            setattr(cfg, k, v)
+        return cfg
+
+
+@dataclass
+class DistillTrainConfig:
+    """Stage 2: LLM knowledge distillation configuration (Section 3.2)."""
+
+    # Paths & execution
+    stage1_ckpt: Optional[str] = None
+    manifest_path: Optional[str] = None
+    output_dir: str = "checkpoints/stage2"
+    steps_per_epoch: Optional[int] = None
+    use_amp: bool = True
+    device: Optional[str] = None
+    smoke_test: bool = False
+
+    # Auxiliary 4-layer, 1024-hidden AED Transformer decoder (~75M params excl. frozen head)
+    decoder_layers: int = 4
+    decoder_dim: int = 1024
+    decoder_heads: int = 8
+    decoder_ff_mult: int = 4
+    decoder_dropout: float = 0.1
+    teacher_vocab_size: int = 100_000  # granite-4.1-8b-base 100K BPE output layer
+    top_k_tokens: int = 10
+
+    # Optimization (AdamW)
+    epochs: int = 5
+    encoder_max_lr: float = 1e-6
+    decoder_max_lr: float = 1e-3
+    min_lr: float = 1e-8
+    ctc_loss_weight: float = 0.3
+    distill_loss_weight: float = 0.7
+    weight_decay: float = 0.01
+    grad_clip_norm: float = 10.0
+    adamw_betas: Tuple[float, float] = (0.9, 0.95)
+    adamw_eps: float = 1e-8
+
+
+@dataclass
+class RobustTrainConfig:
+    """Stage 3: Multi-condition robust fine-tuning & interpolation (Section 3.3)."""
+
+    # Paths & execution
+    stage2_ckpt: Optional[str] = None
+    manifest_path: Optional[str] = None
+    output_dir: str = "checkpoints/stage3"
+    total_steps: Optional[int] = None
+    use_amp: bool = True
+    device: Optional[str] = None
+    smoke_test: bool = False
+
+    epochs: int = 1
+    initial_lr: float = 1e-5
+    final_lr: float = 1e-7
+    plateau_fraction: float = 0.1  # "after a short initial plateau"
+    balance_alpha: float = 0.9
+    max_batch_duration_sec: float = 448.0
+
+    # Paired clean/distorted loss weight & parameter interpolation
+    distorted_loss_weight: float = 0.5  # w = 0.5
+    interpolation_gamma: float = 0.4    # theta_interp = (1 - gamma) * theta_0 + gamma * theta_r
+
+    # Perturbation probabilities & ranges
+    speed_factors: Tuple[float, ...] = field(default=(0.8, 0.9, 1.0, 1.1, 1.2))
+    noise_prob: float = 0.25
+    noise_snr_range: Tuple[float, float] = (-5.0, 20.0)
+    reverb_prob: float = 0.50
+    bandwidth_prob: float = 0.30
+    codec_prob: float = 0.15
+
+    # Retained optimizer settings from base training (AdamW)
+    weight_decay: float = 0.01
+    grad_clip_norm: float = 10.0
+    adamw_betas: Tuple[float, float] = (0.9, 0.95)
+    adamw_eps: float = 1e-8

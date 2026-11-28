@@ -1,0 +1,9 @@
+torch>=2.6.0
+numpy>=1.24.0
+# Optional for audio I/O, GigaSpeech2 preparation, BPE tokenization, and logging:
+# torchaudio>=2.6.0
+# soundfile>=0.12.1
+# sentencepiece>=0.2.0
+# datasets>=3.0.0
+# tensorboard>=2.16.0
+# wandb>=0.17.0
