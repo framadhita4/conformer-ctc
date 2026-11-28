@@ -189,7 +189,8 @@ def train_stage3(
                 print(
                     f"[Stage 3] step={step}/{steps_target} lr={optimizer.param_groups[0]['lr']:.2e} "
                     f"robust_loss={loss.item():.4f} (clean={loss_clean.item():.4f}, "
-                    f"dist={loss_dist.item():.4f})"
+                    f"dist={loss_dist.item():.4f})",
+                    flush=True,
                 )
 
     # Parameter interpolation: theta_interp = (1 - gamma) * theta_0 + gamma * theta_r
@@ -207,7 +208,8 @@ def train_stage3(
         ckpt_path,
     )
     print(
-        f"[Stage 3] Saved interpolated checkpoint (gamma={robust_cfg.interpolation_gamma}) to {ckpt_path}"
+        f"[Stage 3] Saved interpolated checkpoint (gamma={robust_cfg.interpolation_gamma}) to {ckpt_path}",
+        flush=True,
     )
     return ckpt_path
 

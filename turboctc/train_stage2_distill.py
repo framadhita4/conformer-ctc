@@ -174,7 +174,8 @@ def train_stage2(
                 print(
                     f"[Stage 2] epoch={epoch+1}/{distill_cfg.epochs} step={global_step}/{total_steps} "
                     f"total={metrics['total_loss']:.4f} ctc={metrics['ctc_total']:.4f} "
-                    f"distill_kl={metrics['distill_kl']:.4f}"
+                    f"distill_kl={metrics['distill_kl']:.4f}",
+                    flush=True,
                 )
 
     # Discard AED decoder and export only the CTC encoder weights
@@ -187,7 +188,7 @@ def train_stage2(
         },
         ckpt_path,
     )
-    print(f"[Stage 2] Saved distilled CTC checkpoint (AED discarded) to {ckpt_path}")
+    print(f"[Stage 2] Saved distilled CTC checkpoint (AED discarded) to {ckpt_path}", flush=True)
     return ckpt_path
 
 

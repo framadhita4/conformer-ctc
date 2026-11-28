@@ -28,8 +28,9 @@ import sqlite3
 import sys
 import tarfile
 import tempfile
+import threading
 import time
-from typing import Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from turboctc.text import (
     IndonesianBPETokenizer,
@@ -409,7 +410,39 @@ def _iter_hf_gigaspeech2_texts(split: str = "train", max_samples: Optional[int] 
         yield str(row.get("text") or row.get("sentence") or "")
 
 
-def _iter_hf_gigaspeech2_id(split: str = "train", max_samples: Optional[int] = None) -> Iterator[Dict]:
+def _parse_hf_slice(slice_spec: Optional[str]) -> Optional[Tuple[int, int]]:
+    """Parse `--hf_slice K/N` (0-indexed part K of N total slices)."""
+    if not slice_spec:
+        return None
+    parts = slice_spec.strip().split("/")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid --hf_slice {slice_spec!r}; expected K/N (e.g. 0/4).")
+    slice_idx, num_slices = int(parts[0]), int(parts[1])
+    if num_slices < 1 or slice_idx < 0 or slice_idx >= num_slices:
+        raise ValueError(f"Invalid --hf_slice {slice_spec!r}: require 0 <= K < N and N >= 1.")
+    return slice_idx, num_slices
+
+
+def _slice_hf_dataset(ds, hf_slice: Optional[Tuple[int, int]]) -> Tuple[object, int, int]:
+    """Slice an HF streaming dataset into `K/N` parts, returning `(ds, row_mod, row_rem)`."""
+    if hf_slice is None or hf_slice[1] <= 1:
+        return ds, 1, 0
+    slice_idx, num_slices = hf_slice
+    n_shards = int(getattr(ds, "n_shards", 1) or 1)
+    if n_shards >= num_slices and hasattr(ds, "shard"):
+        try:
+            ds = ds.shard(num_shards=num_slices, index=slice_idx, contiguous=True)
+        except TypeError:
+            ds = ds.shard(num_shards=num_slices, index=slice_idx)
+        return ds, 1, 0
+    return ds, num_slices, slice_idx
+
+
+def _iter_hf_gigaspeech2_id(
+    split: str = "train",
+    max_samples: Optional[int] = None,
+    hf_slice: Optional[Tuple[int, int]] = None,
+) -> Iterator[Dict]:
     try:
         from datasets import load_dataset
     except ImportError as exc:
@@ -421,6 +454,7 @@ def _iter_hf_gigaspeech2_id(split: str = "train", max_samples: Optional[int] = N
     ds = load_dataset("speechcolab/gigaspeech2", "id", split=hf_split, streaming=True)
     # Keep encoded bytes lazy so dropped/unrefined rows skip audio decoding & resampling entirely.
     ds = _cast_hf_audio_column(ds, decode=False)
+    ds, row_mod, row_rem = _slice_hf_dataset(ds, hf_slice)
 
     tsv_lookup: Optional[_TsvLookup] = None
     tsv_load_failed = False
@@ -442,6 +476,8 @@ def _iter_hf_gigaspeech2_id(split: str = "train", max_samples: Optional[int] = N
 
     print(f"[Gate 1] Opening HuggingFace stream `speechcolab/gigaspeech2` (id/{hf_split})...", flush=True)
     for i, row in enumerate(ds):
+        if row_mod > 1 and (i % row_mod) != row_rem:
+            continue
         if max_samples is not None and yielded >= max_samples:
             break
 
@@ -683,6 +719,113 @@ def _cpu_worker_task(
     )
 
 
+class _HFShardUploader:
+    """Background uploader that pushes closed `.tar` shards to HF Hub with bounded local disk."""
+
+    def __init__(
+        self,
+        repo_id: str,
+        base_dir: str,
+        delete_after_upload: bool = True,
+        max_pending: int = 2,
+        max_retries: int = 4,
+        upload_fn: Optional[Callable[[str, str], None]] = None,
+    ) -> None:
+        self.repo_id = repo_id
+        self.base_dir = os.path.abspath(base_dir)
+        self.delete_after_upload = delete_after_upload
+        self.max_retries = max(1, max_retries)
+        self._upload_fn = upload_fn or self._default_upload_fn
+        self._queue: queue_mod.Queue = queue_mod.Queue(maxsize=max(1, max_pending))
+        self._error: Optional[BaseException] = None
+        self.uploaded_files: List[str] = []
+
+        if upload_fn is None:
+            from huggingface_hub import HfApi
+
+            self._api = HfApi()
+            self._api.create_repo(repo_id=self.repo_id, repo_type="dataset", exist_ok=True)
+        else:
+            self._api = None
+
+        self._thread = threading.Thread(target=self._worker, name="hf-shard-uploader", daemon=True)
+        self._thread.start()
+
+    def _default_upload_fn(self, local_path: str, path_in_repo: str) -> None:
+        assert self._api is not None
+        self._api.upload_file(
+            path_or_fileobj=local_path,
+            path_in_repo=path_in_repo,
+            repo_id=self.repo_id,
+            repo_type="dataset",
+        )
+
+    def _upload_with_retry(self, local_path: str, path_in_repo: str) -> None:
+        last_exc: Optional[BaseException] = None
+        for attempt in range(self.max_retries):
+            try:
+                self._upload_fn(local_path, path_in_repo)
+                return
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < self.max_retries:
+                    time.sleep(min(30.0, 2.0 ** (attempt + 1)))
+        assert last_exc is not None
+        raise last_exc
+
+    def _worker(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                self._queue.task_done()
+                break
+            local_path, allow_delete = item
+            try:
+                rel_path = os.path.relpath(os.path.abspath(local_path), self.base_dir).replace(os.sep, "/")
+                if rel_path.startswith(".."):
+                    rel_path = os.path.basename(local_path)
+                self._upload_with_retry(local_path, rel_path)
+                self.uploaded_files.append(rel_path)
+                print(f"[Gate 1 HF Upload] Uploaded `{rel_path}` -> {self.repo_id}", flush=True)
+                if allow_delete and self.delete_after_upload and os.path.exists(local_path):
+                    os.remove(local_path)
+            except BaseException as exc:
+                self._error = exc
+            finally:
+                self._queue.task_done()
+
+    def enqueue(self, local_path: str, allow_delete: bool = True) -> None:
+        while True:
+            if self._error is not None:
+                raise RuntimeError(f"HF shard upload failed: {self._error}") from self._error
+            try:
+                self._queue.put((local_path, allow_delete), timeout=0.5)
+                return
+            except queue_mod.Full:
+                continue
+
+    def close(self, extra_files: Sequence[str] = ()) -> None:
+        while True:
+            if self._error is not None:
+                break
+            try:
+                self._queue.put(None, timeout=0.5)
+                break
+            except queue_mod.Full:
+                continue
+        self._thread.join()
+        if self._error is not None:
+            raise RuntimeError(f"HF shard upload failed: {self._error}") from self._error
+        for fpath in extra_files:
+            if fpath and os.path.exists(fpath):
+                rel_path = os.path.relpath(os.path.abspath(fpath), self.base_dir).replace(os.sep, "/")
+                if rel_path.startswith(".."):
+                    rel_path = os.path.basename(fpath)
+                self._upload_with_retry(fpath, rel_path)
+                self.uploaded_files.append(rel_path)
+                print(f"[Gate 1 HF Upload] Uploaded `{rel_path}` -> {self.repo_id}", flush=True)
+
+
 class _TarAndManifestWriter:
     """Sequential writer for JSONL manifest + rotating WebDataset `.tar` shards."""
 
@@ -694,16 +837,21 @@ class _TarAndManifestWriter:
         shard_size_mb: int,
         max_hours: Optional[float],
         log_every: int,
+        shard_subdir: Optional[str] = None,
+        manifest_name: Optional[str] = None,
+        on_shard_closed: Optional[Callable[[str], None]] = None,
     ) -> None:
         os.makedirs(output_dir, exist_ok=True)
         self.output_dir = output_dir
         self.split_name = split_name
-        self.manifest_path = os.path.join(output_dir, f"{split_name}.jsonl")
+        self.manifest_path = os.path.join(output_dir, manifest_name or f"{split_name}.jsonl")
+        self.shard_dir = os.path.join(output_dir, shard_subdir or f"{split_name}_shards")
         self.write_tar_shards = write_tar_shards
         self.max_shard_bytes = shard_size_mb * 1024 * 1024
         self.max_hours = max_hours
         self.max_sec = max_hours * 3600.0 if max_hours is not None else float("inf")
         self.log_every = log_every
+        self.on_shard_closed = on_shard_closed
         self.start_time = time.monotonic()
         self.last_logged_seen = 0
         self.last_log_time = self.start_time
@@ -723,16 +871,19 @@ class _TarAndManifestWriter:
         self.shard_bytes = 0
         self.mf = None
         self.tar_fh: Optional[tarfile.TarFile] = None
+        self.current_shard_path: Optional[str] = None
+        self.current_shard_has_data = False
         self.pbar = None
+
+    def _open_next_shard(self) -> None:
+        os.makedirs(self.shard_dir, exist_ok=True)
+        self.current_shard_path = os.path.join(self.shard_dir, f"shard-{self.shard_idx:06d}.tar")
+        self.tar_fh = tarfile.open(self.current_shard_path, "w")
+        self.current_shard_has_data = False
 
     def __enter__(self) -> "_TarAndManifestWriter":
         if self.write_tar_shards:
-            shard_dir = os.path.join(self.output_dir, f"{self.split_name}_shards")
-            os.makedirs(shard_dir, exist_ok=True)
-            self.tar_fh = tarfile.open(
-                os.path.join(shard_dir, f"shard-{self.shard_idx:06d}.tar"),
-                "w",
-            )
+            os.makedirs(self.shard_dir, exist_ok=True)
         self.mf = open(self.manifest_path, "w", encoding="utf-8")
         if self.max_hours is not None:
             self.pbar = _make_progress_bar(
@@ -758,6 +909,15 @@ class _TarAndManifestWriter:
         if self.tar_fh is not None:
             self.tar_fh.close()
             self.tar_fh = None
+            if (
+                exc_type is None
+                and self.current_shard_has_data
+                and self.on_shard_closed is not None
+                and self.current_shard_path is not None
+            ):
+                self.on_shard_closed(self.current_shard_path)
+            self.current_shard_path = None
+            self.current_shard_has_data = False
         self.stats["kept_hours"] = round(self.kept_sec / 3600.0, 3)
 
     def _sync_progress_bar(self, force: bool = False) -> None:
@@ -858,7 +1018,10 @@ class _TarAndManifestWriter:
         assert self.mf is not None
         self.mf.write(json_line + "\n")
 
-        if self.tar_fh is not None:
+        if self.write_tar_shards:
+            if self.tar_fh is None:
+                self._open_next_shard()
+            assert self.tar_fh is not None
             assert audio_bytes is not None and audio_ext is not None
             meta_bytes = json_line.encode("utf-8")
             for fname, blob in ((f"{key}.{audio_ext}", audio_bytes), (f"{key}.json", meta_bytes)):
@@ -866,15 +1029,18 @@ class _TarAndManifestWriter:
                 info.size = len(blob)
                 self.tar_fh.addfile(info, io.BytesIO(blob))
                 self.shard_bytes += len(blob)
+            self.current_shard_has_data = True
 
             if self.shard_bytes >= self.max_shard_bytes:
+                closed_path = self.current_shard_path
                 self.tar_fh.close()
+                self.tar_fh = None
+                self.current_shard_path = None
+                self.current_shard_has_data = False
                 self.shard_idx += 1
                 self.shard_bytes = 0
-                self.tar_fh = tarfile.open(
-                    os.path.join(self.output_dir, f"{self.split_name}_shards", f"shard-{self.shard_idx:06d}.tar"),
-                    "w",
-                )
+                if self.on_shard_closed is not None and closed_path is not None:
+                    self.on_shard_closed(closed_path)
 
         self.stats["kept"] += 1
         self.kept_sec += dur
@@ -895,6 +1061,9 @@ def filter_and_prepare_records(
     frame_rate_hz: float = 12.5,
     log_every: int = 1000,
     num_workers: Optional[int] = None,
+    shard_subdir: Optional[str] = None,
+    manifest_name: Optional[str] = None,
+    on_shard_closed: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, float]:
     """Filter samples on CPU and export either JSONL manifest or WebDataset `.tar` shards."""
     workers = _resolve_num_workers(num_workers)
@@ -920,6 +1089,9 @@ def filter_and_prepare_records(
         shard_size_mb=shard_size_mb,
         max_hours=max_hours,
         log_every=log_every,
+        shard_subdir=shard_subdir,
+        manifest_name=manifest_name,
+        on_shard_closed=on_shard_closed,
     ) as writer:
         if not can_parallelize:
             for idx, sample in enumerate(samples):
@@ -1145,6 +1317,10 @@ def _try_prepare_hf_parallel(
     frame_rate_hz: float,
     log_every: int,
     num_workers: int,
+    hf_slice: Optional[Tuple[int, int]] = None,
+    shard_subdir: Optional[str] = None,
+    manifest_name: Optional[str] = None,
+    on_shard_closed: Optional[Callable[[str], None]] = None,
 ) -> Optional[Dict[str, float]]:
     """Stream & process HF GigaSpeech 2 shards in parallel across `num_workers` processes.
 
@@ -1165,6 +1341,10 @@ def _try_prepare_hf_parallel(
     print(f"[Gate 1] Opening HuggingFace stream `speechcolab/gigaspeech2` (id/{hf_split})...", flush=True)
     ds = load_dataset("speechcolab/gigaspeech2", "id", split=hf_split, streaming=True)
     ds = _cast_hf_audio_column(ds, decode=False)
+    ds, row_mod, _ = _slice_hf_dataset(ds, hf_slice)
+    if row_mod > 1:
+        # Fewer dataset shards than slices; fall back to single-stream row-modulo slicing
+        return None
 
     n_shards = int(getattr(ds, "n_shards", 1) or 1)
     if n_shards < 2 or not hasattr(ds, "shard"):
@@ -1257,6 +1437,9 @@ def _try_prepare_hf_parallel(
                 shard_size_mb=shard_size_mb,
                 max_hours=max_hours,
                 log_every=log_every,
+                shard_subdir=shard_subdir,
+                manifest_name=manifest_name,
+                on_shard_closed=on_shard_closed,
             ) as writer:
                 while done_workers < effective_workers:
                     try:
@@ -1390,13 +1573,43 @@ def main() -> None:
         default=None,
         help="Number of CPU worker processes (default: all available CPUs)",
     )
+    parser.add_argument(
+        "--hf_repo",
+        type=str,
+        default=None,
+        help="Optional HF Dataset repo (e.g. USER/REPO) to upload each closed `.tar` shard immediately",
+    )
+    parser.add_argument(
+        "--no_delete_after_upload",
+        action="store_true",
+        help="Keep local `.tar` shards after uploading to --hf_repo (default deletes to save disk)",
+    )
+    parser.add_argument(
+        "--max_pending_uploads",
+        type=int,
+        default=2,
+        help="Max closed `.tar` shards queued on disk waiting for HF upload (limits disk usage)",
+    )
+    parser.add_argument(
+        "--hf_slice",
+        type=str,
+        default=None,
+        help="Optional slice `K/N` (e.g. `0/4`) for running parallel Kaggle notebooks without collisions",
+    )
     args = parser.parse_args()
 
     num_workers = _resolve_num_workers(args.num_workers)
+    hf_slice = _parse_hf_slice(args.hf_slice)
+    shard_subdir = (
+        f"{args.split}_shards/part{hf_slice[0]}"
+        if hf_slice is not None
+        else f"{args.split}_shards"
+    )
+    manifest_name = f"{args.split}_part{hf_slice[0]}.jsonl" if hf_slice is not None else f"{args.split}.jsonl"
 
     def _get_iter(defer_audio_info: bool = False) -> Iterator[Dict]:
         if args.source == "hf":
-            return _iter_hf_gigaspeech2_id(split=args.split, max_samples=args.max_samples)
+            return _iter_hf_gigaspeech2_id(split=args.split, max_samples=args.max_samples, hf_slice=hf_slice)
         if not args.tsv_path:
             raise ValueError("--tsv_path is required when --source tsv")
         return _iter_tsv_samples(
@@ -1426,36 +1639,62 @@ def main() -> None:
 
     tokenizer = IndonesianBPETokenizer(tok_path)
 
-    stats: Optional[Dict[str, float]] = None
-    if args.source == "hf" and num_workers > 1 and args.max_samples is None:
-        os.makedirs(args.output_dir, exist_ok=True)
-        stats = _try_prepare_hf_parallel(
-            split=args.split,
-            tokenizer=tokenizer,
-            output_dir=args.output_dir,
-            min_duration_sec=args.min_duration,
-            max_duration_sec=args.max_duration,
-            max_hours=args.max_hours,
-            write_tar_shards=args.write_tar_shards,
-            shard_size_mb=args.shard_size_mb,
-            frame_rate_hz=12.5,
-            log_every=1000,
-            num_workers=num_workers,
+    uploader: Optional[_HFShardUploader] = None
+    if args.hf_repo:
+        if not args.write_tar_shards:
+            raise ValueError("--hf_repo requires --write_tar_shards.")
+        uploader = _HFShardUploader(
+            repo_id=args.hf_repo,
+            base_dir=args.output_dir,
+            delete_after_upload=not args.no_delete_after_upload,
+            max_pending=args.max_pending_uploads,
         )
 
-    if stats is None:
-        stats = filter_and_prepare_records(
-            samples=_get_iter(defer_audio_info=(args.source == "tsv" and num_workers > 1)),
-            tokenizer=tokenizer,
-            output_dir=args.output_dir,
-            split_name=args.split,
-            min_duration_sec=args.min_duration,
-            max_duration_sec=args.max_duration,
-            max_hours=args.max_hours,
-            write_tar_shards=args.write_tar_shards,
-            shard_size_mb=args.shard_size_mb,
-            num_workers=num_workers,
-        )
+    on_shard_closed = uploader.enqueue if uploader is not None else None
+    try:
+        stats: Optional[Dict[str, float]] = None
+        if args.source == "hf" and num_workers > 1 and args.max_samples is None:
+            os.makedirs(args.output_dir, exist_ok=True)
+            stats = _try_prepare_hf_parallel(
+                split=args.split,
+                tokenizer=tokenizer,
+                output_dir=args.output_dir,
+                min_duration_sec=args.min_duration,
+                max_duration_sec=args.max_duration,
+                max_hours=args.max_hours,
+                write_tar_shards=args.write_tar_shards,
+                shard_size_mb=args.shard_size_mb,
+                frame_rate_hz=12.5,
+                log_every=1000,
+                num_workers=num_workers,
+                hf_slice=hf_slice,
+                shard_subdir=shard_subdir,
+                manifest_name=manifest_name,
+                on_shard_closed=on_shard_closed,
+            )
+
+        if stats is None:
+            stats = filter_and_prepare_records(
+                samples=_get_iter(defer_audio_info=(args.source == "tsv" and num_workers > 1)),
+                tokenizer=tokenizer,
+                output_dir=args.output_dir,
+                split_name=args.split,
+                min_duration_sec=args.min_duration,
+                max_duration_sec=args.max_duration,
+                max_hours=args.max_hours,
+                write_tar_shards=args.write_tar_shards,
+                shard_size_mb=args.shard_size_mb,
+                num_workers=num_workers,
+                shard_subdir=shard_subdir,
+                manifest_name=manifest_name,
+                on_shard_closed=on_shard_closed,
+            )
+        if uploader is not None:
+            uploader.close(extra_files=[os.path.join(args.output_dir, manifest_name), tok_path])
+            uploader = None
+    finally:
+        if uploader is not None:
+            uploader.close()
 
     print(f"[Gate 1] Finished `{args.split}`: {json.dumps(stats)}")
 

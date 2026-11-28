@@ -481,6 +481,66 @@ def _open_tar_stream(uri: str):
 _AUDIO_EXTS = {".wav", ".flac", ".ogg", ".mp3", ".opus"}
 
 
+def _flush_bucketed_batches(
+    pool: List[Tuple[float, Dict[str, object]]],
+    max_batch_duration_sec: float,
+    rng: random.Random,
+) -> Iterator[Dict[str, object]]:
+    pool.sort(key=lambda x: x[0])
+    batches: List[List[Dict[str, object]]] = []
+    cur: List[Dict[str, object]] = []
+    cur_max = 0.0
+    for dur, item in pool:
+        cand_max = max(cur_max, dur)
+        if cur and (len(cur) + 1) * cand_max > max_batch_duration_sec:
+            batches.append(cur)
+            cur = [item]
+            cur_max = dur
+        else:
+            cur.append(item)
+            cur_max = cand_max
+    if cur:
+        batches.append(cur)
+    rng.shuffle(batches)
+    for b in batches:
+        yield collate_ctc_batch(b)
+
+
+def _iter_shuffle_bucketed_batches(
+    sample_iter: Iterator[Tuple[float, Dict[str, object]]],
+    shuffle_buffer_size: int,
+    bucket_pool_size: int,
+    max_batch_duration_sec: float,
+    rng: random.Random,
+    return_raw_items: bool = False,
+) -> Iterator[Any]:
+    shuffle_buf: List[Tuple[float, Dict[str, object]]] = []
+    bucket_pool: List[Tuple[float, Dict[str, object]]] = []
+
+    for sample in sample_iter:
+        shuffle_buf.append(sample)
+        if len(shuffle_buf) < shuffle_buffer_size:
+            continue
+        pop_idx = rng.randrange(len(shuffle_buf))
+        chosen = shuffle_buf.pop(pop_idx)
+        if return_raw_items:
+            yield chosen[1]
+            continue
+        bucket_pool.append(chosen)
+        if len(bucket_pool) >= bucket_pool_size:
+            yield from _flush_bucketed_batches(bucket_pool, max_batch_duration_sec, rng)
+            bucket_pool.clear()
+
+    rng.shuffle(shuffle_buf)
+    if return_raw_items:
+        for _, item in shuffle_buf:
+            yield item
+    else:
+        bucket_pool.extend(shuffle_buf)
+        if bucket_pool:
+            yield from _flush_bucketed_batches(bucket_pool, max_batch_duration_sec, rng)
+
+
 class WebDatasetTarStreamDataset(IterableDataset):
     """Stream WebDataset `.tar` shards into shuffle-buffered, duration-bucketed CTC batches.
 
@@ -602,28 +662,6 @@ class WebDatasetTarStreamDataset(IterableDataset):
             item["text"] = str(text)
         return dur, item
 
-    def _flush_bucketed_batches(
-        self, pool: List[Tuple[float, Dict[str, object]]], rng: random.Random
-    ) -> Iterator[Dict[str, torch.Tensor]]:
-        pool.sort(key=lambda x: x[0])
-        batches: List[List[Dict[str, object]]] = []
-        cur: List[Dict[str, object]] = []
-        cur_max = 0.0
-        for dur, item in pool:
-            cand_max = max(cur_max, dur)
-            if cur and (len(cur) + 1) * cand_max > self.max_batch_duration_sec:
-                batches.append(cur)
-                cur = [item]
-                cur_max = dur
-            else:
-                cur.append(item)
-                cur_max = cand_max
-        if cur:
-            batches.append(cur)
-        rng.shuffle(batches)
-        for b in batches:
-            yield collate_ctc_batch(b)
-
     def __iter__(self) -> Iterator[Any]:
         worker = get_worker_info()
         worker_id = worker.id if worker is not None else 0
@@ -641,31 +679,14 @@ class WebDatasetTarStreamDataset(IterableDataset):
             if not my_shards:
                 my_shards = shards[:1]
 
-            shuffle_buf: List[Tuple[float, Dict[str, object]]] = []
-            bucket_pool: List[Tuple[float, Dict[str, object]]] = []
-
-            for sample in self._iter_shard_samples(my_shards, rng):
-                shuffle_buf.append(sample)
-                if len(shuffle_buf) < self.shuffle_buffer_size:
-                    continue
-                pop_idx = rng.randrange(len(shuffle_buf))
-                chosen = shuffle_buf.pop(pop_idx)
-                if self.return_raw_items:
-                    yield chosen[1]
-                    continue
-                bucket_pool.append(chosen)
-                if len(bucket_pool) >= self.bucket_pool_size:
-                    yield from self._flush_bucketed_batches(bucket_pool, rng)
-                    bucket_pool.clear()
-
-            rng.shuffle(shuffle_buf)
-            if self.return_raw_items:
-                for _, item in shuffle_buf:
-                    yield item
-            else:
-                bucket_pool.extend(shuffle_buf)
-                if bucket_pool:
-                    yield from self._flush_bucketed_batches(bucket_pool, rng)
+            yield from _iter_shuffle_bucketed_batches(
+                self._iter_shard_samples(my_shards, rng),
+                shuffle_buffer_size=self.shuffle_buffer_size,
+                bucket_pool_size=self.bucket_pool_size,
+                max_batch_duration_sec=self.max_batch_duration_sec,
+                rng=rng,
+                return_raw_items=self.return_raw_items,
+            )
 
             if not self.infinite:
                 break

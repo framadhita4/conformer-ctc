@@ -5,6 +5,8 @@ import copy
 import json
 import math
 import os
+import sys
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -30,6 +32,33 @@ from turboctc.text import (
     compute_cer_wer_breakdown,
     ctc_greedy_collapse,
 )
+
+
+def _enable_line_buffering() -> None:
+    """Ensure stdout/stderr flush per line even inside notebook/piped subprocesses."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(line_buffering=True)
+            except Exception:
+                pass
+
+
+def _log(msg: str) -> None:
+    """Print log message with immediate flush for real-time notebook visibility."""
+    print(msg, flush=True)
+
+
+def _format_duration(seconds: float) -> str:
+    """Format elapsed/ETA seconds into a compact human-readable string."""
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h{minutes:02d}m"
+    if minutes > 0:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
 
 
 def _resolve_amp(device: torch.device, use_amp: bool, amp_dtype: str) -> Tuple[bool, torch.dtype, Optional[Any]]:
@@ -338,9 +367,9 @@ def _save_checkpoint(
 
 def _init_loggers(train_cfg: BaseTrainConfig, model_cfg: TurboCTCConfig, is_main: bool):
     tb_writer = None
-    wandb_run = None
+    comet_exp = None
     if not is_main:
-        return tb_writer, wandb_run
+        return tb_writer, comet_exp
 
     if train_cfg.use_tensorboard:
         try:
@@ -348,21 +377,40 @@ def _init_loggers(train_cfg: BaseTrainConfig, model_cfg: TurboCTCConfig, is_main
 
             tb_writer = SummaryWriter(log_dir=os.path.join(train_cfg.output_dir, "tb"))
         except ImportError:
-            print("[Stage 1] TensorBoard not installed; skipping TensorBoard logging.")
+            _log("[Stage 1] TensorBoard not installed; skipping TensorBoard logging.")
 
-    if train_cfg.use_wandb:
+    if train_cfg.use_comet:
         try:
-            import wandb
+            import comet_ml
 
-            wandb_run = wandb.init(
-                project=train_cfg.wandb_project,
-                config={"model": vars(model_cfg), "train": vars(train_cfg)},
-                resume="allow",
-            )
+            exp_kwargs: Dict[str, Any] = {
+                "project_name": train_cfg.comet_project,
+                "auto_metric_logging": False,
+            }
+            if train_cfg.comet_workspace:
+                exp_kwargs["workspace"] = train_cfg.comet_workspace
+
+            if train_cfg.comet_experiment_key:
+                comet_exp = comet_ml.ExistingExperiment(
+                    previous_experiment=train_cfg.comet_experiment_key,
+                    **exp_kwargs,
+                )
+            else:
+                comet_exp = comet_ml.Experiment(**exp_kwargs)
+                if hasattr(comet_exp, "get_key"):
+                    train_cfg.comet_experiment_key = comet_exp.get_key()
+
+            params = {
+                **{f"model/{k}": v for k, v in vars(model_cfg).items()},
+                **{f"train/{k}": v for k, v in vars(train_cfg).items()},
+            }
+            comet_exp.log_parameters(params)
         except ImportError:
-            print("[Stage 1] wandb not installed; skipping W&B logging.")
+            _log("[Stage 1] comet_ml not installed; skipping Comet ML logging.")
+        except Exception as exc:
+            _log(f"[Stage 1] Failed to initialize Comet ML ({exc}); skipping Comet ML logging.")
 
-    return tb_writer, wandb_run
+    return tb_writer, comet_exp
 
 
 def _log_metrics(
@@ -370,7 +418,7 @@ def _log_metrics(
     step: int,
     jsonl_path: str,
     tb_writer: Optional[Any],
-    wandb_run: Optional[Any],
+    comet_exp: Optional[Any],
 ) -> None:
     record = {"step": step, **metrics_dict}
     with open(jsonl_path, "a", encoding="utf-8") as f:
@@ -378,8 +426,8 @@ def _log_metrics(
     if tb_writer is not None:
         for k, v in metrics_dict.items():
             tb_writer.add_scalar(k, v, step)
-    if wandb_run is not None:
-        wandb_run.log(metrics_dict, step=step)
+    if comet_exp is not None:
+        comet_exp.log_metrics(metrics_dict, step=step)
 
 
 def _run_overfit_gate(
@@ -396,7 +444,7 @@ def _run_overfit_gate(
     tokenizer: Optional[IndonesianBPETokenizer],
     jsonl_path: str,
     tb_writer: Optional[Any],
-    wandb_run: Optional[Any],
+    comet_exp: Optional[Any],
 ) -> Dict[str, Any]:
     """Gate 2: Freeze a single batch (dropout=0, SpecAugment=off) and verify loss < 0.05 & exact decode."""
     first_batch = next(iter(loader))
@@ -419,6 +467,7 @@ def _run_overfit_gate(
     raw_model.train()
     frontend.train()
     last_loss = float("inf")
+    t_start = time.monotonic()
 
     for step in range(1, steps_target + 1):
         optimizer.zero_grad(set_to_none=True)
@@ -444,9 +493,12 @@ def _run_overfit_gate(
         if step == 1 or step % train_cfg.log_every_steps == 0 or step == steps_target:
             blank_ratio = _compute_blank_ratio(outputs["logits"].detach(), outputs["output_lengths"], raw_model.cfg.blank_id)
             lr_now = optimizer.param_groups[0]["lr"]
-            print(
-                f"[Gate 2 Overfit] step={step}/{steps_target} lr={lr_now:.2e} "
-                f"loss={last_loss:.4f} blank={blank_ratio:.3f} grad_norm={grad_norm:.2f}"
+            pct = 100.0 * step / max(1, steps_target)
+            elapsed = _format_duration(time.monotonic() - t_start)
+            _log(
+                f"[Gate 2 Overfit] step={step}/{steps_target} ({pct:.1f}%) | lr={lr_now:.2e} | "
+                f"loss={last_loss:.4f} (final={metrics['ctc_final']:.4f}, inter={metrics['ctc_inter']:.4f}) | "
+                f"blank={blank_ratio:.3f} | grad_norm={grad_norm:.2f} | elapsed={elapsed}"
             )
             _log_metrics(
                 {
@@ -458,7 +510,7 @@ def _run_overfit_gate(
                 step,
                 jsonl_path,
                 tb_writer,
-                wandb_run,
+                comet_exp,
             )
 
     raw_model.eval()
@@ -475,11 +527,11 @@ def _run_overfit_gate(
         if b < 3:
             ref_txt = _decode_ids(tgt_ids, tokenizer)
             hyp_txt = _decode_ids(decoded_ids[b], tokenizer)
-            print(f"  [Overfit Sample {b+1}] REF: {ref_txt!r} | HYP: {hyp_txt!r}")
+            _log(f"  [Overfit Sample {b+1}] REF: {ref_txt!r} | HYP: {hyp_txt!r}")
 
     passed = (last_loss < 0.05) and (exact_matches == max_items)
     status = "PASS" if passed else "FAIL"
-    print(
+    _log(
         f"[Gate 2 {status}] final_loss={last_loss:.4f} exact_matches={exact_matches}/{max_items}"
     )
     return {"passed": passed, "final_loss": last_loss, "exact_matches": exact_matches, "batch_size": max_items}
@@ -490,6 +542,7 @@ def train_stage1(
     train_cfg: Optional[BaseTrainConfig] = None,
 ) -> str:
     """Run Stage 1 CTC training (Gate 2 overfit, Gate 3 mini-run, or Gate 4 full/cooldown)."""
+    _enable_line_buffering()
     model_cfg = copy.deepcopy(model_cfg or TurboCTCConfig())
     train_cfg = copy.deepcopy(train_cfg or BaseTrainConfig())
 
@@ -514,11 +567,12 @@ def train_stage1(
     tokenizer: Optional[IndonesianBPETokenizer] = None
     if train_cfg.tokenizer_path:
         tokenizer = IndonesianBPETokenizer(train_cfg.tokenizer_path, blank_id=model_cfg.blank_id)
-        if tokenizer.vocab_size != model_cfg.vocab_size and is_main:
-            print(
-                f"[Stage 1] Updating model_cfg.vocab_size {model_cfg.vocab_size} -> {tokenizer.vocab_size} "
-                f"to match tokenizer."
-            )
+        if tokenizer.vocab_size != model_cfg.vocab_size:
+            if is_main:
+                _log(
+                    f"[Stage 1] Updating model_cfg.vocab_size {model_cfg.vocab_size} -> {tokenizer.vocab_size} "
+                    f"to match tokenizer."
+                )
             model_cfg.vocab_size = tokenizer.vocab_size
 
     spec_aug: Optional[SpecAugment] = None
@@ -606,19 +660,22 @@ def train_stage1(
                 scaler.load_state_dict(ckpt["scaler_state_dict"])
             start_step = int(ckpt.get("global_step", 0))
             best_val_wer = float(ckpt.get("best_val_wer", float("inf")))
+            prev_train_cfg = ckpt.get("train_config")
+            if train_cfg.comet_experiment_key is None and prev_train_cfg is not None:
+                train_cfg.comet_experiment_key = getattr(prev_train_cfg, "comet_experiment_key", None)
         if is_main:
-            print(f"[Stage 1] Resumed from {resume_path} at step={start_step} (best_val_wer={best_val_wer:.4f})")
+            _log(f"[Stage 1] Resumed from {resume_path} at step={start_step} (best_val_wer={best_val_wer:.4f})")
 
     model: nn.Module = DDP(raw_model, device_ids=[device.index]) if is_ddp and device.type == "cuda" else (
         DDP(raw_model) if is_ddp else raw_model
     )
 
-    tb_writer, wandb_run = _init_loggers(train_cfg, model_cfg, is_main)
+    tb_writer, comet_exp = _init_loggers(train_cfg, model_cfg, is_main)
     jsonl_path = os.path.join(train_cfg.output_dir, "metrics.jsonl")
 
     if is_main:
         total_params = sum(p.numel() for p in raw_model.parameters())
-        print(
+        _log(
             f"[Stage 1] mode={train_cfg.mode} params={total_params/1e6:.2f}M device={device} "
             f"amp={amp_enabled}({amp_dtype}) steps={steps_target} accum={train_cfg.grad_accum_steps}"
         )
@@ -638,15 +695,15 @@ def train_stage1(
             tokenizer=tokenizer,
             jsonl_path=jsonl_path,
             tb_writer=tb_writer,
-            wandb_run=wandb_run,
+            comet_exp=comet_exp,
         )
         ckpt_path = os.path.join(train_cfg.output_dir, "stage1_base.pt")
         if is_main:
             _save_checkpoint(ckpt_path, raw_model, model_cfg, train_cfg, optimizer, scheduler, scaler, steps_target)
             if tb_writer is not None:
                 tb_writer.close()
-            if wandb_run is not None:
-                wandb_run.finish()
+            if comet_exp is not None:
+                comet_exp.end()
         if is_ddp:
             dist.barrier()
         return ckpt_path
@@ -666,6 +723,9 @@ def train_stage1(
 
     optimizer.zero_grad(set_to_none=True)
     epoch = 0
+    train_start_t = time.monotonic()
+    last_log_t = train_start_t
+    last_log_step = start_step
     while opt_step < steps_target:
         if hasattr(sampler_or_ds, "set_epoch"):
             sampler_or_ds.set_epoch(epoch)
@@ -688,7 +748,7 @@ def train_stage1(
             if not torch.isfinite(loss):
                 nan_count += 1
                 if is_main:
-                    print(f"[Stage 1 WARNING] Non-finite CTC loss at micro_step={micro_step} (nan_count={nan_count})")
+                    _log(f"[Stage 1 WARNING] Non-finite CTC loss at micro_step={micro_step} (nan_count={nan_count})")
                 optimizer.zero_grad(set_to_none=True)
                 continue
 
@@ -706,7 +766,7 @@ def train_stage1(
             if not math.isfinite(grad_norm):
                 nan_count += 1
                 if is_main:
-                    print(f"[Stage 1 WARNING] Non-finite grad_norm at step={opt_step + 1}; skipping step.")
+                    _log(f"[Stage 1 WARNING] Non-finite grad_norm at step={opt_step + 1}; skipping step.")
                 if scaler is not None:
                     scaler.update()
                 optimizer.zero_grad(set_to_none=True)
@@ -734,11 +794,22 @@ def train_stage1(
                 or opt_step % train_cfg.log_every_steps == 0
                 or opt_step == steps_target
             ):
+                now_t = time.monotonic()
+                elapsed_sec = now_t - train_start_t
+                steps_window = max(1, opt_step - last_log_step)
+                sec_per_step = (now_t - last_log_t) / steps_window
+                avg_sec_per_step = elapsed_sec / max(1, opt_step - start_step)
+                eta_sec = max(0, steps_target - opt_step) * avg_sec_per_step
+                pct = 100.0 * opt_step / max(1, steps_target)
+                last_log_t = now_t
+                last_log_step = opt_step
+
                 lr_now = optimizer.param_groups[0]["lr"]
-                print(
-                    f"[Stage 1] step={opt_step}/{steps_target} lr={lr_now:.2e} "
-                    f"loss={loss_val:.4f} (final={metrics['ctc_final']:.4f}, inter={metrics['ctc_inter']:.4f}) "
-                    f"blank={blank_ratio:.3f} grad_norm={grad_norm:.2f}"
+                _log(
+                    f"[Stage 1] step={opt_step}/{steps_target} ({pct:.1f}%) | lr={lr_now:.2e} | "
+                    f"loss={loss_val:.4f} (final={metrics['ctc_final']:.4f}, inter={metrics['ctc_inter']:.4f}) | "
+                    f"blank={blank_ratio:.3f} | grad_norm={grad_norm:.2f} | "
+                    f"{sec_per_step:.2f}s/step | elapsed={_format_duration(elapsed_sec)} eta={_format_duration(eta_sec)}"
                 )
                 _log_metrics(
                     {
@@ -748,11 +819,12 @@ def train_stage1(
                         "train/blank_ratio": blank_ratio,
                         "train/grad_norm": grad_norm,
                         "train/lr": lr_now,
+                        "train/sec_per_step": sec_per_step,
                     },
                     opt_step,
                     jsonl_path,
                     tb_writer,
-                    wandb_run,
+                    comet_exp,
                 )
 
             # Kill-switch Rule 1: Step 500 health check
@@ -760,7 +832,7 @@ def train_stage1(
                 early_avg = sum(loss_history[:10]) / 10.0
                 recent_avg = sum(loss_history[-10:]) / 10.0
                 if recent_avg >= early_avg or nan_count > 0:
-                    print(
+                    _log(
                         f"[Kill-Switch Check @500] Warning: recent_loss={recent_avg:.4f} vs early={early_avg:.4f}, "
                         f"nan_count={nan_count}. Consider halving peak LR if oscillating."
                     )
@@ -776,12 +848,13 @@ def train_stage1(
                     f"Lower peak LR 2-3x, lengthen warmup, or verify input_lengths / 8x downsampling."
                 )
                 if is_main:
-                    print(msg)
+                    _log(msg)
                     _save_checkpoint(last_ckpt_path, raw_model, model_cfg, train_cfg, optimizer, scheduler, scaler, opt_step, best_val_wer)
                 raise RuntimeError(msg)
 
             # Validation evaluation (5 signals: val loss, blank ratio, CER/WER Sub/Del/Ins, 3 fixed samples)
             if is_main and val_batches and (opt_step % train_cfg.eval_every_steps == 0 or opt_step == steps_target):
+                eval_t0 = time.monotonic()
                 eval_res = evaluate_validation(
                     raw_model=raw_model,
                     frontend=frontend,
@@ -792,14 +865,23 @@ def train_stage1(
                     tokenizer=tokenizer,
                     num_fixed_samples=train_cfg.num_fixed_dev_samples,
                 )
-                print(
-                    f"[Eval @step={opt_step}] val_loss={eval_res['val_loss']:.4f} "
+                eval_dur = _format_duration(time.monotonic() - eval_t0)
+                total_elapsed = _format_duration(time.monotonic() - train_start_t)
+                _log(
+                    f"[Eval @step={opt_step}] ({eval_dur}, elapsed={total_elapsed}) "
+                    f"val_loss={eval_res['val_loss']:.4f} "
                     f"blank={eval_res['val_blank_ratio']:.3f} cer={eval_res['cer']:.4f} "
                     f"wer={eval_res['wer']:.4f} (S={eval_res['wer_sub']:.3f}, "
                     f"D={eval_res['wer_del']:.3f}, I={eval_res['wer_ins']:.3f})"
                 )
                 for idx_s, (r_txt, h_txt) in enumerate(eval_res["fixed_samples"], start=1):
-                    print(f"  [DEV #{idx_s}] REF: {r_txt!r} | HYP: {h_txt!r}")
+                    _log(f"  [DEV #{idx_s}] REF: {r_txt!r} | HYP: {h_txt!r}")
+                if comet_exp is not None and eval_res["fixed_samples"]:
+                    sample_lines = "\n".join(
+                        f"[DEV #{idx_s}] REF: {r_txt!r} | HYP: {h_txt!r}"
+                        for idx_s, (r_txt, h_txt) in enumerate(eval_res["fixed_samples"], start=1)
+                    )
+                    comet_exp.log_text(sample_lines, step=opt_step)
 
                 _log_metrics(
                     {
@@ -814,7 +896,7 @@ def train_stage1(
                     opt_step,
                     jsonl_path,
                     tb_writer,
-                    wandb_run,
+                    comet_exp,
                 )
 
                 if eval_res["wer"] < best_val_wer:
@@ -831,11 +913,11 @@ def train_stage1(
                         opt_step,
                         best_val_wer,
                     )
-                    print(f"[Stage 1] New best val_wer={best_val_wer:.4f} saved to {best_ckpt_path}")
+                    _log(f"[Stage 1] New best val_wer={best_val_wer:.4f} saved to {best_ckpt_path}")
                 else:
                     no_improve_evals += 1
                     if train_cfg.early_stop_patience is not None and no_improve_evals >= train_cfg.early_stop_patience:
-                        print(f"[Stage 1] Early stopping triggered after {no_improve_evals} evals without improvement.")
+                        _log(f"[Stage 1] Early stopping triggered after {no_improve_evals} evals without improvement.")
                         break
 
             # Periodic checkpoint survival
@@ -851,6 +933,7 @@ def train_stage1(
                     opt_step,
                     best_val_wer,
                 )
+                _log(f"[Stage 1] Saved periodic checkpoint @step={opt_step} -> {last_ckpt_path}")
 
             if opt_step >= steps_target:
                 break
@@ -884,11 +967,11 @@ def train_stage1(
             opt_step,
             best_val_wer,
         )
-        print(f"[Stage 1] Saved base checkpoint to {ckpt_path}")
+        _log(f"[Stage 1] Saved base checkpoint to {ckpt_path}")
         if tb_writer is not None:
             tb_writer.close()
-        if wandb_run is not None:
-            wandb_run.finish()
+        if comet_exp is not None:
+            comet_exp.end()
 
     if is_ddp:
         dist.barrier()
@@ -917,7 +1000,10 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--num_workers", type=int, default=None)
     parser.add_argument("--amp_dtype", choices=["auto", "bf16", "fp16", "fp32"], default=None)
     parser.add_argument("--tensorboard", action="store_true")
-    parser.add_argument("--wandb", action="store_true")
+    parser.add_argument("--comet", action="store_true")
+    parser.add_argument("--comet_project", type=str, default=None)
+    parser.add_argument("--comet_workspace", type=str, default=None)
+    parser.add_argument("--comet_experiment_key", type=str, default=None)
     parser.add_argument("--smoke_test", action="store_true")
     return parser.parse_args()
 
@@ -965,8 +1051,14 @@ def main() -> None:
         train_cfg.amp_dtype = args.amp_dtype
     if args.tensorboard:
         train_cfg.use_tensorboard = True
-    if args.wandb:
-        train_cfg.use_wandb = True
+    if args.comet:
+        train_cfg.use_comet = True
+    if args.comet_project is not None:
+        train_cfg.comet_project = args.comet_project
+    if args.comet_workspace is not None:
+        train_cfg.comet_workspace = args.comet_workspace
+    if args.comet_experiment_key is not None:
+        train_cfg.comet_experiment_key = args.comet_experiment_key
     if args.smoke_test:
         train_cfg.smoke_test = True
 

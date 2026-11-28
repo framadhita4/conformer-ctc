@@ -135,8 +135,10 @@ class BaseTrainConfig:
     save_every_steps: int = 1000
     num_fixed_dev_samples: int = 3
     use_tensorboard: bool = False
-    use_wandb: bool = False
-    wandb_project: str = "turboctc-id"
+    use_comet: bool = False
+    comet_project: str = "turboctc-id"
+    comet_workspace: Optional[str] = None
+    comet_experiment_key: Optional[str] = None
     early_stop_patience: Optional[int] = None
     abort_on_blank_collapse_step: Optional[int] = None
 

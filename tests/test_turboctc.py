@@ -593,6 +593,128 @@ class TestTurboCTC(unittest.TestCase):
             self.assertEqual(done_msgs[0][2], 0)  # skipped_audio == 0 because seg_missing skipped before sf.info
             self.assertEqual(done_msgs[0][3], 1)  # matched_tsv == 1
 
+    def test_hf_shard_uploader_deletes_local_shards_and_slices(self):
+        from turboctc.prepare_gigaspeech2 import _HFShardUploader, _parse_hf_slice, filter_and_prepare_records
+
+        self.assertEqual(_parse_hf_slice("1/4"), (1, 4))
+        with self.assertRaises(ValueError):
+            _parse_hf_slice("4/4")
+
+        sr = 16000
+        samples = [
+            {
+                "id": f"utt_{i:04d}",
+                "sample_rate": sr,
+                "duration": 1.0,
+                "text": "selamat pagi indonesia",
+                "audio_array": (np.sin(2 * np.pi * 220.0 * np.arange(sr) / sr) * 0.1).astype(np.float32),
+            }
+            for i in range(6)
+        ]
+
+        class _DummyTok:
+            def encode(self, text):
+                return [2, 3, 4]
+
+        uploaded = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            uploader = _HFShardUploader(
+                repo_id="user/test-ds",
+                base_dir=tmpdir,
+                delete_after_upload=True,
+                max_pending=2,
+                upload_fn=lambda local_p, repo_p: uploaded.append((local_p, repo_p)),
+            )
+            stats = filter_and_prepare_records(
+                samples=samples,
+                tokenizer=_DummyTok(),
+                output_dir=tmpdir,
+                split_name="train",
+                write_tar_shards=True,
+                shard_size_mb=1,
+                num_workers=1,
+                shard_subdir="train_shards/part0",
+                manifest_name="train_part0.jsonl",
+                on_shard_closed=uploader.enqueue,
+            )
+            uploader.close(extra_files=[os.path.join(tmpdir, "train_part0.jsonl")])
+            self.assertEqual(stats["kept"], 6)
+            # All uploaded tar shards were deleted locally to preserve disk
+            self.assertTrue(any(repo_p.startswith("train_shards/part0/shard-") for _, repo_p in uploaded))
+            self.assertTrue(any(repo_p == "train_part0.jsonl" for _, repo_p in uploaded))
+            remaining_tars = os.listdir(os.path.join(tmpdir, "train_shards", "part0"))
+            self.assertEqual(remaining_tars, [])
+
+    def test_comet_logger_init_and_metrics(self):
+        import sys
+        import types
+        from turboctc.train_stage1_base import _init_loggers, _log_metrics
+
+        created = []
+
+        class _FakeExp:
+            def __init__(self, key="exp-key-1", **kwargs):
+                self._key = key
+                self.kwargs = kwargs
+                self.params = {}
+                self.metrics = []
+                self.ended = False
+                created.append(("new", kwargs))
+
+            def get_key(self):
+                return self._key
+
+            def log_parameters(self, p):
+                self.params.update(p)
+
+            def log_metrics(self, m, step=None):
+                self.metrics.append((step, dict(m)))
+
+            def end(self):
+                self.ended = True
+
+        class _FakeExistingExp(_FakeExp):
+            def __init__(self, previous_experiment, **kwargs):
+                super().__init__(key=previous_experiment, **kwargs)
+                created[-1] = ("existing", {"previous_experiment": previous_experiment, **kwargs})
+
+        fake_comet = types.ModuleType("comet_ml")
+        fake_comet.Experiment = _FakeExp
+        fake_comet.ExistingExperiment = _FakeExistingExp
+
+        old_mod = sys.modules.get("comet_ml")
+        sys.modules["comet_ml"] = fake_comet
+        try:
+            model_cfg = TurboCTCConfig(hidden_dim=64, num_layers=2, num_heads=2, head_dim=32)
+            train_cfg = BaseTrainConfig(
+                use_comet=True,
+                comet_project="test-proj",
+                comet_workspace="test-ws",
+            )
+            self.assertFalse(hasattr(train_cfg, "use_wandb"))
+
+            _, exp = _init_loggers(train_cfg, model_cfg, is_main=True)
+            self.assertIsNotNone(exp)
+            self.assertEqual(train_cfg.comet_experiment_key, "exp-key-1")
+            self.assertEqual(created[0][0], "new")
+            self.assertEqual(created[0][1]["project_name"], "test-proj")
+            self.assertEqual(created[0][1]["workspace"], "test-ws")
+            self.assertIn("model/hidden_dim", exp.params)
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                jpath = os.path.join(tmpdir, "metrics.jsonl")
+                _log_metrics({"train/ctc_total": 1.25}, 10, jpath, None, exp)
+                self.assertEqual(exp.metrics, [(10, {"train/ctc_total": 1.25})])
+
+            _, resumed_exp = _init_loggers(train_cfg, model_cfg, is_main=True)
+            self.assertEqual(created[1][0], "existing")
+            self.assertEqual(created[1][1]["previous_experiment"], "exp-key-1")
+        finally:
+            if old_mod is None:
+                sys.modules.pop("comet_ml", None)
+            else:
+                sys.modules["comet_ml"] = old_mod
+
 
 if __name__ == "__main__":
     unittest.main()
