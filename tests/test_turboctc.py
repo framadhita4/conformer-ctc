@@ -391,6 +391,7 @@ class TestTurboCTC(unittest.TestCase):
         from turboctc.prepare_gigaspeech2 import (
             _iter_hf_gigaspeech2_id,
             _iter_hf_gigaspeech2_texts,
+            filter_and_prepare_records,
             train_tokenizer_from_texts,
         )
 
@@ -400,16 +401,31 @@ class TestTurboCTC(unittest.TestCase):
             def cast_column(self, col, feat):
                 return self
 
+        wav_buf = io.BytesIO()
+        with wave.open(wav_buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes((np.sin(2 * np.pi * 220.0 * np.arange(16000) / 16000) * 8000).astype(np.int16).tobytes())
+        raw_wav_bytes = wav_buf.getvalue()
+
         fake_rows = _FakeStreamDataset(
             [
                 {"audio": None, "__key__": "seg_none"},
                 {"audio": {"array": None, "sampling_rate": 16000, "path": "seg_null.wav"}},
+                {"audio": {"bytes": b"not-a-wav", "path": "seg_corrupt.wav"}},
                 {"audio": {"array": np.zeros(0, dtype=np.float32), "sampling_rate": 16000, "path": "seg_empty.wav"}},
                 {
                     "audio": {
                         "array": np.ones(16000, dtype=np.float32) * 0.1,
                         "sampling_rate": 16000,
                         "path": "audio/seg_001.wav",
+                    }
+                },
+                {
+                    "audio": {
+                        "bytes": raw_wav_bytes,
+                        "path": "tar://audio/seg_002.wav::https://huggingface.co/datasets/speechcolab/gigaspeech2/resolve/main/data/id/train/0.tar.gz",
                     }
                 },
             ]
@@ -430,10 +446,28 @@ class TestTurboCTC(unittest.TestCase):
 
             with mock.patch.dict(sys.modules, {"datasets": fake_datasets, "huggingface_hub": fake_hf_hub}):
                 samples = list(_iter_hf_gigaspeech2_id(split="train"))
-                self.assertEqual(len(samples), 1)
+                self.assertEqual(len(samples), 2)
                 self.assertEqual(samples[0]["id"], "seg_001")
                 self.assertEqual(samples[0]["text"], "Selamat pagi Indonesia")
                 self.assertAlmostEqual(samples[0]["duration"], 1.0, places=4)
+                self.assertEqual(samples[1]["id"], "seg_002")
+                self.assertEqual(samples[1]["text"], "Apa kabar semua")
+                self.assertIn("audio_bytes", samples[1])
+
+                class _DummyTok:
+                    def encode(self, text):
+                        return [2, 3, 4]
+
+                stats = filter_and_prepare_records(
+                    samples=samples,
+                    tokenizer=_DummyTok(),
+                    output_dir=os.path.join(tmpdir, "out"),
+                    split_name="train",
+                    write_tar_shards=True,
+                    log_every=1,
+                )
+                self.assertEqual(stats["kept"], 2)
+                self.assertTrue(os.path.exists(os.path.join(tmpdir, "out", "train_shards", "shard-000000.tar")))
 
                 texts = list(_iter_hf_gigaspeech2_texts(split="train", max_samples=2))
                 self.assertEqual(texts, ["Selamat pagi Indonesia", "Apa kabar semua"])

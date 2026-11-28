@@ -64,8 +64,8 @@ def _load_hf_tsv_map(tsv_filename: str) -> Dict[str, str]:
     return mapping
 
 
-def _extract_hf_audio(row: Dict) -> Optional[Tuple[object, int, Optional[str]]]:
-    """Safely extract `(array, sample_rate, path)` from an HF dataset row, or `None` if unavailable."""
+def _extract_hf_audio(row: Dict) -> Optional[Dict]:
+    """Safely extract audio payload + metadata from an HF dataset row, or `None` if unavailable."""
     audio = row.get("audio")
     if audio is None:
         audio = row.get("wav")
@@ -80,21 +80,40 @@ def _extract_hf_audio(row: Dict) -> Optional[Tuple[object, int, Optional[str]]]:
             sr_int = int(sr)
             if sr_int <= 0 or len(arr) == 0:
                 return None
-            return arr, sr_int, path
+            return {
+                "audio_array": arr,
+                "sample_rate": sr_int,
+                "duration": float(len(arr) / float(sr_int)),
+                "path": path,
+            }
         raw_bytes = audio.get("bytes")
-        if raw_bytes is not None:
+        if raw_bytes:
             import soundfile as sf
 
-            arr, sr_val = sf.read(io.BytesIO(raw_bytes), dtype="float32")
-            sr_int = int(sr_val)
-            if sr_int <= 0 or len(arr) == 0:
+            try:
+                info = sf.info(io.BytesIO(raw_bytes))
+            except Exception:
                 return None
-            return arr, sr_int, path
+            sr_int = int(info.samplerate)
+            if sr_int <= 0 or info.frames <= 0:
+                return None
+            ext = os.path.splitext(str(path or ""))[1].lstrip(".").lower() or "wav"
+            return {
+                "audio_bytes": raw_bytes,
+                "audio_ext": ext,
+                "sample_rate": sr_int,
+                "channels": int(info.channels),
+                "duration": float(info.frames / float(sr_int)),
+                "path": path,
+            }
         return None
 
     # Support datasets >= 4.0 torchcodec AudioDecoder objects
     if hasattr(audio, "get_all_samples"):
-        decoded = audio.get_all_samples()
+        try:
+            decoded = audio.get_all_samples()
+        except Exception:
+            return None
         data = decoded.data
         if data.ndim > 1:
             data = data.mean(dim=0)
@@ -102,7 +121,12 @@ def _extract_hf_audio(row: Dict) -> Optional[Tuple[object, int, Optional[str]]]:
         sr_int = int(decoded.sample_rate)
         if sr_int <= 0 or len(arr) == 0:
             return None
-        return arr, sr_int, getattr(audio, "path", None)
+        return {
+            "audio_array": arr,
+            "sample_rate": sr_int,
+            "duration": float(len(arr) / float(sr_int)),
+            "path": getattr(audio, "path", None),
+        }
 
     return None
 
@@ -113,7 +137,10 @@ def _extract_segment_id(row: Dict, audio_path: Optional[str], default_id: str) -
         if val is not None and str(val).strip():
             return str(val).strip()
     if audio_path:
-        stem = os.path.splitext(os.path.basename(str(audio_path)))[0]
+        # Handle fsspec chained archive paths such as:
+        # "tar://audio/Y0000000000_3141592.wav::https://huggingface.co/.../0.tar.gz"
+        inner_path = str(audio_path).split("::", 1)[0]
+        stem = os.path.splitext(os.path.basename(inner_path))[0]
         if stem:
             return stem
     return default_id
@@ -191,13 +218,17 @@ def _iter_hf_gigaspeech2_id(split: str = "train", max_samples: Optional[int] = N
 
     hf_split, tsv_filename = _resolve_hf_split_and_tsv(split)
     ds = load_dataset("speechcolab/gigaspeech2", "id", split=hf_split, streaming=True)
-    ds = _cast_hf_audio_column(ds, decode=True, sampling_rate=16000)
+    # Keep encoded bytes lazy so dropped/unrefined rows skip audio decoding & resampling entirely.
+    ds = _cast_hf_audio_column(ds, decode=False)
 
     tsv_map: Optional[Dict[str, str]] = None
     tsv_load_failed = False
     yielded = 0
     skipped_audio = 0
+    matched_tsv = 0
+    warned_no_tsv_match = False
 
+    print(f"[Gate 1] Opening HuggingFace stream `speechcolab/gigaspeech2` (id/{hf_split})...", flush=True)
     for i, row in enumerate(ds):
         if max_samples is not None and yielded >= max_samples:
             break
@@ -205,35 +236,55 @@ def _iter_hf_gigaspeech2_id(split: str = "train", max_samples: Optional[int] = N
         if extracted is None:
             skipped_audio += 1
             continue
-        arr, sr, audio_path = extracted
-        dur = float(len(arr) / float(sr))
+        audio_path = extracted.get("path")
+        dur = float(extracted["duration"])
         seg_id = _extract_segment_id(row, audio_path, f"{split}_{i:08d}")
 
         text = row.get("text") or row.get("sentence") or ""
         if not text and tsv_filename is not None and not tsv_load_failed:
             if tsv_map is None:
                 try:
+                    print(f"[Gate 1] Loading HF transcript table `{tsv_filename}`...", flush=True)
                     tsv_map = _load_hf_tsv_map(tsv_filename)
+                    print(f"[Gate 1] Loaded {len(tsv_map):,} transcripts from `{tsv_filename}`.", flush=True)
                 except Exception as exc:
                     tsv_load_failed = True
                     tsv_map = {}
-                    print(f"[Gate 1] Warning: failed to load `{tsv_filename}` from HuggingFace Hub ({exc}).")
+                    print(f"[Gate 1] Warning: failed to load `{tsv_filename}` from HuggingFace Hub ({exc}).", flush=True)
             text = tsv_map.get(seg_id, "")
             if not text and audio_path:
-                text = tsv_map.get(os.path.splitext(str(audio_path))[0], "")
+                inner_path = str(audio_path).split("::", 1)[0]
+                text = tsv_map.get(os.path.splitext(inner_path)[0], "")
+            if text:
+                matched_tsv += 1
+            elif not warned_no_tsv_match and yielded >= 200 and matched_tsv == 0 and tsv_map:
+                sample_keys = list(tsv_map.keys())[:3]
+                print(
+                    f"[Gate 1] Warning: 0/{yielded} rows matched `{tsv_filename}` "
+                    f"(last seg_id={seg_id!r}, audio_path={audio_path!r}, sample_tsv_keys={sample_keys!r}).",
+                    flush=True,
+                )
+                warned_no_tsv_match = True
 
-        yield {
+        sample: Dict = {
             "id": seg_id.replace("/", "_"),
-            "audio_array": arr,
-            "sample_rate": sr,
+            "sample_rate": extracted["sample_rate"],
             "duration": dur,
             "text": text,
             "dataset": f"gigaspeech2_id_{split}",
         }
+        if "audio_array" in extracted:
+            sample["audio_array"] = extracted["audio_array"]
+        else:
+            sample["audio_bytes"] = extracted["audio_bytes"]
+            sample["audio_ext"] = extracted["audio_ext"]
+            sample["channels"] = extracted.get("channels", 1)
+
+        yield sample
         yielded += 1
 
     if skipped_audio > 0:
-        print(f"[Gate 1] Skipped {skipped_audio} HuggingFace rows with missing or empty audio.")
+        print(f"[Gate 1] Skipped {skipped_audio} HuggingFace rows with missing/corrupt audio.", flush=True)
 
 
 def _iter_tsv_samples(tsv_path: str, dataset_name: str = "gigaspeech2_id") -> Iterator[Dict]:
@@ -264,6 +315,24 @@ def _iter_tsv_samples(tsv_path: str, dataset_name: str = "gigaspeech2_id") -> It
             }
 
 
+def _encode_audio_bytes_to_16k_flac(raw_bytes: bytes, target_sr: int = 16000) -> bytes:
+    """Decode raw audio bytes, normalize to mono `target_sr`, and encode as FLAC."""
+    import numpy as np
+    import soundfile as sf
+
+    arr, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+    if arr.ndim > 1:
+        arr = arr.mean(axis=-1)
+    if int(sr) != target_sr and len(arr) > 0:
+        new_len = max(1, int(round(len(arr) * float(target_sr) / float(sr))))
+        x_old = np.linspace(0.0, 1.0, num=len(arr), endpoint=False)
+        x_new = np.linspace(0.0, 1.0, num=new_len, endpoint=False)
+        arr = np.interp(x_new, x_old, arr).astype(np.float32)
+    audio_buf = io.BytesIO()
+    sf.write(audio_buf, arr, target_sr, format="FLAC")
+    return audio_buf.getvalue()
+
+
 def filter_and_prepare_records(
     samples: Iterable[Dict],
     tokenizer: IndonesianBPETokenizer,
@@ -275,6 +344,7 @@ def filter_and_prepare_records(
     write_tar_shards: bool = False,
     shard_size_mb: int = 512,
     frame_rate_hz: float = 12.5,
+    log_every: int = 1000,
 ) -> Dict[str, float]:
     """Filter samples on CPU and export either JSONL manifest or WebDataset `.tar` shards."""
     os.makedirs(output_dir, exist_ok=True)
@@ -300,9 +370,26 @@ def filter_and_prepare_records(
         os.makedirs(shard_dir, exist_ok=True)
         tar_fh = tarfile.open(os.path.join(shard_dir, f"shard-{shard_idx:06d}.tar"), "w")
 
+    print(
+        f"[Gate 1] Filtering & preparing `{split_name}` "
+        f"(write_tar_shards={write_tar_shards}, max_hours={max_hours})...",
+        flush=True,
+    )
+
     with open(manifest_path, "w", encoding="utf-8") as mf:
         for sample in samples:
             stats["total_seen"] += 1
+            if log_every > 0 and stats["total_seen"] % log_every == 0:
+                print(
+                    f"[Gate 1] `{split_name}` progress: seen={stats['total_seen']:,} | "
+                    f"kept={stats['kept']:,} ({kept_sec / 3600.0:.2f}h) | "
+                    f"dropped(dur={stats['dropped_duration']:,}, "
+                    f"text={stats['dropped_empty_text']:,}, "
+                    f"ctc={stats['dropped_ctc_length']:,}) | "
+                    f"shards={shard_idx + 1}",
+                    flush=True,
+                )
+
             dur = float(sample["duration"])
             if dur < min_duration_sec or dur > max_duration_sec:
                 stats["dropped_duration"] += 1
@@ -330,7 +417,6 @@ def filter_and_prepare_records(
                 "text": norm_text,
                 "token_ids": token_ids,
             }
-            mf.write(json.dumps(record, ensure_ascii=False) + "\n")
 
             if tar_fh is not None:
                 if "audio_array" in sample:
@@ -340,13 +426,24 @@ def filter_and_prepare_records(
                     sf.write(audio_buf, sample["audio_array"], int(sample["sample_rate"]), format="FLAC")
                     audio_bytes = audio_buf.getvalue()
                     audio_ext = "flac"
+                elif "audio_bytes" in sample:
+                    if (
+                        sample.get("audio_ext") == "flac"
+                        and int(sample.get("sample_rate", 0)) == 16000
+                        and int(sample.get("channels", 1)) == 1
+                    ):
+                        audio_bytes = sample["audio_bytes"]
+                    else:
+                        audio_bytes = _encode_audio_bytes_to_16k_flac(sample["audio_bytes"], target_sr=16000)
+                    audio_ext = "flac"
                 elif sample.get("audio_path"):
                     with open(sample["audio_path"], "rb") as af:
                         audio_bytes = af.read()
                     audio_ext = os.path.splitext(sample["audio_path"])[1].lstrip(".") or "wav"
                 else:
-                    raise ValueError("Tar shard export requires `audio_array` or `audio_path`")
+                    raise ValueError("Tar shard export requires `audio_array`, `audio_bytes`, or `audio_path`")
 
+                mf.write(json.dumps(record, ensure_ascii=False) + "\n")
                 meta_bytes = json.dumps(record, ensure_ascii=False).encode("utf-8")
                 for fname, payload in [(f"{key}.{audio_ext}", audio_bytes), (f"{key}.json", meta_bytes)]:
                     info = tarfile.TarInfo(name=fname)
@@ -362,6 +459,8 @@ def filter_and_prepare_records(
                         os.path.join(output_dir, f"{split_name}_shards", f"shard-{shard_idx:06d}.tar"),
                         "w",
                     )
+            else:
+                mf.write(json.dumps(record, ensure_ascii=False) + "\n")
 
             stats["kept"] += 1
             kept_sec += dur
