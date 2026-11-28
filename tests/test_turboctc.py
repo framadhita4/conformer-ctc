@@ -475,6 +475,124 @@ class TestTurboCTC(unittest.TestCase):
             with self.assertRaises(ValueError):
                 train_tokenizer_from_texts(["   ", "[MUSIC]"], output_prefix=os.path.join(tmpdir, "tok"))
 
+    def test_prepare_gigaspeech2_multiprocess_and_sqlite_tsv_lookup(self):
+        import soundfile as sf
+        from turboctc.prepare_gigaspeech2 import (
+            _TsvLookup,
+            _build_sqlite_tsv_index,
+            _hf_shard_worker,
+            filter_and_prepare_records,
+            train_tokenizer_from_texts,
+        )
+        from turboctc.text import IndonesianBPETokenizer
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Train a tiny real SentencePiece tokenizer so spawned workers can load model_path
+            tok_prefix = os.path.join(tmpdir, "spm_test")
+            tok_path = train_tokenizer_from_texts(
+                [
+                    "selamat pagi indonesia apa kabar semua hari ini",
+                    "saya mau makan nasi goreng di jakarta",
+                    "terima kasih banyak atas bantuannya",
+                ]
+                * 50,
+                output_prefix=tok_prefix,
+                vocab_size=64,
+                num_threads=2,
+            )
+            tokenizer = IndonesianBPETokenizer(tok_path)
+
+            # Create stereo 48kHz WAV bytes to test resampling + mono FLAC conversion
+            sr_in = 48000
+            t = np.arange(sr_in) / sr_in
+            mono = (np.sin(2 * np.pi * 220.0 * t) * 0.2).astype(np.float32)
+            stereo = np.stack([mono, mono], axis=-1)
+            wav_buf = io.BytesIO()
+            sf.write(wav_buf, stereo, sr_in, format="WAV")
+            wav_bytes = wav_buf.getvalue()
+
+            samples = [
+                {
+                    "id": f"utt_{i:04d}",
+                    "sample_rate": sr_in,
+                    "duration": 1.0,
+                    "text": "selamat pagi indonesia",
+                    "audio_bytes": wav_bytes,
+                    "audio_ext": "wav",
+                    "channels": 2,
+                }
+                for i in range(40)
+            ]
+            # Add samples that should be dropped
+            samples.append({"id": "short", "duration": 0.1, "text": "selamat pagi", "audio_bytes": wav_bytes})
+            samples.append({"id": "empty_txt", "duration": 1.0, "text": "[MUSIC]", "audio_bytes": wav_bytes})
+
+            out_dir = os.path.join(tmpdir, "mp_out")
+            stats = filter_and_prepare_records(
+                samples=samples,
+                tokenizer=tokenizer,
+                output_dir=out_dir,
+                split_name="train",
+                max_hours=0.01,  # 36s -> caps at 36 kept samples
+                write_tar_shards=True,
+                log_every=20,
+                num_workers=2,
+            )
+            self.assertEqual(stats["kept"], 36)
+            self.assertAlmostEqual(stats["kept_hours"], 0.01, places=3)
+            shard_file = os.path.join(out_dir, "train_shards", "shard-000000.tar")
+            self.assertTrue(os.path.exists(shard_file))
+            with tarfile.open(shard_file, "r") as tf:
+                first_flac = next(m for m in tf.getmembers() if m.name.endswith(".flac"))
+                flac_bytes = tf.extractfile(first_flac).read()
+                info = sf.info(io.BytesIO(flac_bytes))
+                self.assertEqual(info.samplerate, 16000)
+                self.assertEqual(info.channels, 1)
+
+            # Verify SQLite TSV lookup and _hf_shard_worker pre-filtering
+            tsv_path = os.path.join(tmpdir, "refined.tsv")
+            with open(tsv_path, "w", encoding="utf-8") as f:
+                f.write("seg_match\tselamat pagi indonesia\n")
+            db_path = os.path.join(tmpdir, "tsv.sqlite")
+            self.assertEqual(_build_sqlite_tsv_index(tsv_path, db_path), 1)
+            lookup = _TsvLookup(sqlite_path=db_path)
+            self.assertEqual(lookup.lookup("seg_match"), "selamat pagi indonesia")
+            self.assertEqual(lookup.lookup("seg_missing"), "")
+            lookup.close()
+
+            import queue as queue_mod
+            import threading
+
+            q = queue_mod.Queue()
+            ev = threading.Event()
+            fake_shard = [
+                {"audio": None, "wav": {"bytes": b"corrupt", "path": "0/91/seg_missing.wav"}, "__key__": "0/91/seg_missing"},  # skipped before sf.info!
+                {"audio": None, "wav": {"bytes": wav_bytes, "path": "0/91/seg_match.wav"}, "__key__": "0/91/seg_match"},
+            ]
+            _hf_shard_worker(
+                worker_id=0,
+                ds_shard=fake_shard,
+                split="train",
+                tsv_map=None,
+                tsv_sqlite_path=db_path,
+                tok_model_path=tok_path,
+                min_duration_sec=0.5,
+                max_duration_sec=25.0,
+                frame_rate_hz=12.5,
+                write_tar_shards=True,
+                result_queue=q,
+                stop_event=ev,
+            )
+            msgs = []
+            while not q.empty():
+                msgs.append(q.get_nowait())
+            kept_msgs = [m for m in msgs if m[0] == "kept"]
+            done_msgs = [m for m in msgs if m[0] == "done"]
+            self.assertEqual(len(kept_msgs), 1)
+            self.assertEqual(kept_msgs[0][1][0], "0_91_seg_match")
+            self.assertEqual(done_msgs[0][2], 0)  # skipped_audio == 0 because seg_missing skipped before sf.info
+            self.assertEqual(done_msgs[0][3], 1)  # matched_tsv == 1
+
 
 if __name__ == "__main__":
     unittest.main()

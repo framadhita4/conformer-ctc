@@ -81,6 +81,7 @@ class IndonesianBPETokenizer:
         vocab_size: int = 2048,
         character_coverage: float = 1.0,
         input_sentence_size: int = 2_000_000,
+        num_threads: Optional[int] = None,
     ) -> str:
         """Train a SentencePiece BPE model with ID 0 reserved for `<blank>`."""
         try:
@@ -95,6 +96,7 @@ class IndonesianBPETokenizer:
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
 
+        threads = max(1, int(num_threads)) if num_threads is not None else max(1, os.cpu_count() or 1)
         spm.SentencePieceTrainer.train(
             input=input_txt_path,
             model_prefix=model_prefix,
@@ -109,6 +111,7 @@ class IndonesianBPETokenizer:
             input_sentence_size=input_sentence_size,
             shuffle_input_sentence=True,
             byte_fallback=False,
+            num_threads=threads,
         )
         return f"{model_prefix}.model"
 
