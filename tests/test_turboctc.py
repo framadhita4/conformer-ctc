@@ -383,6 +383,64 @@ class TestTurboCTC(unittest.TestCase):
             self.assertIn("wer_sub", eval_res)
             self.assertEqual(len(eval_res["fixed_samples"]), 3)
 
+    def test_prepare_gigaspeech2_skips_none_audio_and_uses_tsv_fallback(self):
+        import sys
+        import types
+        from unittest import mock
+
+        from turboctc.prepare_gigaspeech2 import (
+            _iter_hf_gigaspeech2_id,
+            _iter_hf_gigaspeech2_texts,
+            train_tokenizer_from_texts,
+        )
+
+        class _FakeStreamDataset(list):
+            column_names = ["audio"]
+
+            def cast_column(self, col, feat):
+                return self
+
+        fake_rows = _FakeStreamDataset(
+            [
+                {"audio": None, "__key__": "seg_none"},
+                {"audio": {"array": None, "sampling_rate": 16000, "path": "seg_null.wav"}},
+                {"audio": {"array": np.zeros(0, dtype=np.float32), "sampling_rate": 16000, "path": "seg_empty.wav"}},
+                {
+                    "audio": {
+                        "array": np.ones(16000, dtype=np.float32) * 0.1,
+                        "sampling_rate": 16000,
+                        "path": "audio/seg_001.wav",
+                    }
+                },
+            ]
+        )
+
+        fake_datasets = types.ModuleType("datasets")
+        fake_datasets.Audio = lambda sampling_rate=16000, decode=True: ("Audio", sampling_rate, decode)
+        fake_datasets.load_dataset = lambda *args, **kwargs: fake_rows
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tsv_file = os.path.join(tmpdir, "train_refined.tsv")
+            with open(tsv_file, "w", encoding="utf-8") as f:
+                f.write("seg_001\tSelamat pagi Indonesia\n")
+                f.write("seg_002\tApa kabar semua\n")
+
+            fake_hf_hub = types.ModuleType("huggingface_hub")
+            fake_hf_hub.hf_hub_download = lambda **kwargs: tsv_file
+
+            with mock.patch.dict(sys.modules, {"datasets": fake_datasets, "huggingface_hub": fake_hf_hub}):
+                samples = list(_iter_hf_gigaspeech2_id(split="train"))
+                self.assertEqual(len(samples), 1)
+                self.assertEqual(samples[0]["id"], "seg_001")
+                self.assertEqual(samples[0]["text"], "Selamat pagi Indonesia")
+                self.assertAlmostEqual(samples[0]["duration"], 1.0, places=4)
+
+                texts = list(_iter_hf_gigaspeech2_texts(split="train", max_samples=2))
+                self.assertEqual(texts, ["Selamat pagi Indonesia", "Apa kabar semua"])
+
+            with self.assertRaises(ValueError):
+                train_tokenizer_from_texts(["   ", "[MUSIC]"], output_prefix=os.path.join(tmpdir, "tok"))
+
 
 if __name__ == "__main__":
     unittest.main()

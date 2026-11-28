@@ -24,31 +24,216 @@ from turboctc.text import (
 )
 
 
-def _iter_hf_gigaspeech2_id(split: str = "train", max_samples: Optional[int] = None) -> Iterator[Dict]:
+_HF_SPLIT_TO_TSV: Dict[str, Tuple[str, str]] = {
+    "train": ("train", "data/id/train_refined.tsv"),
+    "train_refined": ("train", "data/id/train_refined.tsv"),
+    "train_raw": ("train", "data/id/train_raw.tsv"),
+    "dev": ("dev", "data/id/dev.tsv"),
+    "test": ("test", "data/id/test.tsv"),
+}
+
+
+def _resolve_hf_split_and_tsv(split: str) -> Tuple[str, Optional[str]]:
+    if split in _HF_SPLIT_TO_TSV:
+        return _HF_SPLIT_TO_TSV[split]
+    return split, None
+
+
+def _load_hf_tsv_map(tsv_filename: str) -> Dict[str, str]:
+    """Download and parse `<segment_id>\\t<text>` TSV from `speechcolab/gigaspeech2`."""
+    from huggingface_hub import hf_hub_download
+
+    local_path = hf_hub_download(
+        repo_id="speechcolab/gigaspeech2",
+        filename=tsv_filename,
+        repo_type="dataset",
+    )
+    mapping: Dict[str, str] = {}
+    with open(local_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            parts = line.split("\t", 1)
+            if len(parts) < 2:
+                continue
+            seg_id = parts[0].strip()
+            text = parts[1].strip()
+            if seg_id:
+                mapping[seg_id] = text
+    return mapping
+
+
+def _extract_hf_audio(row: Dict) -> Optional[Tuple[object, int, Optional[str]]]:
+    """Safely extract `(array, sample_rate, path)` from an HF dataset row, or `None` if unavailable."""
+    audio = row.get("audio")
+    if audio is None:
+        audio = row.get("wav")
+    if audio is None:
+        return None
+
+    if isinstance(audio, dict):
+        path = audio.get("path")
+        arr = audio.get("array")
+        sr = audio.get("sampling_rate")
+        if arr is not None and sr is not None:
+            sr_int = int(sr)
+            if sr_int <= 0 or len(arr) == 0:
+                return None
+            return arr, sr_int, path
+        raw_bytes = audio.get("bytes")
+        if raw_bytes is not None:
+            import soundfile as sf
+
+            arr, sr_val = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+            sr_int = int(sr_val)
+            if sr_int <= 0 or len(arr) == 0:
+                return None
+            return arr, sr_int, path
+        return None
+
+    # Support datasets >= 4.0 torchcodec AudioDecoder objects
+    if hasattr(audio, "get_all_samples"):
+        decoded = audio.get_all_samples()
+        data = decoded.data
+        if data.ndim > 1:
+            data = data.mean(dim=0)
+        arr = data.cpu().numpy()
+        sr_int = int(decoded.sample_rate)
+        if sr_int <= 0 or len(arr) == 0:
+            return None
+        return arr, sr_int, getattr(audio, "path", None)
+
+    return None
+
+
+def _extract_segment_id(row: Dict, audio_path: Optional[str], default_id: str) -> str:
+    for key in ("__key__", "segment_id", "id"):
+        val = row.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    if audio_path:
+        stem = os.path.splitext(os.path.basename(str(audio_path)))[0]
+        if stem:
+            return stem
+    return default_id
+
+
+def _cast_hf_audio_column(ds, decode: bool = True, sampling_rate: int = 16000):
+    from datasets import Audio
+
+    col_names = getattr(ds, "column_names", None)
+    audio_feat = Audio(sampling_rate=sampling_rate, decode=decode) if decode else Audio(decode=False)
+    if isinstance(col_names, (list, tuple)):
+        for col in ("audio", "wav"):
+            if col in col_names:
+                return ds.cast_column(col, audio_feat)
+        return ds
+    for col in ("audio", "wav"):
+        try:
+            return ds.cast_column(col, audio_feat)
+        except (KeyError, ValueError):
+            continue
+    return ds
+
+
+def _iter_hf_gigaspeech2_texts(split: str = "train", max_samples: Optional[int] = None) -> Iterator[str]:
+    """Stream transcripts for tokenizer training without downloading/decoding audio when TSV is available."""
+    hf_split, tsv_filename = _resolve_hf_split_and_tsv(split)
+    if tsv_filename is not None:
+        try:
+            from huggingface_hub import hf_hub_download
+
+            local_path = hf_hub_download(
+                repo_id="speechcolab/gigaspeech2",
+                filename=tsv_filename,
+                repo_type="dataset",
+            )
+            yielded = 0
+            with open(local_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    if max_samples is not None and yielded >= max_samples:
+                        break
+                    line = line.rstrip("\r\n")
+                    if not line:
+                        continue
+                    parts = line.split("\t", 1)
+                    if len(parts) < 2:
+                        continue
+                    yield parts[1].strip()
+                    yielded += 1
+            return
+        except Exception as exc:
+            print(f"[Gate 1] Warning: could not read HF TSV `{tsv_filename}` ({exc}); falling back to dataset stream.")
+
     try:
-        from datasets import Audio, load_dataset
+        from datasets import load_dataset
     except ImportError as exc:
         raise ImportError(
             "HuggingFace `datasets` is required for --source hf. Install with `pip install datasets`."
         ) from exc
 
-    ds = load_dataset("speechcolab/gigaspeech2", "id", split=split, streaming=True)
-    ds = ds.cast_column("audio", Audio(sampling_rate=16000))
+    ds = load_dataset("speechcolab/gigaspeech2", "id", split=hf_split, streaming=True)
+    ds = _cast_hf_audio_column(ds, decode=False)
     for i, row in enumerate(ds):
         if max_samples is not None and i >= max_samples:
             break
-        audio = row["audio"]
-        arr = audio["array"]
-        sr = int(audio["sampling_rate"])
+        yield str(row.get("text") or row.get("sentence") or "")
+
+
+def _iter_hf_gigaspeech2_id(split: str = "train", max_samples: Optional[int] = None) -> Iterator[Dict]:
+    try:
+        from datasets import load_dataset
+    except ImportError as exc:
+        raise ImportError(
+            "HuggingFace `datasets` is required for --source hf. Install with `pip install datasets`."
+        ) from exc
+
+    hf_split, tsv_filename = _resolve_hf_split_and_tsv(split)
+    ds = load_dataset("speechcolab/gigaspeech2", "id", split=hf_split, streaming=True)
+    ds = _cast_hf_audio_column(ds, decode=True, sampling_rate=16000)
+
+    tsv_map: Optional[Dict[str, str]] = None
+    tsv_load_failed = False
+    yielded = 0
+    skipped_audio = 0
+
+    for i, row in enumerate(ds):
+        if max_samples is not None and yielded >= max_samples:
+            break
+        extracted = _extract_hf_audio(row)
+        if extracted is None:
+            skipped_audio += 1
+            continue
+        arr, sr, audio_path = extracted
         dur = float(len(arr) / float(sr))
+        seg_id = _extract_segment_id(row, audio_path, f"{split}_{i:08d}")
+
+        text = row.get("text") or row.get("sentence") or ""
+        if not text and tsv_filename is not None and not tsv_load_failed:
+            if tsv_map is None:
+                try:
+                    tsv_map = _load_hf_tsv_map(tsv_filename)
+                except Exception as exc:
+                    tsv_load_failed = True
+                    tsv_map = {}
+                    print(f"[Gate 1] Warning: failed to load `{tsv_filename}` from HuggingFace Hub ({exc}).")
+            text = tsv_map.get(seg_id, "")
+            if not text and audio_path:
+                text = tsv_map.get(os.path.splitext(str(audio_path))[0], "")
+
         yield {
-            "id": str(row.get("__key__", row.get("segment_id", f"{split}_{i:08d}"))),
+            "id": seg_id.replace("/", "_"),
             "audio_array": arr,
             "sample_rate": sr,
             "duration": dur,
-            "text": row.get("text", row.get("sentence", "")),
+            "text": text,
             "dataset": f"gigaspeech2_id_{split}",
         }
+        yielded += 1
+
+    if skipped_audio > 0:
+        print(f"[Gate 1] Skipped {skipped_audio} HuggingFace rows with missing or empty audio.")
 
 
 def _iter_tsv_samples(tsv_path: str, dataset_name: str = "gigaspeech2_id") -> Iterator[Dict]:
@@ -208,6 +393,8 @@ def train_tokenizer_from_texts(
                 count += 1
                 if count >= max_lines:
                     break
+    if count == 0:
+        raise ValueError("No non-empty normalized transcripts were found to train the tokenizer.")
     return IndonesianBPETokenizer.train(
         input_txt_path=corpus_path,
         model_prefix=output_prefix,
@@ -244,8 +431,13 @@ def main() -> None:
     if args.train_tokenizer or tok_path is None:
         prefix = os.path.join(args.output_dir, f"spm_id_bpe{args.vocab_size}")
         print(f"[Gate 1] Training Indonesian BPE tokenizer (vocab_size={args.vocab_size}, blank_id=0)...")
+        text_iter = (
+            _iter_hf_gigaspeech2_texts(split=args.split, max_samples=args.max_samples)
+            if args.source == "hf"
+            else (row["text"] for row in _get_iter())
+        )
         tok_path = train_tokenizer_from_texts(
-            (row["text"] for row in _get_iter()),
+            text_iter,
             output_prefix=prefix,
             vocab_size=args.vocab_size,
         )
