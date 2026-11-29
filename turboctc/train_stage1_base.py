@@ -991,7 +991,7 @@ def train_stage1(
                         break
 
             # Periodic checkpoint survival
-            if is_main and (opt_step % train_cfg.save_every_steps == 0):
+            if is_main and train_cfg.save_every_steps > 0 and (opt_step % train_cfg.save_every_steps == 0):
                 _save_checkpoint(
                     last_ckpt_path,
                     raw_model,
@@ -1084,6 +1084,12 @@ def _parse_args() -> argparse.Namespace:
         help="Step at which to abort on blank collapse (<= 0 disables)",
     )
     parser.add_argument("--num_workers", type=int, default=None)
+    parser.add_argument(
+        "--save_every_steps",
+        type=int,
+        default=None,
+        help="Save periodic last.pt checkpoint every N steps (<= 0 disables)",
+    )
     parser.add_argument("--amp_dtype", choices=["auto", "bf16", "fp16", "fp32"], default=None)
     parser.add_argument("--tensorboard", action="store_true")
     parser.add_argument("--comet", action="store_true")
@@ -1151,6 +1157,8 @@ def main() -> None:
         )
     if args.num_workers is not None:
         train_cfg.num_workers = args.num_workers
+    if args.save_every_steps is not None:
+        train_cfg.save_every_steps = args.save_every_steps
     if args.amp_dtype is not None:
         train_cfg.amp_dtype = args.amp_dtype
     if args.tensorboard:

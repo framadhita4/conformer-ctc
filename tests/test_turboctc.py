@@ -921,6 +921,26 @@ class TestTurboCTC(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     list(bad_ds)
 
+    def test_stage1_cli_save_every_steps_flag(self):
+        import sys
+        from unittest import mock
+        from turboctc import train_stage1_base
+
+        captured = {}
+
+        def _fake_train_stage1(model_cfg, train_cfg):
+            captured["train_cfg"] = train_cfg
+            return "ok.pt"
+
+        with mock.patch.object(train_stage1_base, "train_stage1", side_effect=_fake_train_stage1):
+            with mock.patch.object(
+                sys,
+                "argv",
+                ["train_stage1_base.py", "--preset", "indonesian_full", "--save_every_steps", "200"],
+            ):
+                train_stage1_base.main()
+        self.assertEqual(captured["train_cfg"].save_every_steps, 200)
+
 
 if __name__ == "__main__":
     unittest.main()
