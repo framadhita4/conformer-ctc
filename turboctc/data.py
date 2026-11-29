@@ -1,12 +1,18 @@
 """Balanced data sampling, dynamic duration batching, streaming tar shards, and datasets."""
 
+import contextlib
 import glob
+import http.client
 import io
 import json
+import lzma
 import math
 import os
 import random
 import tarfile
+import time
+import warnings
+import zlib
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
@@ -475,13 +481,30 @@ def resolve_shard_urls(shard_spec: str) -> List[str]:
     return [spec] if os.path.exists(spec) else []
 
 
+_STREAM_READ_ERRORS = (
+    tarfile.TarError,
+    EOFError,
+    OSError,
+    http.client.HTTPException,
+    zlib.error,
+    lzma.LZMAError,
+)
+
+
+@contextlib.contextmanager
 def _open_tar_stream(uri: str):
     if "://" in uri:
         import urllib.request
 
         resp = urllib.request.urlopen(uri, timeout=60)
-        return tarfile.open(fileobj=resp, mode="r|*")
-    return tarfile.open(uri, mode="r|*")
+        try:
+            with tarfile.open(fileobj=resp, mode="r|*") as tf:
+                yield tf
+        finally:
+            resp.close()
+    else:
+        with tarfile.open(uri, mode="r|*") as tf:
+            yield tf
 
 
 _AUDIO_EXTS = {".wav", ".flac", ".ogg", ".mp3", ".opus"}
@@ -603,30 +626,71 @@ class WebDatasetTarStreamDataset(IterableDataset):
         self.epoch = epoch
 
     def _iter_shard_samples(self, shard_list: List[str], rng: random.Random) -> Iterator[Tuple[float, Dict[str, object]]]:
-        for shard_uri in shard_list:
-            grouped: Dict[str, Dict[str, bytes]] = {}
-            with _open_tar_stream(shard_uri) as tf:
-                for member in tf:
-                    if not member.isfile():
-                        continue
-                    fobj = tf.extractfile(member)
-                    if fobj is None:
-                        continue
-                    data = fobj.read()
-                    name = member.name
-                    stem, ext = os.path.splitext(name)
-                    ext = ext.lower()
-                    bucket = grouped.setdefault(stem, {})
-                    bucket[ext] = data
+        yielded_total = 0
+        last_error: Optional[Exception] = None
+        last_failed_uri: Optional[str] = None
 
-                    # Yield as soon as both audio and metadata/text are present
-                    audio_ext = next((e for e in _AUDIO_EXTS if e in bucket), None)
-                    meta_ext = ".json" if ".json" in bucket else (".txt" if ".txt" in bucket else None)
-                    if audio_ext is not None and meta_ext is not None:
-                        sample_files = grouped.pop(stem)
-                        parsed = self._parse_sample(sample_files, audio_ext, meta_ext, rng)
-                        if parsed is not None:
-                            yield parsed
+        for shard_uri in shard_list:
+            is_remote = "://" in shard_uri
+            max_attempts = 3 if is_remote else 1
+
+            for attempt in range(max_attempts):
+                grouped: Dict[str, Dict[str, bytes]] = {}
+                yielded_in_shard = 0
+                try:
+                    with _open_tar_stream(shard_uri) as tf:
+                        for member in tf:
+                            if not member.isfile():
+                                continue
+                            fobj = tf.extractfile(member)
+                            if fobj is None:
+                                continue
+                            data = fobj.read()
+                            name = member.name
+                            stem, ext = os.path.splitext(name)
+                            ext = ext.lower()
+                            bucket = grouped.setdefault(stem, {})
+                            bucket[ext] = data
+
+                            # Yield as soon as both audio and metadata/text are present
+                            audio_ext = next((e for e in _AUDIO_EXTS if e in bucket), None)
+                            meta_ext = ".json" if ".json" in bucket else (".txt" if ".txt" in bucket else None)
+                            if audio_ext is not None and meta_ext is not None:
+                                sample_files = grouped.pop(stem)
+                                try:
+                                    parsed = self._parse_sample(sample_files, audio_ext, meta_ext, rng)
+                                except Exception as exc:
+                                    warnings.warn(
+                                        f"Skipping corrupt sample '{stem}' in shard '{shard_uri}': {exc}",
+                                        RuntimeWarning,
+                                        stacklevel=2,
+                                    )
+                                    continue
+                                if parsed is not None:
+                                    yielded_in_shard += 1
+                                    yielded_total += 1
+                                    yield parsed
+                    break
+                except _STREAM_READ_ERRORS as exc:
+                    last_error = exc
+                    last_failed_uri = shard_uri
+                    # Retry transient remote open/stream errors only before any sample is yielded
+                    if is_remote and yielded_in_shard == 0 and attempt + 1 < max_attempts:
+                        time.sleep(min(2.0 ** attempt, 5.0))
+                        continue
+                    warnings.warn(
+                        f"Truncated or unreadable tar shard '{shard_uri}' "
+                        f"(yielded {yielded_in_shard} sample(s) before error: {exc}); skipping remainder.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    break
+
+        if yielded_total == 0 and last_error is not None:
+            raise RuntimeError(
+                f"Failed to read any valid samples from {len(shard_list)} shard(s); "
+                f"last error on '{last_failed_uri}': {last_error}"
+            ) from last_error
 
     def _parse_sample(
         self,
@@ -692,16 +756,19 @@ class WebDatasetTarStreamDataset(IterableDataset):
             if not my_shards:
                 my_shards = shards[:1]
 
-            yield from _iter_shuffle_bucketed_batches(
+            yielded_in_epoch = False
+            for batch in _iter_shuffle_bucketed_batches(
                 self._iter_shard_samples(my_shards, rng),
                 shuffle_buffer_size=self.shuffle_buffer_size,
                 bucket_pool_size=self.bucket_pool_size,
                 max_batch_duration_sec=self.max_batch_duration_sec,
                 rng=rng,
                 return_raw_items=self.return_raw_items,
-            )
+            ):
+                yielded_in_epoch = True
+                yield batch
 
-            if not self.infinite:
+            if not self.infinite or not yielded_in_epoch:
                 break
             epoch += 1
 
