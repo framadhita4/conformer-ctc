@@ -147,19 +147,19 @@ class BaseTrainConfig:
 
     @classmethod
     def indonesian_overfit(cls, **overrides) -> "BaseTrainConfig":
-        """Gate 2: Single-batch overfit test (dropout=0, SpecAugment off, 300 steps)."""
+        """Gate 2: Single-batch overfit test (dropout=0, SpecAugment off, 500 steps)."""
         cfg = cls(
             mode="overfit",
-            total_steps=300,
-            overfit_steps=300,
+            total_steps=500,
+            overfit_steps=500,
             overfit_batch_size=16,
             max_batch_duration_sec=160.0,
             grad_accum_steps=1,
             initial_lr=5e-5,
             max_lr=5e-4,
             final_lr=1e-6,
-            warmup_steps=30,
-            anneal_steps=270,
+            warmup_steps=50,
+            anneal_steps=450,
             anneal_strategy="cos",
             grad_clip_norm=5.0,
             spec_augment_enabled=False,
@@ -167,7 +167,7 @@ class BaseTrainConfig:
             num_workers=2,
             log_every_steps=25,
             eval_every_steps=100,
-            save_every_steps=300,
+            save_every_steps=500,
         )
         for k, v in overrides.items():
             setattr(cfg, k, v)

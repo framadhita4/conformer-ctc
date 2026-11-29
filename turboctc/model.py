@@ -480,6 +480,7 @@ class ConformerBlock(nn.Module):
     def __init__(self, cfg: TurboCTCConfig, subsample: bool = False) -> None:
         super().__init__()
         self.subsample = subsample
+        self.causal = cfg.causal
         stride = 2 if subsample else 1
 
         self.norm_feed_forward1 = nn.LayerNorm(cfg.hidden_dim)
@@ -525,8 +526,11 @@ class ConformerBlock(nn.Module):
 
     def _pool_residual(self, x: torch.Tensor, target_len: int) -> torch.Tensor:
         """Average pool every 2 consecutive residual attention frames to match stride-2 conv output."""
-        # Pad 1 frame at end if T is odd (matches conv output length (T+1)//2)
-        if x.shape[1] % 2 == 1:
+        if self.causal:
+            # Left-pad 1 zero frame so output n pools (x[2n-1], x[2n]), matching causal conv's end frame 2n
+            x = F.pad(x, (0, 0, 1, 0))
+        elif x.shape[1] % 2 == 1:
+            # Pad 1 frame at end if T is odd (matches non-causal conv output length (T+1)//2)
             x = F.pad(x, (0, 0, 0, 1))
         pooled = F.avg_pool1d(x.transpose(1, 2), kernel_size=2, stride=2).transpose(1, 2)
         if pooled.shape[1] > target_len:

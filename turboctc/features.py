@@ -255,15 +255,22 @@ class AcousticFrontend(nn.Module):
         ).unsqueeze(-1)
 
         if self.causal:
-            # Causal cumulative CMVN over frames 0..t (strictly no future leakage)
-            counts = torch.arange(1, max_t + 1, device=wav.device, dtype=log_mel.dtype).view(
-                1, max_t, 1
+            # Prior-regularized causal cumulative CMVN over frames 0..t (strictly no future leakage).
+            # Anchoring with a weak prior prevents t=0 from collapsing to zero across utterances and
+            # avoids amplifying leading silence/noise when frame counts are small.
+            prior_count = 50.0
+            prior_mean = -5.0
+            prior_var = 9.0
+            counts = (
+                torch.arange(1, max_t + 1, device=wav.device, dtype=log_mel.dtype).view(1, max_t, 1)
+                + prior_count
             )
-            cumsum_x = log_mel.cumsum(dim=1)
-            cumsum_x2 = (log_mel * log_mel).cumsum(dim=1)
-            mean = cumsum_x / counts
-            var = (cumsum_x2 / counts) - (mean * mean)
-            log_mel = (log_mel - mean) / torch.sqrt(var.clamp(min=1e-5))
+            centered = log_mel - prior_mean
+            cumsum_c = centered.cumsum(dim=1)
+            cumsum_c2 = (centered * centered).cumsum(dim=1)
+            mean_c = cumsum_c / counts
+            var = ((prior_count * prior_var + cumsum_c2) / counts) - (mean_c * mean_c)
+            log_mel = (centered - mean_c) / torch.sqrt(var.clamp(min=1e-5))
             log_mel = log_mel * valid_mask
         else:
             # Utterance-level CMVN over valid frames
