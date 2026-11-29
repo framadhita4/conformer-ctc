@@ -858,6 +858,9 @@ class TestTurboCTC(unittest.TestCase):
             )
             ckpt_path = train_stage1(model_cfg=model_cfg, train_cfg=cfg)
             self.assertTrue(os.path.exists(ckpt_path))
+            with open(os.path.join(tmpdir, "metrics.jsonl"), "r", encoding="utf-8") as mf:
+                metric_rows = [json.loads(line) for line in mf if line.strip()]
+            self.assertTrue(any("train/avg_loss" in row for row in metric_rows))
 
     def test_tar_shard_stream_handles_truncation_and_corrupt_samples(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -942,10 +945,20 @@ class TestTurboCTC(unittest.TestCase):
             with mock.patch.object(
                 sys,
                 "argv",
-                ["train_stage1_base.py", "--preset", "indonesian_full", "--save_every_steps", "200"],
+                [
+                    "train_stage1_base.py",
+                    "--preset",
+                    "indonesian_full",
+                    "--save_every_steps",
+                    "200",
+                    "--bucket_pool_size",
+                    "768",
+                ],
             ):
                 train_stage1_base.main()
         self.assertEqual(captured["train_cfg"].save_every_steps, 200)
+        self.assertEqual(captured["train_cfg"].bucket_pool_size, 768)
+        self.assertEqual(BaseTrainConfig().bucket_pool_size, 512)
 
 
 if __name__ == "__main__":

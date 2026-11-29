@@ -151,6 +151,7 @@ def _build_train_loader(
             max_ctc_length_ratio=train_cfg.ctc_max_length_ratio,
             tokenizer=tokenizer,
             shuffle_buffer_size=train_cfg.shuffle_buffer_size,
+            bucket_pool_size=train_cfg.bucket_pool_size,
             noise_prob=train_cfg.noise_prob,
             noise_snr_range=train_cfg.noise_snr_range,
             rank=rank,
@@ -846,16 +847,19 @@ def train_stage1(
                 pct = 100.0 * opt_step / max(1, steps_target)
                 last_log_t = now_t
                 last_log_step = opt_step
+                window_losses = loss_history[-steps_window:]
+                avg_loss = sum(window_losses) / max(1, len(window_losses))
 
                 _log(
                     f"[Stage 1] step={opt_step}/{steps_target} ({pct:.1f}%) | lr={lr_now:.2e} | "
-                    f"loss={loss_val:.4f} (final={metrics['ctc_final']:.4f}, inter={metrics['ctc_inter']:.4f}) | "
+                    f"loss={loss_val:.4f} avg_loss={avg_loss:.4f} (final={metrics['ctc_final']:.4f}, inter={metrics['ctc_inter']:.4f}) | "
                     f"blank={blank_ratio:.3f} | grad_norm={grad_norm:.2f} | "
                     f"{sec_per_step:.2f}s/step | elapsed={_format_duration(elapsed_sec)} eta={_format_duration(eta_sec)}"
                 )
                 _log_metrics(
                     {
                         "train/ctc_total": loss_val,
+                        "train/avg_loss": avg_loss,
                         "train/ctc_final": metrics["ctc_final"],
                         "train/ctc_inter": metrics["ctc_inter"],
                         "train/blank_ratio": blank_ratio,
@@ -1070,6 +1074,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--warmup_steps", type=int, default=None)
     parser.add_argument("--warmup_strategy", choices=["linear", "onecycle"], default=None)
     parser.add_argument("--max_batch_duration", type=float, default=None)
+    parser.add_argument("--bucket_pool_size", type=int, default=None)
     parser.add_argument("--grad_accum", type=int, default=None)
     parser.add_argument("--grad_clip_norm", type=float, default=None)
     parser.add_argument("--initial_lr", type=float, default=None)
@@ -1137,6 +1142,8 @@ def main() -> None:
         train_cfg.warmup_strategy = args.warmup_strategy
     if args.max_batch_duration is not None:
         train_cfg.max_batch_duration_sec = args.max_batch_duration
+    if args.bucket_pool_size is not None:
+        train_cfg.bucket_pool_size = args.bucket_pool_size
     if args.grad_accum is not None:
         train_cfg.grad_accum_steps = args.grad_accum
     if args.grad_clip_norm is not None:

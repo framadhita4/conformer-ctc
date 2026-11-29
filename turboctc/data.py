@@ -591,7 +591,7 @@ class WebDatasetTarStreamDataset(IterableDataset):
         max_ctc_length_ratio: float = 0.75,
         tokenizer: Optional[Any] = None,
         shuffle_buffer_size: int = 1000,
-        bucket_pool_size: int = 128,
+        bucket_pool_size: int = 512,
         noise_prob: float = 0.0,
         noise_snr_range: Tuple[float, float] = (-5.0, 20.0),
         seed: int = 0,

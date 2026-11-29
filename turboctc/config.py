@@ -102,6 +102,7 @@ class BaseTrainConfig:
     num_workers: int = 0
     pin_memory: bool = True
     shuffle_buffer_size: int = 1000
+    bucket_pool_size: int = 512
 
     # Gate 2: Single-batch overfit settings
     overfit_steps: int = 300
