@@ -148,6 +148,7 @@ def _build_train_loader(
             min_duration_sec=train_cfg.min_duration_sec,
             max_duration_sec=train_cfg.max_duration_sec,
             filter_ctc_invalid=train_cfg.filter_ctc_invalid,
+            max_ctc_length_ratio=train_cfg.ctc_max_length_ratio,
             tokenizer=tokenizer,
             shuffle_buffer_size=train_cfg.shuffle_buffer_size,
             noise_prob=train_cfg.noise_prob,
@@ -181,6 +182,7 @@ def _build_train_loader(
             min_duration_sec=train_cfg.min_duration_sec,
             max_duration_sec=train_cfg.max_duration_sec,
             filter_ctc_invalid=train_cfg.filter_ctc_invalid,
+            max_ctc_length_ratio=train_cfg.ctc_max_length_ratio,
             tokenizer=tokenizer,
         )
         max_dur = train_cfg.max_batch_duration_sec
@@ -228,6 +230,7 @@ def _build_val_batches(
             min_duration_sec=train_cfg.min_duration_sec,
             max_duration_sec=train_cfg.max_duration_sec,
             filter_ctc_invalid=train_cfg.filter_ctc_invalid,
+            max_ctc_length_ratio=1.0,
             tokenizer=tokenizer,
             shuffle_buffer_size=1,
             bucket_pool_size=64,
@@ -251,6 +254,7 @@ def _build_val_batches(
         min_duration_sec=train_cfg.min_duration_sec,
         max_duration_sec=train_cfg.max_duration_sec,
         filter_ctc_invalid=train_cfg.filter_ctc_invalid,
+        max_ctc_length_ratio=1.0,
         tokenizer=tokenizer,
     )
     val_sampler = BucketedDurationBatchSampler(
@@ -347,6 +351,7 @@ def _save_checkpoint(
     scaler: Optional[Any] = None,
     global_step: int = 0,
     best_val_wer: float = float("inf"),
+    epoch: int = 0,
 ) -> None:
     payload: Dict[str, Any] = {
         "model_state_dict": raw_model.state_dict(),
@@ -354,6 +359,7 @@ def _save_checkpoint(
         "train_config": train_cfg,
         "global_step": global_step,
         "best_val_wer": best_val_wer,
+        "epoch": epoch,
     }
     if optimizer is not None:
         payload["optimizer_state_dict"] = optimizer.state_dict()
@@ -382,6 +388,8 @@ def _init_loggers(train_cfg: BaseTrainConfig, model_cfg: TurboCTCConfig, is_main
 
     if train_cfg.use_comet:
         try:
+            import comet_ml as _comet_ml
+
             exp_kwargs: Dict[str, Any] = {
                 "project_name": train_cfg.comet_project,
                 "auto_metric_logging": False,
@@ -390,12 +398,12 @@ def _init_loggers(train_cfg: BaseTrainConfig, model_cfg: TurboCTCConfig, is_main
                 exp_kwargs["workspace"] = train_cfg.comet_workspace
 
             if train_cfg.comet_experiment_key:
-                comet_exp = comet_ml.ExistingExperiment(
+                comet_exp = _comet_ml.ExistingExperiment(
                     previous_experiment=train_cfg.comet_experiment_key,
                     **exp_kwargs,
                 )
             else:
-                comet_exp = comet_ml.Experiment(**exp_kwargs)
+                comet_exp = _comet_ml.Experiment(**exp_kwargs)
                 if hasattr(comet_exp, "get_key"):
                     train_cfg.comet_experiment_key = comet_exp.get_key()
 
@@ -633,9 +641,11 @@ def train_stage1(
         adamw_betas=train_cfg.adamw_betas,
         adamw_eps=train_cfg.adamw_eps,
         anneal_strategy=train_cfg.anneal_strategy,
+        warmup_strategy=train_cfg.warmup_strategy,
     )
 
     start_step = 0
+    start_epoch = 0
     best_val_wer = float("inf")
     last_ckpt_path = os.path.join(train_cfg.output_dir, "last.pt")
     resume_path: Optional[str] = None
@@ -662,12 +672,16 @@ def train_stage1(
             if scaler is not None and "scaler_state_dict" in ckpt:
                 scaler.load_state_dict(ckpt["scaler_state_dict"])
             start_step = int(ckpt.get("global_step", 0))
+            start_epoch = int(ckpt.get("epoch", 0))
             best_val_wer = float(ckpt.get("best_val_wer", float("inf")))
             prev_train_cfg = ckpt.get("train_config")
             if train_cfg.comet_experiment_key is None and prev_train_cfg is not None:
                 train_cfg.comet_experiment_key = getattr(prev_train_cfg, "comet_experiment_key", None)
         if is_main:
-            _log(f"[Stage 1] Resumed from {resume_path} at step={start_step} (best_val_wer={best_val_wer:.4f})")
+            _log(
+                f"[Stage 1] Resumed from {resume_path} at step={start_step}, epoch={start_epoch} "
+                f"(best_val_wer={best_val_wer:.4f})"
+            )
 
     if not is_overfit and spec_aug is not None:
         frontend.spec_augment = spec_aug if start_step >= train_cfg.spec_augment_warmup_steps else None
@@ -734,7 +748,10 @@ def train_stage1(
     best_ckpt_path = os.path.join(train_cfg.output_dir, "best_wer.pt")
 
     optimizer.zero_grad(set_to_none=True)
-    epoch = 0
+    epoch = start_epoch
+    reached_half_peak_lr = (start_step >= warmup_steps) or (
+        optimizer.param_groups[0]["lr"] >= 0.5 * train_cfg.max_lr
+    )
     train_start_t = time.monotonic()
     last_log_t = train_start_t
     last_log_step = start_step
@@ -794,6 +811,10 @@ def train_stage1(
             optimizer.zero_grad(set_to_none=True)
 
             opt_step += 1
+            lr_now = float(optimizer.param_groups[0]["lr"])
+            if lr_now >= 0.5 * train_cfg.max_lr:
+                reached_half_peak_lr = True
+
             if (
                 spec_aug is not None
                 and frontend.spec_augment is None
@@ -826,7 +847,6 @@ def train_stage1(
                 last_log_t = now_t
                 last_log_step = opt_step
 
-                lr_now = optimizer.param_groups[0]["lr"]
                 _log(
                     f"[Stage 1] step={opt_step}/{steps_target} ({pct:.1f}%) | lr={lr_now:.2e} | "
                     f"loss={loss_val:.4f} (final={metrics['ctc_final']:.4f}, inter={metrics['ctc_inter']:.4f}) | "
@@ -859,15 +879,19 @@ def train_stage1(
                         f"nan_count={nan_count}. Consider halving peak LR if oscillating."
                     )
 
-            # Kill-switch Rule 2: Step 2000 blank collapse check (rolling window, DDP-synchronized)
+            # Kill-switch Rule 2: Post-warmup blank collapse check (consecutive window, DDP-synchronized)
+            collapse_win = max(1, int(train_cfg.blank_collapse_window))
             if (
                 train_cfg.abort_on_blank_collapse_step is not None
                 and train_cfg.abort_on_blank_collapse_step > 0
-                and opt_step == train_cfg.abort_on_blank_collapse_step
+                and reached_half_peak_lr
+                and opt_step >= warmup_steps + train_cfg.abort_on_blank_collapse_step
+                and len(blank_history) >= collapse_win
             ):
-                window = blank_history[-20:]
-                avg_blank = sum(window) / max(1, len(window))
-                should_abort = is_main and avg_blank > 0.98
+                window = blank_history[-collapse_win:]
+                avg_blank = sum(window) / len(window)
+                all_collapsed = all(b > train_cfg.blank_collapse_threshold for b in window)
+                should_abort = is_main and all_collapsed
                 if is_ddp:
                     abort_tensor = torch.tensor([1 if should_abort else 0], device=device, dtype=torch.int32)
                     dist.broadcast(abort_tensor, src=0)
@@ -875,12 +899,24 @@ def train_stage1(
                 if should_abort:
                     msg = (
                         f"[Kill-Switch @step={opt_step}] Blank collapse detected "
-                        f"(avg_blank_ratio={avg_blank:.4f} over last {len(window)} steps > 0.98). "
+                        f"(all {len(window)} consecutive steps > {train_cfg.blank_collapse_threshold:.2f}, "
+                        f"avg_blank_ratio={avg_blank:.4f}). "
                         f"Lower peak LR 2-3x, lengthen warmup, or verify input_lengths / 8x downsampling."
                     )
                     if is_main:
                         _log(msg)
-                        _save_checkpoint(last_ckpt_path, raw_model, model_cfg, train_cfg, optimizer, scheduler, scaler, opt_step, best_val_wer)
+                        _save_checkpoint(
+                            last_ckpt_path,
+                            raw_model,
+                            model_cfg,
+                            train_cfg,
+                            optimizer,
+                            scheduler,
+                            scaler,
+                            opt_step,
+                            best_val_wer,
+                            epoch=epoch,
+                        )
                     if is_ddp:
                         dist.barrier()
                     raise RuntimeError(msg)
@@ -945,6 +981,7 @@ def train_stage1(
                         scaler,
                         opt_step,
                         best_val_wer,
+                        epoch=epoch,
                     )
                     _log(f"[Stage 1] New best val_wer={best_val_wer:.4f} saved to {best_ckpt_path}")
                 else:
@@ -965,6 +1002,7 @@ def train_stage1(
                     scaler,
                     opt_step,
                     best_val_wer,
+                    epoch=epoch,
                 )
                 _log(f"[Stage 1] Saved periodic checkpoint @step={opt_step} -> {last_ckpt_path}")
 
@@ -988,6 +1026,7 @@ def train_stage1(
             scaler,
             opt_step,
             best_val_wer,
+            epoch=epoch,
         )
         _save_checkpoint(
             ckpt_path,
@@ -999,6 +1038,7 @@ def train_stage1(
             scaler,
             opt_step,
             best_val_wer,
+            epoch=epoch,
         )
         _log(f"[Stage 1] Saved base checkpoint to {ckpt_path}")
         if tb_writer is not None:
@@ -1028,8 +1068,10 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--resume", type=str, default=None, help="'auto' or checkpoint path")
     parser.add_argument("--total_steps", type=int, default=None)
     parser.add_argument("--warmup_steps", type=int, default=None)
+    parser.add_argument("--warmup_strategy", choices=["linear", "onecycle"], default=None)
     parser.add_argument("--max_batch_duration", type=float, default=None)
     parser.add_argument("--grad_accum", type=int, default=None)
+    parser.add_argument("--grad_clip_norm", type=float, default=None)
     parser.add_argument("--initial_lr", type=float, default=None)
     parser.add_argument("--max_lr", type=float, default=None)
     parser.add_argument("--spec_augment_warmup_steps", type=int, default=None)
@@ -1085,10 +1127,14 @@ def main() -> None:
         train_cfg.total_steps = args.total_steps
     if args.warmup_steps is not None:
         train_cfg.warmup_steps = args.warmup_steps
+    if args.warmup_strategy is not None:
+        train_cfg.warmup_strategy = args.warmup_strategy
     if args.max_batch_duration is not None:
         train_cfg.max_batch_duration_sec = args.max_batch_duration
     if args.grad_accum is not None:
         train_cfg.grad_accum_steps = args.grad_accum
+    if args.grad_clip_norm is not None:
+        train_cfg.grad_clip_norm = args.grad_clip_norm
     if args.initial_lr is not None:
         train_cfg.initial_lr = args.initial_lr
     if args.max_lr is not None:

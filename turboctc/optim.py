@@ -1,6 +1,7 @@
-"""AdamW optimizer partitioning and OneCycleLR / annealing schedulers."""
+"""AdamW optimizer partitioning and OneCycleLR / linear-warmup annealing schedulers."""
 
-from typing import Dict, List, Tuple
+import math
+from typing import Dict, List, Tuple, Union
 
 import torch.nn as nn
 from torch.optim import AdamW, Optimizer
@@ -53,8 +54,14 @@ def build_optimizer_and_scheduler(
     adamw_betas: Tuple[float, float] = (0.9, 0.95),
     adamw_eps: float = 1e-8,
     anneal_strategy: str = "linear",
-) -> Tuple[AdamW, OneCycleLR]:
-    """Create an AdamW optimizer and OneCycleLR scheduler for Stage 1."""
+    warmup_strategy: str = "onecycle",
+) -> Tuple[AdamW, Union[OneCycleLR, LambdaLR]]:
+    """Create an AdamW optimizer and Stage 1 LR scheduler.
+
+    - `warmup_strategy="linear"`: fixed-step linear warmup (`initial_lr -> max_lr`) followed by
+      cosine or linear decay (`max_lr -> final_lr`). Avoids slow cosine warmup on long schedules.
+    - `warmup_strategy="onecycle"`: PyTorch `OneCycleLR` with momentum cycling.
+    """
     groups = partition_parameters_for_adamw(model)
 
     adamw_groups = []
@@ -64,6 +71,27 @@ def build_optimizer_and_scheduler(
         adamw_groups.append({"params": groups["no_decay"], "weight_decay": 0.0})
 
     optimizer = AdamW(adamw_groups, lr=max_lr, betas=adamw_betas, eps=adamw_eps)
+
+    if warmup_strategy == "linear":
+        warmup_n = max(1, int(warmup_steps))
+        anneal_n = max(1, int(anneal_steps))
+        peak = max(max_lr, 1e-12)
+        init_ratio = min(1.0, max(0.0, initial_lr) / peak)
+        final_ratio = min(1.0, max(0.0, final_lr) / peak)
+
+        def _lr_lambda(step: int) -> float:
+            if step < warmup_n:
+                progress = step / warmup_n
+                return init_ratio + progress * (1.0 - init_ratio)
+            progress = min(1.0, (step - warmup_n) / anneal_n)
+            if anneal_strategy == "cos":
+                return final_ratio + 0.5 * (1.0 - final_ratio) * (1.0 + math.cos(math.pi * progress))
+            return 1.0 - progress * (1.0 - final_ratio)
+
+        return optimizer, LambdaLR(optimizer, lr_lambda=_lr_lambda)
+
+    if warmup_strategy != "onecycle":
+        raise ValueError(f"Unsupported warmup_strategy={warmup_strategy!r}; expected 'linear' or 'onecycle'.")
 
     total_steps = max(3, warmup_steps + anneal_steps)
     pct_start = warmup_steps / total_steps

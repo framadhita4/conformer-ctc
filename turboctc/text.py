@@ -41,17 +41,22 @@ def is_ctc_length_valid(
     duration_sec: float,
     token_ids: Sequence[int],
     frame_rate_hz: float = 12.5,
+    max_length_ratio: float = 1.0,
 ) -> bool:
-    """Return True iff CTC target + mandatory repeat blanks fit inside downsampled frames.
+    """Return True iff CTC target + mandatory repeat blanks fit safely inside downsampled frames.
 
     Rejects empty transcripts and any sample where:
         token_count + adjacent_repeats >= floor(duration_sec * frame_rate_hz)
+    or exceeds `max_length_ratio * floor(duration_sec * frame_rate_hz)` when
+    `max_length_ratio < 1.0` (e.g., 0.75 in training dataloaders to drop tight outliers).
     """
     if not token_ids:
         return False
     max_frames = math.floor(duration_sec * frame_rate_hz)
+    if max_frames <= 0:
+        return False
     required = len(token_ids) + count_adjacent_repeats(token_ids)
-    return required < max_frames
+    return required < max_frames and required <= max_length_ratio * max_frames
 
 
 class IndonesianBPETokenizer:

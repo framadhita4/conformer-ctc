@@ -217,6 +217,9 @@ class TestTurboCTC(unittest.TestCase):
 
         # 1.0s -> floor(12.5) = 12 frames; 10 tokens + 2 adjacent repeats = 12 >= 12 (invalid)
         self.assertFalse(is_ctc_length_valid(1.0, [1, 1, 2, 2, 3, 4, 5, 6, 7, 8]))
+        # With 0.75 dataloader margin: 0.75 * 12 = 9.0 max required CTC length
+        self.assertFalse(is_ctc_length_valid(1.0, list(range(1, 11)), max_length_ratio=0.75))
+        self.assertTrue(is_ctc_length_valid(1.0, list(range(1, 10)), max_length_ratio=0.75))
         self.assertTrue(is_ctc_length_valid(1.0, [1, 2, 3, 4, 5]))
 
         metrics = compute_cer_wer_breakdown(["saya mau makan"], ["saya mau minum"])
@@ -297,6 +300,7 @@ class TestTurboCTC(unittest.TestCase):
             train_stage1(model_cfg=model_cfg, train_cfg=mini_cfg)
             last_ckpt = torch.load(os.path.join(mini_dir, "last.pt"), map_location="cpu", weights_only=False)
             self.assertEqual(last_ckpt["global_step"], 2)
+            self.assertEqual(last_ckpt["epoch"], 1)
 
             resume_cfg = BaseTrainConfig.indonesian_mini_50h(
                 output_dir=mini_dir,
@@ -313,6 +317,7 @@ class TestTurboCTC(unittest.TestCase):
             train_stage1(model_cfg=model_cfg, train_cfg=resume_cfg)
             resumed_ckpt = torch.load(os.path.join(mini_dir, "last.pt"), map_location="cpu", weights_only=False)
             self.assertEqual(resumed_ckpt["global_step"], 4)
+            self.assertEqual(resumed_ckpt["epoch"], 2)
 
     def test_tar_shard_streaming_and_eval_loop(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -786,8 +791,17 @@ class TestTurboCTC(unittest.TestCase):
         full = BaseTrainConfig.indonesian_full()
         self.assertLessEqual(mini.max_lr, 2.5e-4)
         self.assertGreaterEqual(mini.warmup_steps, 1500)
+        self.assertEqual(mini.warmup_strategy, "linear")
         self.assertGreater(mini.spec_augment_warmup_steps, 0)
         self.assertLessEqual(full.max_lr, 2.5e-4)
+        self.assertEqual(full.grad_accum_steps, 6)
+        self.assertEqual(full.warmup_steps, 3000)
+        self.assertEqual(full.anneal_steps, 97_000)
+        self.assertEqual(full.warmup_strategy, "linear")
+        self.assertLessEqual(full.grad_clip_norm, 2.0)
+        self.assertAlmostEqual(full.ctc_max_length_ratio, 0.75)
+        self.assertAlmostEqual(full.blank_collapse_threshold, 0.99)
+        self.assertEqual(full.blank_collapse_window, 50)
         self.assertGreater(full.spec_augment_warmup_steps, 0)
 
         model_cfg = TurboCTCConfig(
@@ -799,6 +813,27 @@ class TestTurboCTC(unittest.TestCase):
             vocab_size=64,
             attention_block_size=16,
         )
+        # Verify linear warmup + cosine decay schedule reaches peak at warmup_steps
+        test_model = GraniteTurboCTC(model_cfg)
+        opt, sched = build_optimizer_and_scheduler(
+            test_model,
+            initial_lr=3e-5,
+            max_lr=2.5e-4,
+            final_lr=1e-6,
+            warmup_steps=4,
+            anneal_steps=6,
+            warmup_strategy="linear",
+            anneal_strategy="cos",
+        )
+        lrs = [opt.param_groups[0]["lr"]]
+        for _ in range(10):
+            opt.step()
+            sched.step()
+            lrs.append(opt.param_groups[0]["lr"])
+        self.assertAlmostEqual(lrs[0], 3e-5, places=8)
+        self.assertAlmostEqual(lrs[2], 1.4e-4, places=8)
+        self.assertAlmostEqual(lrs[4], 2.5e-4, places=8)
+        self.assertAlmostEqual(lrs[10], 1e-6, places=8)
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg = BaseTrainConfig.indonesian_mini_50h(
                 output_dir=tmpdir,

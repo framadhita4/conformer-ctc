@@ -104,6 +104,7 @@ class ManifestDataset(Dataset):
         max_duration_sec: float = float("inf"),
         filter_ctc_invalid: bool = False,
         frame_rate_hz: float = 12.5,
+        max_ctc_length_ratio: float = 0.75,
         tokenizer: Optional[Any] = None,
     ) -> None:
         self.sample_rate = sample_rate
@@ -138,7 +139,12 @@ class ManifestDataset(Dataset):
                     self.skipped_count += 1
                     continue
 
-                if filter_ctc_invalid and not is_ctc_length_valid(dur, token_ids, frame_rate_hz=frame_rate_hz):
+                if filter_ctc_invalid and not is_ctc_length_valid(
+                    dur,
+                    token_ids,
+                    frame_rate_hz=frame_rate_hz,
+                    max_length_ratio=max_ctc_length_ratio,
+                ):
                     self.skipped_count += 1
                     continue
 
@@ -559,6 +565,7 @@ class WebDatasetTarStreamDataset(IterableDataset):
         max_duration_sec: float = 25.0,
         filter_ctc_invalid: bool = True,
         frame_rate_hz: float = 12.5,
+        max_ctc_length_ratio: float = 0.75,
         tokenizer: Optional[Any] = None,
         shuffle_buffer_size: int = 1000,
         bucket_pool_size: int = 128,
@@ -579,6 +586,7 @@ class WebDatasetTarStreamDataset(IterableDataset):
         self.max_duration_sec = max_duration_sec
         self.filter_ctc_invalid = filter_ctc_invalid
         self.frame_rate_hz = frame_rate_hz
+        self.max_ctc_length_ratio = max_ctc_length_ratio
         self.tokenizer = tokenizer
         self.shuffle_buffer_size = max(1, shuffle_buffer_size)
         self.bucket_pool_size = max(1, bucket_pool_size)
@@ -648,7 +656,12 @@ class WebDatasetTarStreamDataset(IterableDataset):
         else:
             return None
 
-        if self.filter_ctc_invalid and not is_ctc_length_valid(dur, token_ids, frame_rate_hz=self.frame_rate_hz):
+        if self.filter_ctc_invalid and not is_ctc_length_valid(
+            dur,
+            token_ids,
+            frame_rate_hz=self.frame_rate_hz,
+            max_length_ratio=self.max_ctc_length_ratio,
+        ):
             return None
 
         if self.noise_prob > 0.0 and rng.random() < self.noise_prob:

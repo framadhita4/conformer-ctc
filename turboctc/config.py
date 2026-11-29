@@ -97,6 +97,7 @@ class BaseTrainConfig:
     min_duration_sec: float = 0.5
     max_duration_sec: float = 25.0
     filter_ctc_invalid: bool = True
+    ctc_max_length_ratio: float = 0.75
     use_bucketed_sampler: bool = True
     num_workers: int = 0
     pin_memory: bool = True
@@ -112,6 +113,7 @@ class BaseTrainConfig:
     final_lr: float = 1.5e-7
     warmup_steps: int = 177_000
     anneal_steps: int = 1_710_000
+    warmup_strategy: str = "onecycle"  # "linear" (linear warmup + decay) or "onecycle"
     anneal_strategy: str = "linear"  # "linear" or "cos"
     weight_decay: float = 0.01
     grad_clip_norm: float = 10.0
@@ -145,6 +147,8 @@ class BaseTrainConfig:
     comet_experiment_key: Optional[str] = None
     early_stop_patience: Optional[int] = None
     abort_on_blank_collapse_step: Optional[int] = None
+    blank_collapse_threshold: float = 0.99
+    blank_collapse_window: int = 50
 
     @classmethod
     def indonesian_overfit(cls, **overrides) -> "BaseTrainConfig":
@@ -176,7 +180,7 @@ class BaseTrainConfig:
 
     @classmethod
     def indonesian_mini_50h(cls, **overrides) -> "BaseTrainConfig":
-        """Gate 3: 50-hour validation mini-run on Kaggle T4 (moderate SpecAugment, cosine OneCycle)."""
+        """Gate 3: 50-hour validation mini-run on Kaggle T4 (moderate SpecAugment, linear warmup + cosine decay)."""
         cfg = cls(
             mode="mini",
             max_batch_duration_sec=150.0,
@@ -186,8 +190,10 @@ class BaseTrainConfig:
             final_lr=1e-6,
             warmup_steps=1500,
             anneal_steps=8_500,
+            warmup_strategy="linear",
             anneal_strategy="cos",
-            grad_clip_norm=5.0,
+            grad_clip_norm=2.0,
+            ctc_max_length_ratio=0.75,
             spec_augment_enabled=True,
             spec_augment_warmup_steps=500,
             freq_mask_max=20,
@@ -202,6 +208,8 @@ class BaseTrainConfig:
             eval_every_steps=250,
             save_every_steps=500,
             abort_on_blank_collapse_step=2000,
+            blank_collapse_threshold=0.99,
+            blank_collapse_window=50,
         )
         for k, v in overrides.items():
             setattr(cfg, k, v)
@@ -213,16 +221,18 @@ class BaseTrainConfig:
         cfg = cls(
             mode="full",
             max_batch_duration_sec=150.0,
-            grad_accum_steps=3,
-            initial_lr=2e-5,
+            grad_accum_steps=6,
+            initial_lr=3e-5,
             max_lr=2.5e-4,
             final_lr=1e-6,
-            warmup_steps=10_000,
-            anneal_steps=190_000,
+            warmup_steps=3_000,
+            anneal_steps=97_000,
+            warmup_strategy="linear",
             anneal_strategy="cos",
-            grad_clip_norm=5.0,
+            grad_clip_norm=1.5,
+            ctc_max_length_ratio=0.75,
             spec_augment_enabled=True,
-            spec_augment_warmup_steps=1000,
+            spec_augment_warmup_steps=2500,
             freq_mask_max=20,
             freq_mask_num_choices=(1, 2),
             freq_mask_skip_prob=0.10,
@@ -236,6 +246,8 @@ class BaseTrainConfig:
             save_every_steps=1000,
             resume_from="auto",
             abort_on_blank_collapse_step=2000,
+            blank_collapse_threshold=0.99,
+            blank_collapse_window=50,
         )
         for k, v in overrides.items():
             setattr(cfg, k, v)
