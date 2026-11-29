@@ -1,5 +1,6 @@
 """Stage 1: Base Conformer-CTC training with 4-stage gatekeeping, health monitoring, and Kaggle resume."""
 
+import comet_ml
 import argparse
 import copy
 import json
@@ -381,8 +382,6 @@ def _init_loggers(train_cfg: BaseTrainConfig, model_cfg: TurboCTCConfig, is_main
 
     if train_cfg.use_comet:
         try:
-            import comet_ml
-
             exp_kwargs: Dict[str, Any] = {
                 "project_name": train_cfg.comet_project,
                 "auto_metric_logging": False,
