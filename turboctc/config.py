@@ -42,7 +42,7 @@ class TurboCTCConfig:
     output_dropout: float = 0.25
 
     @classmethod
-    def indonesian_70m(
+    def indonesian_80m(
         cls,
         vocab_size: int = 2048,
         dropout: float = 0.1,
@@ -120,6 +120,7 @@ class BaseTrainConfig:
 
     # SpecAugment (Section 3.1)
     spec_augment_enabled: bool = True
+    spec_augment_warmup_steps: int = 0
     freq_mask_max: int = 15
     freq_mask_num_choices: Tuple[int, ...] = (1, 2)
     freq_mask_skip_prob: float = 0.10
@@ -180,21 +181,22 @@ class BaseTrainConfig:
             mode="mini",
             max_batch_duration_sec=150.0,
             grad_accum_steps=3,
-            initial_lr=5e-5,
-            max_lr=5e-4,
+            initial_lr=2e-5,
+            max_lr=2e-4,
             final_lr=1e-6,
-            warmup_steps=500,
-            anneal_steps=9_500,
+            warmup_steps=1500,
+            anneal_steps=8_500,
             anneal_strategy="cos",
             grad_clip_norm=5.0,
             spec_augment_enabled=True,
-            freq_mask_max=27,
-            freq_mask_num_choices=(2,),
-            freq_mask_skip_prob=0.0,
-            time_mask_max=100,
-            time_mask_width_ratio=0.05,
-            time_mask_num_range=(2, 5),
-            noise_prob=0.15,
+            spec_augment_warmup_steps=500,
+            freq_mask_max=20,
+            freq_mask_num_choices=(1, 2),
+            freq_mask_skip_prob=0.10,
+            time_mask_max=60,
+            time_mask_width_ratio=0.04,
+            time_mask_num_range=(1, 3),
+            noise_prob=0.10,
             num_workers=2,
             log_every_steps=100,
             eval_every_steps=250,
@@ -212,21 +214,22 @@ class BaseTrainConfig:
             mode="full",
             max_batch_duration_sec=150.0,
             grad_accum_steps=3,
-            initial_lr=5e-5,
-            max_lr=5e-4,
+            initial_lr=2e-5,
+            max_lr=2.5e-4,
             final_lr=1e-6,
             warmup_steps=10_000,
             anneal_steps=190_000,
             anneal_strategy="cos",
             grad_clip_norm=5.0,
             spec_augment_enabled=True,
-            freq_mask_max=27,
-            freq_mask_num_choices=(2,),
-            freq_mask_skip_prob=0.0,
-            time_mask_max=100,
-            time_mask_width_ratio=0.05,
-            time_mask_num_range=(2, 5),
-            noise_prob=0.20,
+            spec_augment_warmup_steps=1000,
+            freq_mask_max=20,
+            freq_mask_num_choices=(1, 2),
+            freq_mask_skip_prob=0.10,
+            time_mask_max=80,
+            time_mask_width_ratio=0.04,
+            time_mask_num_range=(1, 4),
+            noise_prob=0.15,
             num_workers=2,
             log_every_steps=100,
             eval_every_steps=500,

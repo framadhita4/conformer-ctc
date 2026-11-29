@@ -201,7 +201,7 @@ class TestTurboCTC(unittest.TestCase):
         self.assertTrue(torch.allclose(ti["w"], torch.full((4, 4), 0.4)))
 
     def test_indonesian_70m_config_and_text_utils(self):
-        cfg = TurboCTCConfig.indonesian_70m(vocab_size=2048)
+        cfg = TurboCTCConfig.indonesian_80m(vocab_size=2048)
         self.assertEqual(cfg.num_layers, 14)
         self.assertEqual(cfg.hidden_dim, 512)
         self.assertEqual(cfg.num_heads, 8)
@@ -780,6 +780,42 @@ class TestTurboCTC(unittest.TestCase):
                 feats_trunc, len_trunc = frontend(wav_a[:, :prefix_samples])
                 out_trunc = model(feats_trunc, len_trunc)
                 self.assertTrue(torch.allclose(out_trunc["logits"], out_a["logits"][:, :6], atol=1e-5))
+
+    def test_indonesian_presets_stability_and_specaugment_warmup(self):
+        mini = BaseTrainConfig.indonesian_mini_50h()
+        full = BaseTrainConfig.indonesian_full()
+        self.assertLessEqual(mini.max_lr, 2.5e-4)
+        self.assertGreaterEqual(mini.warmup_steps, 1500)
+        self.assertGreater(mini.spec_augment_warmup_steps, 0)
+        self.assertLessEqual(full.max_lr, 2.5e-4)
+        self.assertGreater(full.spec_augment_warmup_steps, 0)
+
+        model_cfg = TurboCTCConfig(
+            hidden_dim=64,
+            num_layers=4,
+            num_heads=2,
+            head_dim=32,
+            intermediate_layer_idx=1,
+            vocab_size=64,
+            attention_block_size=16,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = BaseTrainConfig.indonesian_mini_50h(
+                output_dir=tmpdir,
+                total_steps=3,
+                grad_accum_steps=1,
+                max_batch_duration_sec=10.0,
+                spec_augment_warmup_steps=2,
+                use_amp=False,
+                device="cpu",
+                smoke_test=True,
+                num_workers=0,
+                log_every_steps=1,
+                save_every_steps=10,
+                abort_on_blank_collapse_step=None,
+            )
+            ckpt_path = train_stage1(model_cfg=model_cfg, train_cfg=cfg)
+            self.assertTrue(os.path.exists(ckpt_path))
 
 
 if __name__ == "__main__":

@@ -603,11 +603,14 @@ def train_stage1(
         train_cfg.overfit_steps if is_overfit else (4 if train_cfg.smoke_test else None)
     )
     steps_target = configured_steps or (train_cfg.warmup_steps + train_cfg.anneal_steps)
-    warmup_steps = (
-        min(train_cfg.warmup_steps, max(1, steps_target // 10))
-        if configured_steps
-        else train_cfg.warmup_steps
-    )
+    if configured_steps:
+        max_warmup = max(1, steps_target - 1) if steps_target > 2 else 1
+        warmup_cap = max(1, steps_target // 2)
+        warmup_steps = min(train_cfg.warmup_steps, max_warmup)
+        if train_cfg.warmup_steps >= steps_target:
+            warmup_steps = min(warmup_cap, max_warmup)
+    else:
+        warmup_steps = train_cfg.warmup_steps
     anneal_steps = max(1, steps_target - warmup_steps)
 
     loader, sampler_or_ds, is_stream = _build_train_loader(
@@ -666,6 +669,14 @@ def train_stage1(
         if is_main:
             _log(f"[Stage 1] Resumed from {resume_path} at step={start_step} (best_val_wer={best_val_wer:.4f})")
 
+    if not is_overfit and spec_aug is not None:
+        frontend.spec_augment = spec_aug if start_step >= train_cfg.spec_augment_warmup_steps else None
+        if is_main and frontend.spec_augment is None and train_cfg.spec_augment_warmup_steps > 0:
+            _log(
+                f"[Stage 1] Delaying SpecAugment until step={train_cfg.spec_augment_warmup_steps} "
+                f"(current step={start_step})"
+            )
+
     model: nn.Module = DDP(raw_model, device_ids=[device.index]) if is_ddp and device.type == "cuda" else (
         DDP(raw_model) if is_ddp else raw_model
     )
@@ -718,6 +729,7 @@ def train_stage1(
     micro_step = 0
     nan_count = 0
     loss_history: List[float] = []
+    blank_history: List[float] = []
     no_improve_evals = 0
     best_ckpt_path = os.path.join(train_cfg.output_dir, "best_wer.pt")
 
@@ -782,12 +794,22 @@ def train_stage1(
             optimizer.zero_grad(set_to_none=True)
 
             opt_step += 1
+            if (
+                spec_aug is not None
+                and frontend.spec_augment is None
+                and opt_step >= train_cfg.spec_augment_warmup_steps
+            ):
+                frontend.spec_augment = spec_aug
+                if is_main:
+                    _log(f"[Stage 1] Enabling SpecAugment at step={opt_step}")
+
             loss_val = metrics["ctc_total"]
             loss_history.append(loss_val)
 
             blank_ratio = _compute_blank_ratio(
                 outputs["logits"].detach(), outputs["output_lengths"], raw_model.cfg.blank_id
             )
+            blank_history.append(blank_ratio)
 
             if is_main and (
                 opt_step == start_step + 1
@@ -837,20 +859,31 @@ def train_stage1(
                         f"nan_count={nan_count}. Consider halving peak LR if oscillating."
                     )
 
-            # Kill-switch Rule 2: Step 2000 blank collapse check
+            # Kill-switch Rule 2: Step 2000 blank collapse check (rolling window, DDP-synchronized)
             if (
                 train_cfg.abort_on_blank_collapse_step is not None
+                and train_cfg.abort_on_blank_collapse_step > 0
                 and opt_step == train_cfg.abort_on_blank_collapse_step
-                and blank_ratio > 0.98
             ):
-                msg = (
-                    f"[Kill-Switch @step={opt_step}] Blank collapse detected (blank_ratio={blank_ratio:.4f} > 0.98). "
-                    f"Lower peak LR 2-3x, lengthen warmup, or verify input_lengths / 8x downsampling."
-                )
-                if is_main:
-                    _log(msg)
-                    _save_checkpoint(last_ckpt_path, raw_model, model_cfg, train_cfg, optimizer, scheduler, scaler, opt_step, best_val_wer)
-                raise RuntimeError(msg)
+                window = blank_history[-20:]
+                avg_blank = sum(window) / max(1, len(window))
+                should_abort = is_main and avg_blank > 0.98
+                if is_ddp:
+                    abort_tensor = torch.tensor([1 if should_abort else 0], device=device, dtype=torch.int32)
+                    dist.broadcast(abort_tensor, src=0)
+                    should_abort = bool(abort_tensor.item())
+                if should_abort:
+                    msg = (
+                        f"[Kill-Switch @step={opt_step}] Blank collapse detected "
+                        f"(avg_blank_ratio={avg_blank:.4f} over last {len(window)} steps > 0.98). "
+                        f"Lower peak LR 2-3x, lengthen warmup, or verify input_lengths / 8x downsampling."
+                    )
+                    if is_main:
+                        _log(msg)
+                        _save_checkpoint(last_ckpt_path, raw_model, model_cfg, train_cfg, optimizer, scheduler, scaler, opt_step, best_val_wer)
+                    if is_ddp:
+                        dist.barrier()
+                    raise RuntimeError(msg)
 
             # Validation evaluation (5 signals: val loss, blank ratio, CER/WER Sub/Del/Ins, 3 fixed samples)
             if is_main and val_batches and (opt_step % train_cfg.eval_every_steps == 0 or opt_step == steps_target):
@@ -994,9 +1027,20 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--output_dir", type=str, default=None)
     parser.add_argument("--resume", type=str, default=None, help="'auto' or checkpoint path")
     parser.add_argument("--total_steps", type=int, default=None)
+    parser.add_argument("--warmup_steps", type=int, default=None)
     parser.add_argument("--max_batch_duration", type=float, default=None)
     parser.add_argument("--grad_accum", type=int, default=None)
+    parser.add_argument("--initial_lr", type=float, default=None)
     parser.add_argument("--max_lr", type=float, default=None)
+    parser.add_argument("--spec_augment_warmup_steps", type=int, default=None)
+    parser.add_argument("--no_spec_augment", action="store_true")
+    parser.add_argument("--non_causal", action="store_true")
+    parser.add_argument(
+        "--abort_on_blank_collapse_step",
+        type=int,
+        default=None,
+        help="Step at which to abort on blank collapse (<= 0 disables)",
+    )
     parser.add_argument("--num_workers", type=int, default=None)
     parser.add_argument("--amp_dtype", choices=["auto", "bf16", "fp16", "fp32"], default=None)
     parser.add_argument("--tensorboard", action="store_true")
@@ -1014,7 +1058,7 @@ def main() -> None:
         model_cfg = TurboCTCConfig()
         train_cfg = BaseTrainConfig()
     else:
-        model_cfg = TurboCTCConfig.indonesian_70m(vocab_size=args.vocab_size)
+        model_cfg = TurboCTCConfig.indonesian_80m(vocab_size=args.vocab_size)
         preset_map = {
             "indonesian_overfit": BaseTrainConfig.indonesian_overfit,
             "indonesian_mini": BaseTrainConfig.indonesian_mini_50h,
@@ -1039,12 +1083,26 @@ def main() -> None:
         train_cfg.resume_from = args.resume
     if args.total_steps is not None:
         train_cfg.total_steps = args.total_steps
+    if args.warmup_steps is not None:
+        train_cfg.warmup_steps = args.warmup_steps
     if args.max_batch_duration is not None:
         train_cfg.max_batch_duration_sec = args.max_batch_duration
     if args.grad_accum is not None:
         train_cfg.grad_accum_steps = args.grad_accum
+    if args.initial_lr is not None:
+        train_cfg.initial_lr = args.initial_lr
     if args.max_lr is not None:
         train_cfg.max_lr = args.max_lr
+    if args.spec_augment_warmup_steps is not None:
+        train_cfg.spec_augment_warmup_steps = args.spec_augment_warmup_steps
+    if args.no_spec_augment:
+        train_cfg.spec_augment_enabled = False
+    if args.non_causal:
+        model_cfg.causal = False
+    if args.abort_on_blank_collapse_step is not None:
+        train_cfg.abort_on_blank_collapse_step = (
+            args.abort_on_blank_collapse_step if args.abort_on_blank_collapse_step > 0 else None
+        )
     if args.num_workers is not None:
         train_cfg.num_workers = args.num_workers
     if args.amp_dtype is not None:
