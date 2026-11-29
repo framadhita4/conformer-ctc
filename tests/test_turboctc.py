@@ -15,7 +15,7 @@ from torch.optim import AdamW
 from turboctc.config import BaseTrainConfig, DistillTrainConfig, RobustTrainConfig, TurboCTCConfig
 from turboctc.data import BucketedDurationBatchSampler, WebDatasetTarStreamDataset, collate_ctc_batch
 from turboctc.features import AcousticFrontend, SpecAugment
-from turboctc.model import ChunkedBlockSelfAttention, GraniteTurboCTC
+from turboctc.model import CausalSelfAttention, ChunkedBlockSelfAttention, GraniteTurboCTC
 from turboctc.optim import (
     build_optimizer_and_scheduler,
     partition_parameters_for_adamw,
@@ -40,9 +40,9 @@ class TestTurboCTC(unittest.TestCase):
         model = GraniteTurboCTC(cfg)
 
         # Verify Section 3.1 zero-initialization
-        self.assertTrue(torch.all(model.output_proj.bias == 0.0))
-        self.assertTrue(torch.all(model.inter_proj.weight == 0.0))
-        self.assertTrue(torch.all(model.inter_proj.bias == 0.0))
+        self.assertTrue(torch.all(model.decoder._out.bias == 0.0))
+        self.assertTrue(torch.all(model.decoder.out_mid.weight == 0.0))
+        self.assertTrue(torch.all(model.decoder.out_mid.bias == 0.0))
 
         # Verify 2x frame stack + 4x Conformer subsampling (50Hz -> 12.5Hz)
         frontend = AcousticFrontend(
@@ -714,6 +714,72 @@ class TestTurboCTC(unittest.TestCase):
                 sys.modules.pop("comet_ml", None)
             else:
                 sys.modules["comet_ml"] = old_mod
+
+    def test_causal_self_attention_and_backward(self):
+        attn = CausalSelfAttention(
+            hidden_dim=64, num_heads=2, head_dim=32, max_pos_len=32, dropout=0.0
+        )
+        # Test also dynamic RoPE extension beyond max_pos_len=32
+        x = torch.randn(2, 40, 64, requires_grad=True)
+        lengths = torch.tensor([35, 21])
+        out = attn(x, lengths=lengths)
+        self.assertEqual(out.shape, x.shape)
+        self.assertTrue(torch.all(out[0, 35:] == 0.0))
+        self.assertTrue(torch.all(out[1, 21:] == 0.0))
+        out.sum().backward()
+        self.assertIsNotNone(x.grad)
+        self.assertFalse(torch.isnan(x.grad).any())
+
+    def test_strict_causality_end_to_end_train_and_eval(self):
+        torch.manual_seed(42)
+        cfg = TurboCTCConfig(
+            hidden_dim=64,
+            num_layers=6,
+            num_heads=2,
+            head_dim=32,
+            intermediate_layer_idx=2,
+            vocab_size=128,
+            causal=True,
+            block_dropout=0.0,
+            ffn_hidden_dropout=0.0,
+            output_dropout=0.0,
+        )
+        model = GraniteTurboCTC(cfg)
+        frontend = AcousticFrontend(
+            sample_rate=cfg.sample_rate,
+            n_mels=cfg.n_mels,
+            n_fft=cfg.n_fft,
+            win_length=cfg.win_length,
+            hop_length=cfg.hop_length,
+            frame_stack=cfg.frame_stack,
+            causal=True,
+        )
+
+        # 6 output frames @ 12.5Hz = 24 frames @ 50Hz = 48 frames @ 100Hz = 7680 samples (480 ms)
+        prefix_samples = 6 * 8 * cfg.hop_length
+        total_samples = 16 * 8 * cfg.hop_length  # 1.28s
+        wav_a = torch.randn(1, total_samples)
+        wav_b = wav_a.clone()
+        wav_b[:, prefix_samples:] = torch.randn(1, total_samples - prefix_samples) * 5.0
+
+        for is_train in (True, False):
+            model.train(is_train)
+            frontend.train(is_train)
+            with torch.no_grad():
+                feats_a, len_a = frontend(wav_a)
+                feats_b, len_b = frontend(wav_b)
+                self.assertTrue(torch.allclose(feats_a[:, :24], feats_b[:, :24], atol=1e-5))
+
+                out_a = model(feats_a, len_a)
+                out_b = model(feats_b, len_b)
+                self.assertTrue(torch.allclose(out_a["encoder_out"][:, :6], out_b["encoder_out"][:, :6], atol=1e-5))
+                self.assertTrue(torch.allclose(out_a["inter_logits"][:, :6], out_b["inter_logits"][:, :6], atol=1e-5))
+                self.assertTrue(torch.allclose(out_a["logits"][:, :6], out_b["logits"][:, :6], atol=1e-5))
+
+                # Also verify truncated prefix offline call matches full utterance prefix
+                feats_trunc, len_trunc = frontend(wav_a[:, :prefix_samples])
+                out_trunc = model(feats_trunc, len_trunc)
+                self.assertTrue(torch.allclose(out_trunc["logits"], out_a["logits"][:, :6], atol=1e-5))
 
 
 if __name__ == "__main__":

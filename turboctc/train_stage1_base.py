@@ -595,6 +595,7 @@ def train_stage1(
         hop_length=model_cfg.hop_length,
         frame_stack=model_cfg.frame_stack,
         spec_augment=spec_aug,
+        causal=model_cfg.causal,
     ).to(device)
 
     raw_model = GraniteTurboCTC(model_cfg).to(device)

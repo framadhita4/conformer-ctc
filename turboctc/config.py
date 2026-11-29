@@ -27,6 +27,7 @@ class TurboCTCConfig:
     conv_expansion_factor: int = 2
     attention_block_size: int = 128
     subsampling_layers: Tuple[int, ...] = (0, 1)  # First two Conformer blocks (stride=2 -> 12.5 Hz)
+    causal: bool = True  # Strictly causal (zero lookahead) for streaming & offline inference
 
     # Self-conditioning & CTC head (Section 2)
     intermediate_layer_idx: int = 7  # 0-indexed 8th layer (middle layer)
@@ -45,6 +46,7 @@ class TurboCTCConfig:
         cls,
         vocab_size: int = 2048,
         dropout: float = 0.1,
+        causal: bool = True,
     ) -> "TurboCTCConfig":
         """~86.9M param monolingual Indonesian Conformer-CTC config (14L, D=512, 8x64)."""
         return cls(
@@ -57,6 +59,7 @@ class TurboCTCConfig:
             conv_expansion_factor=2,
             attention_block_size=128,
             subsampling_layers=(0, 1),
+            causal=causal,
             intermediate_layer_idx=6,
             vocab_size=vocab_size,
             blank_id=0,

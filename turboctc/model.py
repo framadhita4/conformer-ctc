@@ -41,7 +41,22 @@ def _apply_rotary_pos_emb(
     return (q * cos) + (_rotate_half(q) * sin), (k * cos) + (_rotate_half(k) * sin)
 
 
-def _flash_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+def _build_rope_tables(
+    seq_len: int, head_dim: int, device: Optional[torch.device] = None
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute RoPE cosine and sine tables of shape (1, 1, seq_len, head_dim)."""
+    inv_freq = 1.0 / (
+        10000.0 ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim)
+    )
+    pos = torch.arange(seq_len, dtype=torch.float32, device=device)
+    freqs = torch.outer(pos, inv_freq)
+    emb = torch.cat([freqs, freqs], dim=-1)
+    return emb.cos().view(1, 1, seq_len, head_dim), emb.sin().view(1, 1, seq_len, head_dim)
+
+
+def _flash_sdpa(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, is_causal: bool = False
+) -> torch.Tensor:
     """Run scaled dot-product attention using optimal backend for the current GPU.
 
     Uses `SDPBackend.FLASH_ATTENTION` on SM80+ CUDA in float16/bfloat16,
@@ -51,11 +66,17 @@ def _flash_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tens
     if q.is_cuda:
         if q.dtype in (torch.float16, torch.bfloat16) and torch.cuda.get_device_capability(q.device)[0] >= 8:
             with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-                return F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0)
+                return F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=None, dropout_p=0.0, is_causal=is_causal
+                )
         with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
-            return F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0)
+            return F.scaled_dot_product_attention(
+                q, k, v, attn_mask=None, dropout_p=0.0, is_causal=is_causal
+            )
     with sdpa_kernel(SDPBackend.MATH):
-        return F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0)
+        return F.scaled_dot_product_attention(
+            q, k, v, attn_mask=None, dropout_p=0.0, is_causal=is_causal
+        )
 
 
 class Swish(nn.Module):
@@ -64,7 +85,7 @@ class Swish(nn.Module):
 
 
 class ConformerFeedForward(nn.Module):
-    """Macaron-style Conformer feedforward module with pre-LayerNorm."""
+    """Macaron-style Conformer feedforward module (pre-LayerNorm lives on the parent block)."""
 
     def __init__(
         self,
@@ -75,19 +96,17 @@ class ConformerFeedForward(nn.Module):
     ) -> None:
         super().__init__()
         inner_dim = hidden_dim * ff_mult
-        self.norm = nn.LayerNorm(hidden_dim)
-        self.w1 = nn.Linear(hidden_dim, inner_dim)
+        self.linear1 = nn.Linear(hidden_dim, inner_dim)
         self.act = Swish()
         self.drop1 = nn.Dropout(hidden_dropout)
-        self.w2 = nn.Linear(inner_dim, hidden_dim)
+        self.linear2 = nn.Linear(inner_dim, hidden_dim)
         self.drop2 = nn.Dropout(output_dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.norm(x)
-        x = self.w1(x)
+        x = self.linear1(x)
         x = self.act(x)
         x = self.drop1(x)
-        x = self.w2(x)
+        x = self.linear2(x)
         return self.drop2(x)
 
 
@@ -115,20 +134,16 @@ class ChunkedBlockSelfAttention(nn.Module):
         self.head_dim = head_dim
         self.block_size = block_size
 
-        self.norm = nn.LayerNorm(hidden_dim)
-        self.qkv_proj = nn.Linear(hidden_dim, 3 * hidden_dim)
-        self.out_proj = nn.Linear(hidden_dim, hidden_dim)
+        self.q_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.k_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.v_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.o_proj = nn.Linear(hidden_dim, hidden_dim)
         self.out_drop = nn.Dropout(dropout)
 
         # Precompute RoPE cos/sin tables for intra-block positions [0, block_size)
-        inv_freq = 1.0 / (
-            10000.0 ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
-        )
-        pos = torch.arange(block_size, dtype=torch.float32)
-        freqs = torch.outer(pos, inv_freq)
-        emb = torch.cat([freqs, freqs], dim=-1)
-        self.register_buffer("rope_cos", emb.cos().view(1, 1, block_size, head_dim), persistent=False)
-        self.register_buffer("rope_sin", emb.sin().view(1, 1, block_size, head_dim), persistent=False)
+        rope_cos, rope_sin = _build_rope_tables(block_size, head_dim)
+        self.register_buffer("rope_cos", rope_cos, persistent=False)
+        self.register_buffer("rope_sin", rope_sin, persistent=False)
 
     def forward(
         self,
@@ -137,7 +152,7 @@ class ChunkedBlockSelfAttention(nn.Module):
     ) -> torch.Tensor:
         """
         Args:
-            x: (B, T, D)
+            x: (B, T, D) pre-normalized input tensor
             lengths: (B,) valid frame lengths
         Returns:
             (B, T, D)
@@ -146,7 +161,7 @@ class ChunkedBlockSelfAttention(nn.Module):
         block_size = self.block_size
         device = x.device
 
-        x_norm = self.norm(x)
+        x_norm = x
 
         if lengths is None:
             valid_mask = torch.ones((batch_size, seq_len), device=device, dtype=torch.bool)
@@ -169,8 +184,9 @@ class ChunkedBlockSelfAttention(nn.Module):
         mask_blocks = valid_mask.reshape(num_chunks, block_size)
         block_lens = mask_blocks.sum(dim=-1)
 
-        qkv = self.qkv_proj(x_blocks)
-        q, k, v = qkv.chunk(3, dim=-1)
+        q = self.q_proj(x_blocks)
+        k = self.k_proj(x_blocks)
+        v = self.v_proj(x_blocks)
 
         # (B_c, H, L, d_h)
         q = q.view(num_chunks, block_size, self.num_heads, self.head_dim).transpose(1, 2)
@@ -240,10 +256,138 @@ class ChunkedBlockSelfAttention(nn.Module):
 
         # Zero out padded query positions so padded frames stay clean
         attn_out = attn_out * mask_blocks.unsqueeze(-1).to(attn_out.dtype)
-        attn_out = self.out_drop(self.out_proj(attn_out))
+        attn_out = self.out_drop(self.o_proj(attn_out))
         attn_out = attn_out * mask_blocks.unsqueeze(-1).to(attn_out.dtype)
 
         attn_out = attn_out.reshape(batch_size, padded_len, dim)[:, :seq_len, :]
+        return attn_out
+
+
+class CausalSelfAttention(nn.Module):
+    """Strictly causal multi-head self-attention with RoPE and FlashAttention / SDPA.
+
+    Each frame `t` attends only to keys `<= t`, supporting both offline batch inference
+    and zero-lookahead streaming without block boundary discontinuities.
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        num_heads: int = 8,
+        head_dim: int = 128,
+        max_pos_len: int = 2048,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        assert hidden_dim == num_heads * head_dim
+        assert head_dim % 2 == 0, f"RoPE requires even head_dim, got {head_dim}"
+        self.hidden_dim = hidden_dim
+        self.num_heads = num_heads
+        self.head_dim = head_dim
+
+        self.q_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.k_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.v_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.o_proj = nn.Linear(hidden_dim, hidden_dim)
+        self.out_drop = nn.Dropout(dropout)
+
+        rope_cos, rope_sin = _build_rope_tables(max_pos_len, head_dim)
+        self.register_buffer("rope_cos", rope_cos, persistent=False)
+        self.register_buffer("rope_sin", rope_sin, persistent=False)
+
+    def _get_rope(self, seq_len: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+        if seq_len <= self.rope_cos.shape[2]:
+            return self.rope_cos[:, :, :seq_len, :], self.rope_sin[:, :, :seq_len, :]
+        return _build_rope_tables(seq_len, self.head_dim, device=device)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        lengths: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """
+        Args:
+            x: (B, T, D) pre-normalized input tensor
+            lengths: optional (B,) valid frame lengths
+        Returns:
+            (B, T, D) with padded frames zeroed when `lengths` is provided
+        """
+        batch_size, seq_len, dim = x.shape
+        if seq_len == 0:
+            return x
+
+        device = x.device
+        q = self.q_proj(x)
+        k = self.k_proj(x)
+        v = self.v_proj(x)
+
+        q = q.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k = k.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        v = v.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+
+        cos, sin = self._get_rope(seq_len, device=device)
+        q, k = _apply_rotary_pos_emb(q, k, cos, sin)
+        q = q.contiguous()
+        k = k.contiguous()
+        v = v.contiguous()
+
+        valid_mask = (
+            torch.arange(seq_len, device=device).unsqueeze(0) < lengths.unsqueeze(1)
+            if lengths is not None
+            else None
+        )
+
+        if (
+            _flash_attn_varlen_func is not None
+            and q.is_cuda
+            and q.dtype in (torch.float16, torch.bfloat16)
+        ):
+            if valid_mask is None:
+                q_packed = q.transpose(1, 2).reshape(-1, self.num_heads, self.head_dim).contiguous()
+                k_packed = k.transpose(1, 2).reshape(-1, self.num_heads, self.head_dim).contiguous()
+                v_packed = v.transpose(1, 2).reshape(-1, self.num_heads, self.head_dim).contiguous()
+                cu_seqlens = torch.arange(
+                    0, (batch_size + 1) * seq_len, seq_len, device=device, dtype=torch.int32
+                )
+                out_packed = _flash_attn_varlen_func(
+                    q_packed, k_packed, v_packed, cu_seqlens, cu_seqlens, seq_len, seq_len,
+                    dropout_p=0.0, causal=True,
+                )
+                attn_out = out_packed.view(batch_size, seq_len, dim)
+            elif not valid_mask.any():
+                attn_out = torch.zeros((batch_size, seq_len, dim), device=device, dtype=q.dtype)
+            else:
+                non_empty = lengths > 0
+                flat_mask = valid_mask.reshape(-1)
+                q_packed = q.transpose(1, 2).reshape(-1, self.num_heads, self.head_dim)[flat_mask].contiguous()
+                k_packed = k.transpose(1, 2).reshape(-1, self.num_heads, self.head_dim)[flat_mask].contiguous()
+                v_packed = v.transpose(1, 2).reshape(-1, self.num_heads, self.head_dim)[flat_mask].contiguous()
+                valid_lens = lengths[non_empty].to(torch.int32)
+                cu_seqlens = F.pad(valid_lens.cumsum(0, dtype=torch.int32), (1, 0))
+                max_len = int(valid_lens.max().item())
+                out_packed = _flash_attn_varlen_func(
+                    q_packed, k_packed, v_packed, cu_seqlens, cu_seqlens, max_len, max_len,
+                    dropout_p=0.0, causal=True,
+                )
+                out_flat = torch.zeros(
+                    (batch_size * seq_len, self.num_heads, self.head_dim),
+                    device=device,
+                    dtype=out_packed.dtype,
+                )
+                out_flat[flat_mask] = out_packed
+                attn_out = out_flat.view(batch_size, seq_len, dim)
+        else:
+            attn_heads = _flash_sdpa(q, k, v, is_causal=True)
+            attn_out = attn_heads.transpose(1, 2).contiguous().view(batch_size, seq_len, dim)
+
+        if valid_mask is not None:
+            mask_f = valid_mask.unsqueeze(-1).to(attn_out.dtype)
+            attn_out = attn_out * mask_f
+            attn_out = self.out_drop(self.o_proj(attn_out))
+            attn_out = attn_out * mask_f
+        else:
+            attn_out = self.out_drop(self.o_proj(attn_out))
+
         return attn_out
 
 
@@ -251,6 +395,8 @@ class ConformerConvModule(nn.Module):
     """Conformer convolution module using Linear layers instead of 1x1 Conv1d (Section 4 speedup).
 
     When `stride == 2`, performs 2x temporal downsampling inside the depthwise Conv1d.
+    When `causal == True`, applies left-only padding and LayerNorm so future frames `t+n`
+    never affect frame `t` during training or inference.
     """
 
     def __init__(
@@ -260,16 +406,19 @@ class ConformerConvModule(nn.Module):
         expansion_factor: int = 2,
         stride: int = 1,
         dropout: float = 0.1,
+        causal: bool = False,
     ) -> None:
         super().__init__()
         assert kernel_size % 2 == 1
         inner_dim = hidden_dim * expansion_factor
-        padding = (kernel_size - 1) // 2
 
         self.stride = stride
-        self.norm = nn.LayerNorm(hidden_dim)
+        self.causal = causal
+        self.causal_pad = (kernel_size - 1) if causal else 0
+        padding = 0 if causal else (kernel_size - 1) // 2
+
         # Speedup (Section 4): nn.Linear instead of 1x1 Conv1d
-        self.pointwise_in = nn.Linear(hidden_dim, inner_dim)
+        self.pointwise_lin1 = nn.Linear(hidden_dim, inner_dim)
         self.glu = nn.GLU(dim=-1)
         self.depthwise_conv = nn.Conv1d(
             in_channels=hidden_dim,
@@ -279,10 +428,14 @@ class ConformerConvModule(nn.Module):
             padding=padding,
             groups=hidden_dim,
         )
-        self.batch_norm = nn.BatchNorm1d(hidden_dim)
+        if causal:
+            # Frame-wise LayerNorm avoids batch-time statistics leaking future frames during training
+            self.norm: nn.Module = nn.LayerNorm(hidden_dim)
+        else:
+            self.norm = nn.BatchNorm1d(hidden_dim)
         self.act = Swish()
         # Speedup (Section 4): nn.Linear instead of 1x1 Conv1d
-        self.pointwise_out = nn.Linear(hidden_dim, hidden_dim)
+        self.pointwise_lin2 = nn.Linear(hidden_dim, hidden_dim)
         self.dropout = nn.Dropout(dropout)
 
     def forward(
@@ -290,8 +443,7 @@ class ConformerConvModule(nn.Module):
         x: torch.Tensor,
         lengths: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        x = self.norm(x)
-        x = self.pointwise_in(x)
+        x = self.pointwise_lin1(x)
         x = self.glu(x)  # (B, T, D)
 
         # Mask padded frames before temporal depthwise conv
@@ -302,60 +454,78 @@ class ConformerConvModule(nn.Module):
             x = x * valid.to(x.dtype)
 
         # Depthwise temporal Conv1d operates on (B, D, T)
-        x = self.depthwise_conv(x.transpose(1, 2))
-        x = self.batch_norm(x)
-        x = self.act(x)
-        x = x.transpose(1, 2)  # (B, T_out, D)
+        x_t = x.transpose(1, 2)
+        if self.causal:
+            x_t = F.pad(x_t, (self.causal_pad, 0))
+        x_t = self.depthwise_conv(x_t)
 
-        x = self.dropout(self.pointwise_out(x))
+        if self.causal:
+            x = self.act(self.norm(x_t.transpose(1, 2)))
+        else:
+            x = self.act(self.norm(x_t)).transpose(1, 2)  # (B, T_out, D)
+
+        x = self.dropout(self.pointwise_lin2(x))
 
         new_lengths = lengths
         if lengths is not None and self.stride > 1:
-            # Output length for Conv1d with padding=(k-1)//2, dilation=1, stride=2 is (L + 1) // 2
+            # Output length for Conv1d with stride=2 (left pad k-1 or symmetric pad (k-1)//2) is (L + 1) // 2
             new_lengths = torch.div(lengths + 1, self.stride, rounding_mode="floor").clamp(min=1)
 
         return x, new_lengths
 
 
 class ConformerBlock(nn.Module):
-    """Standard or Subsampling Conformer block matching Figure 2."""
+    """Standard or Subsampling Conformer block matching Figure 2 (causal or block-chunked)."""
 
     def __init__(self, cfg: TurboCTCConfig, subsample: bool = False) -> None:
         super().__init__()
         self.subsample = subsample
         stride = 2 if subsample else 1
 
-        self.ff1 = ConformerFeedForward(
+        self.norm_feed_forward1 = nn.LayerNorm(cfg.hidden_dim)
+        self.feed_forward1 = ConformerFeedForward(
             cfg.hidden_dim,
             ff_mult=cfg.ff_mult,
             hidden_dropout=cfg.ffn_hidden_dropout,
             output_dropout=cfg.block_dropout,
         )
-        self.attn = ChunkedBlockSelfAttention(
-            cfg.hidden_dim,
-            num_heads=cfg.num_heads,
-            head_dim=cfg.head_dim,
-            block_size=cfg.attention_block_size,
-            dropout=cfg.block_dropout,
-        )
+        self.norm_self_att = nn.LayerNorm(cfg.hidden_dim)
+        if cfg.causal:
+            self.self_attn: nn.Module = CausalSelfAttention(
+                cfg.hidden_dim,
+                num_heads=cfg.num_heads,
+                head_dim=cfg.head_dim,
+                dropout=cfg.block_dropout,
+            )
+        else:
+            self.self_attn = ChunkedBlockSelfAttention(
+                cfg.hidden_dim,
+                num_heads=cfg.num_heads,
+                head_dim=cfg.head_dim,
+                block_size=cfg.attention_block_size,
+                dropout=cfg.block_dropout,
+            )
+        self.norm_conv = nn.LayerNorm(cfg.hidden_dim)
         self.conv = ConformerConvModule(
             cfg.hidden_dim,
             kernel_size=cfg.conv_kernel_size,
             expansion_factor=cfg.conv_expansion_factor,
             stride=stride,
             dropout=cfg.block_dropout,
+            causal=cfg.causal,
         )
-        self.ff2 = ConformerFeedForward(
+        self.norm_feed_forward2 = nn.LayerNorm(cfg.hidden_dim)
+        self.feed_forward2 = ConformerFeedForward(
             cfg.hidden_dim,
             ff_mult=cfg.ff_mult,
             hidden_dropout=cfg.ffn_hidden_dropout,
             output_dropout=cfg.block_dropout,
         )
-        self.final_norm = nn.LayerNorm(cfg.hidden_dim)
+        self.norm_out = nn.LayerNorm(cfg.hidden_dim)
 
     def _pool_residual(self, x: torch.Tensor, target_len: int) -> torch.Tensor:
         """Average pool every 2 consecutive residual attention frames to match stride-2 conv output."""
-        # Pad 1 frame at end if T is odd (matches conv padding=(k-1)//2 output length (T+1)//2)
+        # Pad 1 frame at end if T is odd (matches conv output length (T+1)//2)
         if x.shape[1] % 2 == 1:
             x = F.pad(x, (0, 0, 0, 1))
         pooled = F.avg_pool1d(x.transpose(1, 2), kernel_size=2, stride=2).transpose(1, 2)
@@ -370,18 +540,51 @@ class ConformerBlock(nn.Module):
         x: torch.Tensor,
         lengths: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        x = x + 0.5 * self.ff1(x)
-        x = x + self.attn(x, lengths=lengths)
+        x = x + 0.5 * self.feed_forward1(self.norm_feed_forward1(x))
+        x = x + self.self_attn(self.norm_self_att(x), lengths=lengths)
 
-        conv_out, new_lengths = self.conv(x, lengths=lengths)
+        conv_out, new_lengths = self.conv(self.norm_conv(x), lengths=lengths)
         if self.subsample:
-            x = self._pool_residual(x, target_len=conv_out.shape[1]) + conv_out
+            res_in = x
+            if lengths is not None:
+                valid = (
+                    torch.arange(res_in.shape[1], device=res_in.device).unsqueeze(0)
+                    < lengths.unsqueeze(1)
+                ).unsqueeze(-1)
+                res_in = res_in * valid.to(res_in.dtype)
+            x = self._pool_residual(res_in, target_len=conv_out.shape[1]) + conv_out
         else:
             x = x + conv_out
 
-        x = x + 0.5 * self.ff2(x)
-        x = self.final_norm(x)
+        x = x + 0.5 * self.feed_forward2(self.norm_feed_forward2(x))
+        x = self.norm_out(x)
         return x, new_lengths
+
+
+class GraniteConformerEncoder(nn.Module):
+    """Conformer encoder backbone (`encoder.input_linear` + `encoder.layers`)."""
+
+    def __init__(self, cfg: TurboCTCConfig) -> None:
+        super().__init__()
+        self.input_linear = nn.Linear(cfg.input_dim, cfg.hidden_dim)
+        self.layers = nn.ModuleList(
+            [
+                ConformerBlock(cfg, subsample=(idx in cfg.subsampling_layers))
+                for idx in range(cfg.num_layers)
+            ]
+        )
+
+
+class GraniteCTCDecoder(nn.Module):
+    """CTC output and self-conditioning projections (`decoder._out` + `decoder.out_mid`)."""
+
+    def __init__(self, cfg: TurboCTCConfig) -> None:
+        super().__init__()
+        self.dropout = nn.Dropout(cfg.output_dropout)
+        # Tied output projection between intermediate (middle layer) and final layer
+        self._out = nn.Linear(cfg.hidden_dim, cfg.vocab_size)
+        # Map intermediate frame-level softmax posteriors back to hidden dimension
+        self.out_mid = nn.Linear(cfg.vocab_size, cfg.hidden_dim)
 
 
 class GraniteTurboCTC(nn.Module):
@@ -391,29 +594,18 @@ class GraniteTurboCTC(nn.Module):
         super().__init__()
         self.cfg = cfg or TurboCTCConfig()
 
-        self.input_proj = nn.Linear(self.cfg.input_dim, self.cfg.hidden_dim)
-        self.blocks = nn.ModuleList(
-            [
-                ConformerBlock(self.cfg, subsample=(idx in self.cfg.subsampling_layers))
-                for idx in range(self.cfg.num_layers)
-            ]
-        )
-
-        # Tied output projection between intermediate (layer 8) and final (layer 16)
-        self.output_dropout = nn.Dropout(self.cfg.output_dropout)
-        self.output_proj = nn.Linear(self.cfg.hidden_dim, self.cfg.vocab_size)
-        # Map intermediate frame-level softmax posteriors back to hidden dimension
-        self.inter_proj = nn.Linear(self.cfg.vocab_size, self.cfg.hidden_dim)
+        self.encoder = GraniteConformerEncoder(self.cfg)
+        self.decoder = GraniteCTCDecoder(self.cfg)
 
         self._init_paper_weights()
 
     def _init_paper_weights(self) -> None:
-        """Section 3.1: PyTorch defaults except output biases and inter_proj weights/biases = 0.0."""
-        if self.output_proj.bias is not None:
-            nn.init.zeros_(self.output_proj.bias)
-        nn.init.zeros_(self.inter_proj.weight)
-        if self.inter_proj.bias is not None:
-            nn.init.zeros_(self.inter_proj.bias)
+        """Section 3.1: PyTorch defaults except output biases and out_mid weights/biases = 0.0."""
+        if self.decoder._out.bias is not None:
+            nn.init.zeros_(self.decoder._out.bias)
+        nn.init.zeros_(self.decoder.out_mid.weight)
+        if self.decoder.out_mid.bias is not None:
+            nn.init.zeros_(self.decoder.out_mid.bias)
 
     def forward(
         self,
@@ -427,25 +619,25 @@ class GraniteTurboCTC(nn.Module):
         Returns:
             Dict containing:
               - logits: (B, T_12_5hz, V) final CTC logits
-              - inter_logits: (B, T_12_5hz, V) intermediate layer-8 CTC logits
+              - inter_logits: (B, T_12_5hz, V) intermediate middle-layer CTC logits
               - encoder_out: (B, T_12_5hz, D) final encoder hidden states (used in Stage 2 distill)
               - output_lengths: (B,) valid frame lengths at 12.5 Hz
         """
-        x = self.input_proj(features)
+        x = self.encoder.input_linear(features)
         lengths = feature_lengths
         inter_logits: Optional[torch.Tensor] = None
 
-        for idx, block in enumerate(self.blocks):
-            x, lengths = block(x, lengths=lengths)
+        for idx, layer in enumerate(self.encoder.layers):
+            x, lengths = layer(x, lengths=lengths)
 
             if idx == self.cfg.intermediate_layer_idx:
-                inter_logits = self.output_proj(self.output_dropout(x))
+                inter_logits = self.decoder._out(self.decoder.dropout(x))
                 inter_probs = F.softmax(inter_logits, dim=-1)
-                x = x + self.inter_proj(inter_probs)
+                x = x + self.decoder.out_mid(inter_probs)
 
         assert inter_logits is not None, "intermediate_layer_idx out of range for num_layers"
         encoder_out = x
-        final_logits = self.output_proj(self.output_dropout(encoder_out))
+        final_logits = self.decoder._out(self.decoder.dropout(encoder_out))
 
         if lengths is None:
             lengths = torch.full(

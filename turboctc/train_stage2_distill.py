@@ -71,6 +71,7 @@ def train_stage2(
         hop_length=model_cfg.hop_length,
         frame_stack=model_cfg.frame_stack,
         spec_augment=spec_aug,
+        causal=model_cfg.causal,
     ).to(device)
 
     if distill_cfg.smoke_test or distill_cfg.manifest_path is None:
