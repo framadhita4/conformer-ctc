@@ -48,19 +48,19 @@ class TurboCTCConfig:
         dropout: float = 0.1,
         causal: bool = True,
     ) -> "TurboCTCConfig":
-        """~86.9M param monolingual Indonesian Conformer-CTC config (14L, D=512, 8x64)."""
+        """~41.7M param monolingual Indonesian Conformer-CTC config (10L, D=512, 8x64, ff_mult=2)."""
         return cls(
-            num_layers=14,
+            num_layers=10,
             hidden_dim=512,
             num_heads=8,
             head_dim=64,
-            ff_mult=4,
+            ff_mult=2,
             conv_kernel_size=7,
             conv_expansion_factor=2,
             attention_block_size=128,
             subsampling_layers=(0, 1),
             causal=causal,
-            intermediate_layer_idx=6,
+            intermediate_layer_idx=4,
             vocab_size=vocab_size,
             blank_id=0,
             intermediate_ctc_weight=0.2,

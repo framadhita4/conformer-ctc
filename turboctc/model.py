@@ -566,7 +566,7 @@ class ConformerBlock(nn.Module):
 
 
 class GraniteConformerEncoder(nn.Module):
-    """Conformer encoder backbone (`encoder.input_linear` + `encoder.layers`)."""
+    """Conformer encoder backbone and CTC heads (`encoder.input_linear`, `encoder.layers`, `encoder._out`, `encoder.out_mid`)."""
 
     def __init__(self, cfg: TurboCTCConfig) -> None:
         super().__init__()
@@ -577,13 +577,6 @@ class GraniteConformerEncoder(nn.Module):
                 for idx in range(cfg.num_layers)
             ]
         )
-
-
-class GraniteCTCDecoder(nn.Module):
-    """CTC output and self-conditioning projections (`decoder._out` + `decoder.out_mid`)."""
-
-    def __init__(self, cfg: TurboCTCConfig) -> None:
-        super().__init__()
         self.dropout = nn.Dropout(cfg.output_dropout)
         # Tied output projection between intermediate (middle layer) and final layer
         self._out = nn.Linear(cfg.hidden_dim, cfg.vocab_size)
@@ -599,17 +592,16 @@ class GraniteTurboCTC(nn.Module):
         self.cfg = cfg or TurboCTCConfig()
 
         self.encoder = GraniteConformerEncoder(self.cfg)
-        self.decoder = GraniteCTCDecoder(self.cfg)
 
         self._init_paper_weights()
 
     def _init_paper_weights(self) -> None:
         """Section 3.1: PyTorch defaults except output biases and out_mid weights/biases = 0.0."""
-        if self.decoder._out.bias is not None:
-            nn.init.zeros_(self.decoder._out.bias)
-        nn.init.zeros_(self.decoder.out_mid.weight)
-        if self.decoder.out_mid.bias is not None:
-            nn.init.zeros_(self.decoder.out_mid.bias)
+        if self.encoder._out.bias is not None:
+            nn.init.zeros_(self.encoder._out.bias)
+        nn.init.zeros_(self.encoder.out_mid.weight)
+        if self.encoder.out_mid.bias is not None:
+            nn.init.zeros_(self.encoder.out_mid.bias)
 
     def forward(
         self,
@@ -635,13 +627,13 @@ class GraniteTurboCTC(nn.Module):
             x, lengths = layer(x, lengths=lengths)
 
             if idx == self.cfg.intermediate_layer_idx:
-                inter_logits = self.decoder._out(self.decoder.dropout(x))
+                inter_logits = self.encoder._out(self.encoder.dropout(x))
                 inter_probs = F.softmax(inter_logits, dim=-1)
-                x = x + self.decoder.out_mid(inter_probs)
+                x = x + self.encoder.out_mid(inter_probs)
 
         assert inter_logits is not None, "intermediate_layer_idx out of range for num_layers"
         encoder_out = x
-        final_logits = self.decoder._out(self.decoder.dropout(encoder_out))
+        final_logits = self.encoder._out(self.encoder.dropout(encoder_out))
 
         if lengths is None:
             lengths = torch.full(
