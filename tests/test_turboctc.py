@@ -960,6 +960,200 @@ class TestTurboCTC(unittest.TestCase):
         self.assertEqual(captured["train_cfg"].bucket_pool_size, 768)
         self.assertEqual(BaseTrainConfig().bucket_pool_size, 512)
 
+    def test_distill_projection_and_loss_numerical_equivalence(self):
+        import torch.nn.functional as F
+        from turboctc.distill import AuxiliaryAEDDecoder, compute_topk_distillation_loss
+
+        torch.manual_seed(0)
+        logits = torch.randn(2, 5, 64)
+        topk_ids = torch.randint(0, 64, (2, 5, 4))
+        topk_probs = torch.softmax(torch.randn(2, 5, 4), dim=-1)
+        lengths = torch.tensor([5, 3])
+
+        loss_fast = compute_topk_distillation_loss(logits, topk_ids, topk_probs, lengths)
+        full_lp = torch.gather(F.log_softmax(logits.float(), dim=-1), -1, topk_ids)
+        t_probs = topk_probs / topk_probs.sum(dim=-1, keepdim=True)
+        kl = (t_probs * (torch.log(t_probs) - full_lp)).sum(dim=-1)
+        mask = (torch.arange(5).unsqueeze(0) < lengths.unsqueeze(1)).float()
+        loss_ref = (kl * mask).sum() / mask.sum()
+        self.assertTrue(torch.allclose(loss_fast, loss_ref, atol=1e-5))
+
+        # Verify mismatched encoder_dim (48) -> decoder_dim (32) -> teacher_hidden_size (96)
+        cfg = DistillTrainConfig(
+            decoder_layers=2,
+            decoder_dim=32,
+            decoder_heads=4,
+            encoder_dim=48,
+            teacher_vocab_size=64,
+            teacher_hidden_size=96,
+        )
+        frozen_w = torch.randn(64, 96)
+        dec = AuxiliaryAEDDecoder(cfg, frozen_output_weight=frozen_w, bos_token_id=2, pad_token_id=0)
+        self.assertFalse(dec.lm_head.weight.requires_grad)
+        self.assertTrue(all(p.requires_grad for p in dec.enc_proj.parameters()))
+        self.assertTrue(all(p.requires_grad for p in dec.lm_proj.parameters()))
+        enc_out = torch.randn(2, 7, 48)
+        enc_lens = torch.tensor([7, 5])
+        t_toks = torch.randint(1, 64, (2, 4))
+        out_logits = dec(enc_out, enc_lens, t_toks, torch.tensor([4, 3]))
+        self.assertEqual(out_logits.shape, (2, 4, 64))
+
+    def test_prepare_distill_teacher_and_stage2_tar_shards_and_resume(self):
+        from types import SimpleNamespace
+        from turboctc.data import TeacherTopKStore
+        from turboctc.prepare_distill_teacher import (
+            extract_topk_from_causal_lm,
+            iter_utterance_texts_from_shards,
+            save_teacher_head,
+        )
+
+        class _DummyTokenizer:
+            bos_token_id = 1
+            pad_token_id = 0
+            eos_token_id = 2
+
+            def encode(self, text, add_special_tokens=False):
+                return [3 + (ord(ch) % 20) for ch in text.split()[0][:4]] + [4, 5]
+
+        class _DummyCausalLM(torch.nn.Module):
+            def __init__(self, vocab_size=32, hidden_size=24):
+                super().__init__()
+                self.emb = torch.nn.Embedding(vocab_size, hidden_size)
+                self.lm_head = torch.nn.Linear(hidden_size, vocab_size, bias=False)
+
+            def get_output_embeddings(self):
+                return self.lm_head
+
+            def forward(self, input_ids, attention_mask=None):
+                return SimpleNamespace(logits=self.lm_head(self.emb(input_ids)))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shard_path = os.path.join(tmpdir, "shard-000000.tar")
+            sr = 16000
+            samples = (np.sin(2 * np.pi * 220.0 * np.arange(sr) / sr) * 0.2 * 32767).astype(np.int16)
+            wav_buf = io.BytesIO()
+            with wave.open(wav_buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(samples.tobytes())
+            wav_bytes = wav_buf.getvalue()
+
+            with tarfile.open(shard_path, "w") as tf:
+                for idx in range(4):
+                    meta = json.dumps(
+                        {"id": f"utt_{idx}", "duration": 1.0, "text": f"halo_{idx} dunia", "token_ids": [2, 3, 4]}
+                    ).encode("utf-8")
+                    for name, data in [(f"utt_{idx}.wav", wav_bytes), (f"utt_{idx}.json", meta)]:
+                        info = tarfile.TarInfo(name=name)
+                        info.size = len(data)
+                        tf.addfile(info, io.BytesIO(data))
+
+            items = list(iter_utterance_texts_from_shards(shard_path))
+            self.assertEqual(len(items), 4)
+
+            dummy_lm = _DummyCausalLM(vocab_size=32, hidden_size=24)
+            dummy_tok = _DummyTokenizer()
+            head_path = os.path.join(tmpdir, "teacher_head.pt")
+            db_path = os.path.join(tmpdir, "teacher_topk.sqlite")
+
+            head_meta = save_teacher_head(dummy_lm, dummy_tok, "dummy-granite-3b", head_path)
+            self.assertEqual((head_meta["vocab_size"], head_meta["hidden_size"]), (32, 24))
+
+            store = TeacherTopKStore(db_path, read_only=False)
+            written_first = extract_topk_from_causal_lm(
+                dummy_lm, dummy_tok, items, store, top_k=5, batch_size=2, device=torch.device("cpu")
+            )
+            self.assertEqual(written_first, 4)
+            written_second = extract_topk_from_causal_lm(
+                dummy_lm, dummy_tok, items, store, top_k=5, batch_size=2, device=torch.device("cpu")
+            )
+            self.assertEqual(written_second, 0)
+            store.close()
+
+            model_cfg = TurboCTCConfig(
+                hidden_dim=48,
+                num_layers=4,
+                num_heads=2,
+                head_dim=24,
+                intermediate_layer_idx=1,
+                vocab_size=32,
+                attention_block_size=16,
+            )
+            s2_dir = os.path.join(tmpdir, "s2_out")
+            distill_cfg = DistillTrainConfig(
+                shard_urls=shard_path,
+                val_shard_urls=shard_path,
+                teacher_topk_path=db_path,
+                teacher_head_path=head_path,
+                output_dir=s2_dir,
+                use_amp=False,
+                device="cpu",
+                decoder_layers=2,
+                decoder_dim=32,
+                decoder_heads=4,
+                top_k_tokens=5,
+                max_batch_duration_sec=2.5,
+                grad_accum_steps=1,
+                epochs=1,
+                eval_every_steps=1,
+                save_every_steps=1,
+                log_every_steps=1,
+            )
+            ckpt_e1 = train_stage2(model_cfg=model_cfg, distill_cfg=distill_cfg)
+            self.assertTrue(os.path.exists(ckpt_e1))
+            last_ckpt = torch.load(os.path.join(s2_dir, "last.pt"), map_location="cpu", weights_only=False)
+            step_e1 = last_ckpt["global_step"]
+            self.assertGreaterEqual(step_e1, 1)
+            self.assertEqual(last_ckpt["epoch"], 1)
+
+            # Resume for a 2nd epoch
+            distill_cfg.epochs = 2
+            distill_cfg.resume_from = "auto"
+            ckpt_e2 = train_stage2(model_cfg=model_cfg, distill_cfg=distill_cfg)
+            resumed_ckpt = torch.load(os.path.join(s2_dir, "last.pt"), map_location="cpu", weights_only=False)
+            self.assertGreater(resumed_ckpt["global_step"], step_e1)
+            self.assertEqual(resumed_ckpt["epoch"], 2)
+            exported = torch.load(ckpt_e2, map_location="cpu", weights_only=False)
+            self.assertIn("model_state_dict", exported)
+            self.assertNotIn("wrapper_state_dict", exported)
+
+    def test_stage2_cli_indonesian_colab_t4_preset(self):
+        import sys
+        from unittest import mock
+        from turboctc import train_stage2_distill
+
+        captured = {}
+
+        def _fake_train_stage2(model_cfg, distill_cfg, base_cfg):
+            captured["model_cfg"] = model_cfg
+            captured["distill_cfg"] = distill_cfg
+            return "ok_s2.pt"
+
+        with mock.patch.object(train_stage2_distill, "train_stage2", side_effect=_fake_train_stage2):
+            with mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "train_stage2_distill.py",
+                    "--preset",
+                    "indonesian_colab_t4",
+                    "--teacher_topk_db",
+                    "teacher.sqlite",
+                    "--teacher_head",
+                    "teacher_head.pt",
+                    "--grad_accum",
+                    "2",
+                ],
+            ):
+                train_stage2_distill.main()
+        self.assertEqual(captured["model_cfg"].hidden_dim, 512)
+        self.assertEqual(captured["distill_cfg"].teacher_vocab_size, 100_352)
+        self.assertEqual(captured["distill_cfg"].teacher_hidden_size, 3072)
+        self.assertEqual(captured["distill_cfg"].decoder_dim, 512)
+        self.assertEqual(captured["distill_cfg"].max_batch_duration_sec, 120.0)
+        self.assertEqual(captured["distill_cfg"].grad_accum_steps, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

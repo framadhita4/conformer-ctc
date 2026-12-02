@@ -1,0 +1,407 @@
+"""Precompute offline LLM teacher top-K distributions & output head for Stage 2 distillation.
+
+Designed to run smoothly on Free Google Colab (T4 16 GB) using 3B Granite models
+(e.g. `ibm-granite/granite-4.1-3b-base` or `ibm-granite/granite-4.2-3b` in FP16)
+or 8B models via optional 4-bit/8-bit quantization.
+
+Outputs:
+  1. Single-file SQLite store (`teacher_topk.sqlite`) keyed by utterance `id`.
+  2. Frozen output projection checkpoint (`teacher_head.pt`) containing `lm_head` weights
+     and tokenizer IDs so Stage 2 training never needs to load the full LLM.
+"""
+
+import argparse
+import json
+import os
+import tarfile
+import time
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from turboctc.data import TeacherTopKStore, _open_tar_stream, resolve_shard_urls
+from turboctc.text import normalize_indonesian_text
+
+
+def iter_utterance_texts_from_manifest(
+    manifest_path: str,
+    normalize: bool = False,
+    max_samples: Optional[int] = None,
+) -> Iterator[Tuple[str, str]]:
+    """Yield `(utt_id, text)` pairs from a JSONL manifest without touching audio files."""
+    count = 0
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        for line_idx, line in enumerate(f):
+            if max_samples is not None and count >= max_samples:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            text = str(obj.get("text") or "").strip()
+            if not text:
+                continue
+            if normalize:
+                text = normalize_indonesian_text(text)
+            if not text:
+                continue
+            audio_path = str(obj.get("audio_path") or "")
+            utt_id = str(
+                obj.get("id")
+                or (os.path.splitext(os.path.basename(audio_path))[0] if audio_path else f"row_{line_idx}")
+            )
+            yield utt_id, text
+            count += 1
+
+
+def iter_utterance_texts_from_shards(
+    shard_urls: str,
+    normalize: bool = False,
+    max_samples: Optional[int] = None,
+) -> Iterator[Tuple[str, str]]:
+    """Yield `(utt_id, text)` pairs from WebDataset `.tar` shards without decoding audio."""
+    shards = resolve_shard_urls(shard_urls)
+    if not shards:
+        raise FileNotFoundError(f"No tar shards matched: {shard_urls}")
+
+    count = 0
+    for shard_uri in shards:
+        with _open_tar_stream(shard_uri) as tf:
+            for member in tf:
+                if max_samples is not None and count >= max_samples:
+                    return
+                if not member.isfile():
+                    continue
+                stem, ext = os.path.splitext(member.name)
+                ext = ext.lower()
+                if ext not in (".json", ".txt"):
+                    continue
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    continue
+                raw = fobj.read().decode("utf-8")
+                if ext == ".json":
+                    meta = json.loads(raw)
+                    text = str(meta.get("text") or "").strip()
+                    utt_id = str(meta.get("id") or os.path.basename(stem))
+                else:
+                    text = raw.strip()
+                    utt_id = os.path.basename(stem)
+                if not text:
+                    continue
+                if normalize:
+                    text = normalize_indonesian_text(text)
+                if not text:
+                    continue
+                yield utt_id, text
+                count += 1
+
+
+def _resolve_torch_dtype(dtype_arg: str, device: torch.device) -> torch.dtype:
+    if dtype_arg == "fp32":
+        return torch.float32
+    if dtype_arg == "fp16":
+        return torch.float16
+    if dtype_arg == "bf16":
+        return torch.bfloat16
+    if device.type == "cuda":
+        major, _ = torch.cuda.get_device_capability(device)
+        return torch.bfloat16 if major >= 8 else torch.float16
+    return torch.float32
+
+
+def _resolve_special_token_ids(tokenizer: Any, model: Any) -> Tuple[int, int, int]:
+    config = getattr(model, "config", None)
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    if eos_id is None and config is not None:
+        eos_id = getattr(config, "eos_token_id", None)
+    if isinstance(eos_id, (list, tuple)):
+        eos_id = eos_id[0]
+    eos_id = int(eos_id if eos_id is not None else 0)
+
+    bos_id = getattr(tokenizer, "bos_token_id", None)
+    if bos_id is None and config is not None:
+        bos_id = getattr(config, "bos_token_id", None)
+    if isinstance(bos_id, (list, tuple)):
+        bos_id = bos_id[0]
+    bos_id = int(bos_id if bos_id is not None else eos_id)
+
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    if pad_id is None and config is not None:
+        pad_id = getattr(config, "pad_token_id", None)
+    pad_id = int(pad_id if pad_id is not None else eos_id)
+    return bos_id, pad_id, eos_id
+
+
+def save_teacher_head(
+    model: Any,
+    tokenizer: Any,
+    model_name: str,
+    head_output_path: str,
+) -> Dict[str, Any]:
+    """Extract and save the teacher's output projection (`lm_head`) for Stage 2."""
+    out_emb = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    if out_emb is None:
+        out_emb = getattr(model, "lm_head", None)
+    if out_emb is None:
+        raise AttributeError("Teacher model does not expose `get_output_embeddings()` or `lm_head`.")
+
+    weight = out_emb.weight.detach().cpu().to(torch.float16).contiguous()
+    bias = getattr(out_emb, "bias", None)
+    bias_tensor = bias.detach().cpu().to(torch.float16).contiguous() if bias is not None else None
+
+    bos_id, pad_id, eos_id = _resolve_special_token_ids(tokenizer, model)
+    vocab_size, hidden_size = int(weight.shape[0]), int(weight.shape[1])
+
+    payload: Dict[str, Any] = {
+        "weight": weight,
+        "bias": bias_tensor,
+        "vocab_size": vocab_size,
+        "hidden_size": hidden_size,
+        "bos_token_id": bos_id,
+        "pad_token_id": pad_id,
+        "eos_token_id": eos_id,
+        "model_name": model_name,
+    }
+    parent = os.path.dirname(os.path.abspath(head_output_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{head_output_path}.tmp"
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, head_output_path)
+    return payload
+
+
+@torch.inference_mode()
+def extract_topk_from_causal_lm(
+    model: Any,
+    tokenizer: Any,
+    items: Sequence[Tuple[str, str]],
+    store: TeacherTopKStore,
+    top_k: int = 10,
+    batch_size: int = 16,
+    max_length: int = 256,
+    device: Optional[torch.device] = None,
+    skip_existing: bool = True,
+    commit_every_batches: int = 10,
+    log_every_batches: int = 20,
+) -> int:
+    """Run batched teacher forward passes and store per-token top-K probs in `store`."""
+    model.eval()
+    target_device = device or next(model.parameters()).device
+    bos_id, pad_id, _ = _resolve_special_token_ids(tokenizer, model)
+
+    existing = store.existing_ids() if skip_existing else set()
+    pending = [(uid, txt) for uid, txt in items if uid not in existing]
+    if not pending:
+        return 0
+
+    total_written = 0
+    pending_rows: List[Tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
+    num_batches = (len(pending) + batch_size - 1) // batch_size
+    t0 = time.monotonic()
+
+    for b_idx in range(num_batches):
+        chunk = pending[b_idx * batch_size : (b_idx + 1) * batch_size]
+        encoded_batch: List[Tuple[str, List[int]]] = []
+        for uid, txt in chunk:
+            tok_ids = tokenizer.encode(txt, add_special_tokens=False)
+            if max_length > 1:
+                tok_ids = tok_ids[: max_length - 1]
+            if tok_ids:
+                encoded_batch.append((uid, tok_ids))
+        if not encoded_batch:
+            continue
+
+        seq_lens = [len(toks) for _, toks in encoded_batch]
+        max_in_len = max(seq_lens) + 1  # +1 for leading BOS token
+        input_ids = torch.full((len(encoded_batch), max_in_len), pad_id, dtype=torch.long)
+        attention_mask = torch.zeros((len(encoded_batch), max_in_len), dtype=torch.long)
+
+        for i, (_, toks) in enumerate(encoded_batch):
+            seq = [bos_id] + toks
+            input_ids[i, : len(seq)] = torch.tensor(seq, dtype=torch.long)
+            attention_mask[i, : len(seq)] = 1
+
+        input_ids = input_ids.to(target_device)
+        attention_mask = attention_mask.to(target_device)
+
+        outputs = model(input_ids=input_ids, attention_mask=attention_mask)
+        logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
+
+        # Position t predicts token t of target sequence
+        pred_logits = logits[:, :-1, :].float()
+        probs = F.softmax(pred_logits, dim=-1)
+        k_eff = min(top_k, probs.shape[-1])
+        topk_probs, topk_ids = torch.topk(probs, k=k_eff, dim=-1)
+
+        topk_ids_cpu = topk_ids.cpu().numpy().astype(np.int32)
+        topk_probs_cpu = topk_probs.cpu().numpy().astype(np.float16)
+
+        for i, (uid, toks) in enumerate(encoded_batch):
+            s_len = len(toks)
+            pending_rows.append(
+                (
+                    uid,
+                    np.asarray(toks, dtype=np.int32),
+                    topk_ids_cpu[i, :s_len],
+                    topk_probs_cpu[i, :s_len],
+                )
+            )
+            total_written += 1
+
+        if (b_idx + 1) % commit_every_batches == 0 or (b_idx + 1) == num_batches:
+            store.put_batch(pending_rows)
+            pending_rows.clear()
+
+        if (b_idx + 1) == 1 or (b_idx + 1) % log_every_batches == 0 or (b_idx + 1) == num_batches:
+            elapsed = max(1e-3, time.monotonic() - t0)
+            rate = total_written / elapsed
+            print(
+                f"[Teacher Extract] batch={b_idx + 1}/{num_batches} "
+                f"written={total_written}/{len(pending)} ({rate:.1f} utt/s)",
+                flush=True,
+            )
+
+    if pending_rows:
+        store.put_batch(pending_rows)
+    return total_written
+
+
+def load_teacher_model_and_tokenizer(
+    model_name: str,
+    dtype: str = "auto",
+    load_in_4bit: bool = False,
+    load_in_8bit: bool = False,
+):
+    """Load HuggingFace causal LM teacher + tokenizer safely for T4/A100/CPU."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch_dtype = _resolve_torch_dtype(dtype, device)
+
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    model_kwargs: Dict[str, Any] = {"torch_dtype": torch_dtype}
+
+    if load_in_4bit or load_in_8bit:
+        from transformers import BitsAndBytesConfig
+
+        model_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=load_in_4bit,
+            load_in_8bit=load_in_8bit,
+            bnb_4bit_compute_dtype=torch_dtype,
+        )
+        model_kwargs["device_map"] = "auto"
+    elif device.type == "cuda":
+        model_kwargs["device_map"] = "auto"
+
+    model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs)
+    if "device_map" not in model_kwargs:
+        model = model.to(device)
+    return model, tokenizer, device
+
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Precompute Granite LLM teacher top-K logits for Stage 2 distillation."
+    )
+    parser.add_argument("--manifest", type=str, default=None, help="JSONL manifest path")
+    parser.add_argument("--shard_urls", type=str, default=None, help="WebDataset tar shard glob/URL")
+    parser.add_argument(
+        "--model_name",
+        type=str,
+        default="ibm-granite/granite-4.1-3b-base",
+        help="HF causal LM ID (e.g. ibm-granite/granite-4.1-3b-base or ibm-granite/granite-4.2-3b)",
+    )
+    parser.add_argument("--output_db", type=str, required=True, help="Output SQLite path")
+    parser.add_argument(
+        "--head_output",
+        type=str,
+        default=None,
+        help="Path to save frozen teacher lm_head.pt (defaults to <output_db_dir>/teacher_head.pt)",
+    )
+    parser.add_argument("--top_k", type=int, default=10)
+    parser.add_argument("--batch_size", type=int, default=16)
+    parser.add_argument("--max_length", type=int, default=256)
+    parser.add_argument("--dtype", choices=["auto", "fp16", "bf16", "fp32"], default="auto")
+    parser.add_argument("--load_in_4bit", action="store_true")
+    parser.add_argument("--load_in_8bit", action="store_true")
+    parser.add_argument("--max_samples", type=int, default=None)
+    parser.add_argument("--normalize_indonesian", action="store_true")
+    parser.add_argument("--no_skip_existing", action="store_true")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = _parse_args()
+    if not args.manifest and not args.shard_urls:
+        raise ValueError("Provide either --manifest or --shard_urls.")
+
+    if args.manifest:
+        items = list(
+            iter_utterance_texts_from_manifest(
+                args.manifest,
+                normalize=args.normalize_indonesian,
+                max_samples=args.max_samples,
+            )
+        )
+    else:
+        items = list(
+            iter_utterance_texts_from_shards(
+                args.shard_urls,
+                normalize=args.normalize_indonesian,
+                max_samples=args.max_samples,
+            )
+        )
+
+    print(f"[Teacher Extract] Loaded {len(items)} utterance transcripts.", flush=True)
+    model, tokenizer, device = load_teacher_model_and_tokenizer(
+        model_name=args.model_name,
+        dtype=args.dtype,
+        load_in_4bit=args.load_in_4bit,
+        load_in_8bit=args.load_in_8bit,
+    )
+
+    head_path = args.head_output or os.path.join(
+        os.path.dirname(os.path.abspath(args.output_db)),
+        "teacher_head.pt",
+    )
+    head_meta = save_teacher_head(model, tokenizer, args.model_name, head_path)
+    print(
+        f"[Teacher Extract] Saved frozen head ({head_meta['vocab_size']}x{head_meta['hidden_size']}) "
+        f"to {head_path}",
+        flush=True,
+    )
+
+    store = TeacherTopKStore(args.output_db, read_only=False)
+    try:
+        store.set_metadata(
+            {
+                "model_name": args.model_name,
+                "vocab_size": head_meta["vocab_size"],
+                "hidden_size": head_meta["hidden_size"],
+                "bos_token_id": head_meta["bos_token_id"],
+                "pad_token_id": head_meta["pad_token_id"],
+                "top_k": args.top_k,
+            }
+        )
+        written = extract_topk_from_causal_lm(
+            model=model,
+            tokenizer=tokenizer,
+            items=items,
+            store=store,
+            top_k=args.top_k,
+            batch_size=args.batch_size,
+            max_length=args.max_length,
+            device=device,
+            skip_existing=not args.no_skip_existing,
+        )
+        print(f"[Teacher Extract] Done. Newly stored {written} utterances in {args.output_db}", flush=True)
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    main()

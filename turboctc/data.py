@@ -9,13 +9,15 @@ import lzma
 import math
 import os
 import random
+import sqlite3
 import tarfile
 import time
 import warnings
 import zlib
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
+import numpy as np
 import torch
 from torch.utils.data import Dataset, IterableDataset, Sampler, get_worker_info
 
@@ -32,9 +34,146 @@ class UtteranceRecord:
     dataset_name: str
     token_ids: List[int]
     text: Optional[str] = None
+    utt_id: Optional[str] = None
     teacher_token_ids: Optional[List[int]] = None
     teacher_topk_ids: Optional[torch.Tensor] = None    # (S, K)
     teacher_topk_probs: Optional[torch.Tensor] = None  # (S, K)
+
+
+class TeacherTopKStore:
+    """Single-file SQLite BLOB store for precomputed LLM teacher tokens and top-K distributions.
+
+    Uses compact int32/float16 NumPy buffers so thousands of utterances can be read quickly
+    from Colab/Drive with zero small-file overhead and worker-safe lazy read-only connections.
+    """
+
+    def __init__(self, db_path: str, read_only: bool = True) -> None:
+        self.db_path = db_path
+        self.read_only = read_only
+        self._conn: Optional[sqlite3.Connection] = None
+
+    def __getstate__(self) -> Dict[str, Any]:
+        return {"db_path": self.db_path, "read_only": self.read_only}
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.db_path = state["db_path"]
+        self.read_only = state["read_only"]
+        self._conn = None
+
+    def _get_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            if self.read_only:
+                self._conn = sqlite3.connect(
+                    f"file:{self.db_path}?mode=ro&immutable=1",
+                    uri=True,
+                    check_same_thread=False,
+                )
+            else:
+                parent = os.path.dirname(os.path.abspath(self.db_path))
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+                self._conn.execute("PRAGMA journal_mode=WAL;")
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS metadata (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS teacher_topk (
+                        utt_id TEXT PRIMARY KEY,
+                        seq_len INTEGER NOT NULL,
+                        top_k INTEGER NOT NULL,
+                        tokens BLOB NOT NULL,
+                        topk_ids BLOB NOT NULL,
+                        topk_probs BLOB NOT NULL
+                    )
+                    """
+                )
+                self._conn.commit()
+        return self._conn
+
+    def set_metadata(self, meta: Dict[str, Any]) -> None:
+        conn = self._get_conn()
+        conn.executemany(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+            [(str(k), json.dumps(v) if not isinstance(v, str) else v) for k, v in meta.items()],
+        )
+        conn.commit()
+
+    def get_metadata(self) -> Dict[str, str]:
+        conn = self._get_conn()
+        try:
+            rows = conn.execute("SELECT key, value FROM metadata").fetchall()
+            return {str(k): str(v) for k, v in rows}
+        except sqlite3.OperationalError:
+            return {}
+
+    def existing_ids(self) -> Set[str]:
+        conn = self._get_conn()
+        return {str(r[0]) for r in conn.execute("SELECT utt_id FROM teacher_topk").fetchall()}
+
+    def has(self, utt_id: str) -> bool:
+        conn = self._get_conn()
+        row = conn.execute("SELECT 1 FROM teacher_topk WHERE utt_id = ?", (utt_id,)).fetchone()
+        return row is not None
+
+    def put_batch(self, rows: Sequence[Tuple[str, np.ndarray, np.ndarray, np.ndarray]]) -> None:
+        if not rows:
+            return
+        conn = self._get_conn()
+        encoded = []
+        for utt_id, tokens, topk_ids, topk_probs in rows:
+            tok_arr = np.ascontiguousarray(tokens, dtype=np.int32)
+            ids_arr = np.ascontiguousarray(topk_ids, dtype=np.int32)
+            probs_arr = np.ascontiguousarray(topk_probs, dtype=np.float16)
+            seq_len, top_k = ids_arr.shape
+            encoded.append(
+                (
+                    str(utt_id),
+                    int(seq_len),
+                    int(top_k),
+                    tok_arr.tobytes(),
+                    ids_arr.tobytes(),
+                    probs_arr.tobytes(),
+                )
+            )
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO teacher_topk
+                (utt_id, seq_len, top_k, tokens, topk_ids, topk_probs)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            encoded,
+        )
+        conn.commit()
+
+    def get(self, utt_id: str) -> Optional[Dict[str, torch.Tensor]]:
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT seq_len, top_k, tokens, topk_ids, topk_probs FROM teacher_topk WHERE utt_id = ?",
+            (utt_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        seq_len, top_k, tok_blob, ids_blob, probs_blob = row
+        tok_np = np.frombuffer(tok_blob, dtype=np.int32).copy()
+        ids_np = np.frombuffer(ids_blob, dtype=np.int32).reshape(seq_len, top_k).copy()
+        probs_np = np.frombuffer(probs_blob, dtype=np.float16).reshape(seq_len, top_k).copy()
+        return {
+            "teacher_tokens": torch.from_numpy(tok_np).long(),
+            "teacher_topk_ids": torch.from_numpy(ids_np).long(),
+            "teacher_topk_probs": torch.from_numpy(probs_np).float(),
+        }
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
 
 
 def _resample_if_needed(wav: torch.Tensor, sr: int, target_sr: int) -> torch.Tensor:
@@ -112,19 +251,24 @@ class ManifestDataset(Dataset):
         frame_rate_hz: float = 12.5,
         max_ctc_length_ratio: float = 0.75,
         tokenizer: Optional[Any] = None,
+        teacher_store: Optional[TeacherTopKStore] = None,
+        require_teacher: bool = False,
     ) -> None:
         self.sample_rate = sample_rate
         self.noise_prob = noise_prob
         self.noise_snr_range = noise_snr_range
         self.noise_bank = noise_bank or []
         self.robust_pipeline = robust_pipeline
+        self.teacher_store = teacher_store
 
         self.records: List[UtteranceRecord] = []
         self.raw_entries: List[dict] = []
         self.skipped_count = 0
 
+        existing_teacher_ids = teacher_store.existing_ids() if (teacher_store is not None and require_teacher) else None
+
         with open(manifest_path, "r", encoding="utf-8") as f:
-            for line in f:
+            for line_idx, line in enumerate(f):
                 line = line.strip()
                 if not line:
                     continue
@@ -154,14 +298,32 @@ class ManifestDataset(Dataset):
                     self.skipped_count += 1
                     continue
 
+                audio_path = obj.get("audio_path") or ""
+                utt_id = str(
+                    obj.get("id")
+                    or (os.path.splitext(os.path.basename(audio_path))[0] if audio_path else f"row_{line_idx}")
+                )
+
+                if require_teacher:
+                    has_store = existing_teacher_ids is not None and utt_id in existing_teacher_ids
+                    has_inline = (
+                        obj.get("teacher_token_ids") is not None
+                        and obj.get("teacher_topk_pt")
+                        and os.path.exists(obj["teacher_topk_pt"])
+                    )
+                    if not (has_store or has_inline):
+                        self.skipped_count += 1
+                        continue
+
                 self.raw_entries.append(obj)
                 self.records.append(
                     UtteranceRecord(
-                        audio_path=obj["audio_path"],
+                        audio_path=audio_path,
                         duration_sec=dur,
                         dataset_name=obj.get("dataset", "default"),
                         token_ids=token_ids,
                         text=text,
+                        utt_id=utt_id,
                         teacher_token_ids=obj.get("teacher_token_ids"),
                     )
                 )
@@ -196,6 +358,12 @@ class ManifestDataset(Dataset):
         }
         if rec.text is not None:
             item["text"] = rec.text
+
+        if self.teacher_store is not None and rec.utt_id is not None:
+            t_data = self.teacher_store.get(rec.utt_id)
+            if t_data is not None:
+                item.update(t_data)
+                return item
 
         if rec.teacher_token_ids is not None:
             item["teacher_tokens"] = torch.tensor(rec.teacher_token_ids, dtype=torch.long)
@@ -599,6 +767,8 @@ class WebDatasetTarStreamDataset(IterableDataset):
         world_size: int = 1,
         infinite: bool = False,
         return_raw_items: bool = False,
+        teacher_store: Optional[TeacherTopKStore] = None,
+        require_teacher: bool = False,
     ) -> None:
         self.shards = resolve_shard_urls(shard_urls)
         if not self.shards:
@@ -620,6 +790,8 @@ class WebDatasetTarStreamDataset(IterableDataset):
         self.world_size = max(1, world_size)
         self.infinite = infinite
         self.return_raw_items = return_raw_items
+        self.teacher_store = teacher_store
+        self.require_teacher = require_teacher
         self.epoch = 0
 
     def set_epoch(self, epoch: int) -> None:
@@ -658,7 +830,13 @@ class WebDatasetTarStreamDataset(IterableDataset):
                             if audio_ext is not None and meta_ext is not None:
                                 sample_files = grouped.pop(stem)
                                 try:
-                                    parsed = self._parse_sample(sample_files, audio_ext, meta_ext, rng)
+                                    parsed = self._parse_sample(
+                                        sample_files,
+                                        audio_ext,
+                                        meta_ext,
+                                        rng,
+                                        sample_id=os.path.basename(stem),
+                                    )
                                 except Exception as exc:
                                     warnings.warn(
                                         f"Skipping corrupt sample '{stem}' in shard '{shard_uri}': {exc}",
@@ -698,12 +876,27 @@ class WebDatasetTarStreamDataset(IterableDataset):
         audio_ext: str,
         meta_ext: str,
         rng: random.Random,
+        sample_id: Optional[str] = None,
     ) -> Optional[Tuple[float, Dict[str, object]]]:
         meta: Dict[str, Any] = {}
         if meta_ext == ".json":
             meta = json.loads(sample_files[".json"].decode("utf-8"))
         else:
             meta = {"text": sample_files[".txt"].decode("utf-8")}
+
+        utt_id = str(meta.get("id") or sample_id or "")
+        teacher_data: Optional[Dict[str, torch.Tensor]] = None
+        if self.teacher_store is not None and utt_id:
+            teacher_data = self.teacher_store.get(utt_id)
+        if self.require_teacher and teacher_data is None:
+            if "teacher_token_ids" in meta and "teacher_topk_ids" in meta and "teacher_topk_probs" in meta:
+                teacher_data = {
+                    "teacher_tokens": torch.tensor(meta["teacher_token_ids"], dtype=torch.long),
+                    "teacher_topk_ids": torch.tensor(meta["teacher_topk_ids"], dtype=torch.long),
+                    "teacher_topk_probs": torch.tensor(meta["teacher_topk_probs"], dtype=torch.float32),
+                }
+            else:
+                return None
 
         wav = _load_audio_bytes_mono_16k(sample_files[audio_ext], target_sr=self.sample_rate)
         dur = float(meta.get("duration", wav.shape[0] / float(self.sample_rate)))
@@ -737,6 +930,8 @@ class WebDatasetTarStreamDataset(IterableDataset):
         }
         if text is not None:
             item["text"] = str(text)
+        if teacher_data is not None:
+            item.update(teacher_data)
         return dur, item
 
     def __iter__(self) -> Iterator[Any]:

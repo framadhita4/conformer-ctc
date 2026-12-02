@@ -293,19 +293,44 @@ class DistillTrainConfig:
     # Paths & execution
     stage1_ckpt: Optional[str] = None
     manifest_path: Optional[str] = None
+    val_manifest_path: Optional[str] = None
+    shard_urls: Optional[str] = None
+    val_shard_urls: Optional[str] = None
+    tokenizer_path: Optional[str] = None
+    teacher_topk_path: Optional[str] = None
+    teacher_head_path: Optional[str] = None
+    teacher_model_name: str = "ibm-granite/granite-4.1-3b-base"
     output_dir: str = "checkpoints/stage2"
     steps_per_epoch: Optional[int] = None
     use_amp: bool = True
+    amp_dtype: str = "auto"  # "auto" (bf16 on SM80+, fp16+GradScaler on T4/P100), "bf16", "fp16", "fp32"
     device: Optional[str] = None
     smoke_test: bool = False
+    resume_from: Optional[str] = None  # None, "auto" (output_dir/last.pt), or explicit checkpoint path
 
-    # Auxiliary 4-layer, 1024-hidden AED Transformer decoder (~75M params excl. frozen head)
+    # Data & batching
+    max_batch_duration_sec: float = 448.0
+    grad_accum_steps: int = 1
+    balance_alpha: float = 0.8
+    min_duration_sec: float = 0.5
+    max_duration_sec: float = 25.0
+    filter_ctc_invalid: bool = True
+    ctc_max_length_ratio: float = 0.75
+    use_bucketed_sampler: bool = True
+    num_workers: int = 0
+    pin_memory: bool = True
+    shuffle_buffer_size: int = 1000
+    bucket_pool_size: int = 512
+
+    # Auxiliary AED Transformer decoder & teacher dimensions
     decoder_layers: int = 4
     decoder_dim: int = 1024
     decoder_heads: int = 8
     decoder_ff_mult: int = 4
     decoder_dropout: float = 0.1
-    teacher_vocab_size: int = 100_000  # granite-4.1-8b-base 100K BPE output layer
+    encoder_dim: Optional[int] = None
+    teacher_vocab_size: int = 100_352  # Granite 4.1 / 4.2 vocab size
+    teacher_hidden_size: Optional[int] = None  # e.g. 3072 for Granite 3B, 4096 for 8B
     top_k_tokens: int = 10
 
     # Optimization (AdamW)
@@ -319,6 +344,47 @@ class DistillTrainConfig:
     grad_clip_norm: float = 10.0
     adamw_betas: Tuple[float, float] = (0.9, 0.95)
     adamw_eps: float = 1e-8
+
+    # Monitoring, evaluation, & checkpointing
+    log_every_steps: int = 50
+    eval_every_steps: int = 250
+    save_every_steps: int = 500
+    num_fixed_dev_samples: int = 3
+    use_tensorboard: bool = False
+    use_comet: bool = False
+    comet_project: str = "turboctc-id"
+    comet_workspace: Optional[str] = None
+    comet_experiment_key: Optional[str] = None
+
+    @classmethod
+    def indonesian_colab_t4(cls, **overrides) -> "DistillTrainConfig":
+        """Stage 2 preset tuned for Indonesian Conformer-CTC + Granite 3B teacher on Colab/Kaggle T4."""
+        cfg = cls(
+            teacher_model_name="ibm-granite/granite-4.1-3b-base",
+            decoder_layers=4,
+            decoder_dim=512,
+            decoder_heads=8,
+            decoder_ff_mult=4,
+            decoder_dropout=0.1,
+            encoder_dim=512,
+            teacher_vocab_size=100_352,
+            teacher_hidden_size=3072,
+            max_batch_duration_sec=120.0,
+            grad_accum_steps=4,
+            amp_dtype="auto",
+            resume_from="auto",
+            num_workers=2,
+            epochs=5,
+            encoder_max_lr=1e-5,
+            decoder_max_lr=1e-3,
+            grad_clip_norm=5.0,
+            log_every_steps=50,
+            eval_every_steps=250,
+            save_every_steps=250,
+        )
+        for k, v in overrides.items():
+            setattr(cfg, k, v)
+        return cfg
 
 
 @dataclass
