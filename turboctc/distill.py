@@ -129,7 +129,22 @@ class AuxiliaryAEDDecoder(nn.Module):
             memory_key_padding_mask=mem_key_padding_mask,
         )
         hidden = self.final_norm(hidden)
-        return self.lm_head(self.lm_proj(hidden))
+        # Project to the 100K teacher vocabulary in fp32 to avoid fp16 logit overflow (> 65504)
+        with torch.amp.autocast(device_type=hidden.device.type, enabled=False):
+            h_fp32 = hidden.float()
+            if isinstance(self.lm_proj, nn.Linear):
+                h_fp32 = F.linear(
+                    h_fp32,
+                    self.lm_proj.weight.float(),
+                    self.lm_proj.bias.float() if self.lm_proj.bias is not None else None,
+                )
+            else:
+                h_fp32 = self.lm_proj(h_fp32)
+            return F.linear(
+                h_fp32,
+                self.lm_head.weight.float(),
+                self.lm_head.bias.float() if self.lm_head.bias is not None else None,
+            )
 
 
 def compute_topk_distillation_loss(
@@ -159,8 +174,9 @@ def compute_topk_distillation_loss(
     valid_mask = (
         torch.arange(seq_len, device=student_logits.device).unsqueeze(0)
         < teacher_lengths.unsqueeze(1)
-    ).float()
-    return (per_token_kl * valid_mask).sum() / valid_mask.sum().clamp(min=1.0)
+    )
+    masked_kl = torch.where(valid_mask, per_token_kl, torch.zeros_like(per_token_kl))
+    return masked_kl.sum() / valid_mask.float().sum().clamp(min=1.0)
 
 
 class GraniteDistillationWrapper(nn.Module):
@@ -210,9 +226,29 @@ class GraniteDistillationWrapper(nn.Module):
             self.distill_cfg.ctc_loss_weight * ctc_loss
             + self.distill_cfg.distill_loss_weight * distill_loss
         )
+        with torch.no_grad():
+            preds = enc_out["logits"].argmax(dim=-1)
+            out_lens = enc_out["output_lengths"]
+            valid_mask = (
+                torch.arange(preds.shape[1], device=preds.device).unsqueeze(0)
+                < out_lens.unsqueeze(1)
+            )
+            total_frames = int(valid_mask.sum().item())
+            if total_frames == 0:
+                blank_ratio = 1.0
+            else:
+                blank_frames = int(((preds == self.encoder.cfg.blank_id) & valid_mask).sum().item())
+                blank_ratio = blank_frames / float(total_frames)
         metrics = {
             **ctc_metrics,
             "distill_kl": float(distill_loss.detach().item()),
             "total_loss": float(total_loss.detach().item()),
+            "blank_ratio": blank_ratio,
         }
+        if not torch.isfinite(total_loss):
+            with torch.no_grad():
+                metrics["enc_out_finite"] = float(torch.isfinite(enc_out["encoder_out"]).all().item())
+                metrics["enc_logits_finite"] = float(torch.isfinite(enc_out["logits"]).all().item())
+                metrics["student_logits_finite"] = float(torch.isfinite(student_logits).all().item())
+                metrics["teacher_probs_finite"] = float(torch.isfinite(teacher_topk_probs).all().item())
         return total_loss, metrics

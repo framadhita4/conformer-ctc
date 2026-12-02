@@ -117,6 +117,11 @@ class TeacherTopKStore:
         conn = self._get_conn()
         return {str(r[0]) for r in conn.execute("SELECT utt_id FROM teacher_topk").fetchall()}
 
+    def count(self) -> int:
+        conn = self._get_conn()
+        row = conn.execute("SELECT COUNT(*) FROM teacher_topk").fetchone()
+        return int(row[0]) if row is not None else 0
+
     def has(self, utt_id: str) -> bool:
         conn = self._get_conn()
         row = conn.execute("SELECT 1 FROM teacher_topk WHERE utt_id = ?", (utt_id,)).fetchone()

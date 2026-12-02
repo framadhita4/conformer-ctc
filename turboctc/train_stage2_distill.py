@@ -14,7 +14,7 @@ import copy
 import math
 import os
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
@@ -107,7 +107,7 @@ def _build_stage2_train_loader(
         if distill_cfg.steps_per_epoch:
             est_steps_per_epoch = distill_cfg.steps_per_epoch
         elif teacher_store is not None:
-            n_utt = len(teacher_store.existing_ids())
+            n_utt = teacher_store.count()
             est_micro = max(1, math.ceil(n_utt * 4.0 / max(1.0, distill_cfg.max_batch_duration_sec) / world_size))
             est_steps_per_epoch = max(1, math.ceil(est_micro / grad_accum))
         else:
@@ -252,16 +252,37 @@ def train_stage2(
         encoder = GraniteTurboCTC(model_cfg)
         encoder.load_state_dict(ckpt["model_state_dict"])
         if is_main:
-            _log(f"[Stage 2] Loaded Stage 1 encoder from {distill_cfg.stage1_ckpt}")
+            s1_step = ckpt.get("global_step", "?")
+            s1_wer = ckpt.get("best_val_wer")
+            s1_wer_str = f"{float(s1_wer):.4f}" if isinstance(s1_wer, (int, float)) and math.isfinite(s1_wer) else "N/A"
+            _log(
+                f"[Stage 2] Loaded Stage 1 encoder from {distill_cfg.stage1_ckpt} "
+                f"(stage1_step={s1_step}, stage1_best_wer={s1_wer_str}, vocab={model_cfg.vocab_size})"
+            )
     else:
         encoder = GraniteTurboCTC(model_cfg)
+        if is_main:
+            if distill_cfg.stage1_ckpt is not None:
+                _log(
+                    f"[Stage 2 WARNING] Stage 1 checkpoint not found at {distill_cfg.stage1_ckpt}; "
+                    f"initializing encoder from scratch."
+                )
+            else:
+                _log("[Stage 2] No stage1_ckpt provided; initializing encoder from scratch.")
 
     tokenizer: Optional[IndonesianBPETokenizer] = None
     if distill_cfg.tokenizer_path:
         tokenizer = IndonesianBPETokenizer(distill_cfg.tokenizer_path, blank_id=model_cfg.blank_id)
         if tokenizer.vocab_size != model_cfg.vocab_size and distill_cfg.stage1_ckpt is None:
+            if is_main:
+                _log(
+                    f"[Stage 2] Updating model_cfg.vocab_size {model_cfg.vocab_size} -> "
+                    f"{tokenizer.vocab_size} to match tokenizer."
+                )
             model_cfg.vocab_size = tokenizer.vocab_size
             encoder = GraniteTurboCTC(model_cfg)
+        elif is_main:
+            _log(f"[Stage 2] Loaded tokenizer from {distill_cfg.tokenizer_path} (vocab_size={tokenizer.vocab_size})")
 
     if distill_cfg.encoder_dim is None:
         distill_cfg.encoder_dim = model_cfg.hidden_dim
@@ -269,6 +290,25 @@ def train_stage2(
     frozen_weight, frozen_bias, bos_id, pad_id = _load_teacher_head(
         distill_cfg.teacher_head_path, distill_cfg
     )
+    if is_main:
+        if frozen_weight is not None:
+            _log(
+                f"[Stage 2] Loaded frozen teacher head from {distill_cfg.teacher_head_path} "
+                f"(vocab={distill_cfg.teacher_vocab_size}, hidden={distill_cfg.teacher_hidden_size}, "
+                f"bias={frozen_bias is not None}, bos_id={bos_id}, pad_id={pad_id})"
+            )
+        elif distill_cfg.teacher_head_path:
+            _log(
+                f"[Stage 2 WARNING] Teacher head not found at {distill_cfg.teacher_head_path}; "
+                f"using random frozen lm_head (vocab={distill_cfg.teacher_vocab_size}, "
+                f"hidden={distill_cfg.teacher_hidden_size})."
+            )
+        else:
+            _log(
+                f"[Stage 2] No teacher_head_path provided; using random frozen lm_head "
+                f"(vocab={distill_cfg.teacher_vocab_size}, hidden={distill_cfg.teacher_hidden_size})."
+            )
+
     aed_decoder = AuxiliaryAEDDecoder(
         distill_cfg,
         frozen_output_weight=frozen_weight,
@@ -301,6 +341,22 @@ def train_stage2(
         if distill_cfg.teacher_topk_path
         else None
     )
+    if is_main:
+        if teacher_store is not None:
+            t_count = teacher_store.count()
+            t_meta = teacher_store.get_metadata()
+            meta_parts = []
+            if t_meta.get("model_name"):
+                meta_parts.append(f"model={t_meta['model_name']}")
+            if t_meta.get("top_k"):
+                meta_parts.append(f"top_k={t_meta['top_k']}")
+            meta_suffix = f", {', '.join(meta_parts)}" if meta_parts else ""
+            _log(
+                f"[Stage 2] Opened teacher top-K DB: {distill_cfg.teacher_topk_path} "
+                f"({t_count} utterances{meta_suffix})"
+            )
+        else:
+            _log("[Stage 2] No teacher_topk_path provided (using synthetic/inline teacher targets).")
 
     loader, sampler_or_ds, is_stream, steps_per_epoch = _build_stage2_train_loader(
         model_cfg=model_cfg,
@@ -318,12 +374,18 @@ def train_stage2(
     dec_groups = partition_parameters_for_adamw(raw_wrapper.aed_decoder)
 
     adamw_param_groups = []
+    enc_lr_group_idx: Optional[int] = None
+    dec_lr_group_idx: Optional[int] = None
     for key, wd in [("decay", distill_cfg.weight_decay), ("no_decay", 0.0)]:
         if enc_groups[key]:
+            if enc_lr_group_idx is None:
+                enc_lr_group_idx = len(adamw_param_groups)
             adamw_param_groups.append(
                 {"params": enc_groups[key], "lr": distill_cfg.encoder_max_lr, "weight_decay": wd}
             )
         if dec_groups[key]:
+            if dec_lr_group_idx is None:
+                dec_lr_group_idx = len(adamw_param_groups)
             adamw_param_groups.append(
                 {"params": dec_groups[key], "lr": distill_cfg.decoder_max_lr, "weight_decay": wd}
             )
@@ -365,11 +427,20 @@ def train_stage2(
         global_step = int(r_ckpt.get("global_step", 0))
         start_epoch = int(r_ckpt.get("epoch", 0))
         best_val_wer = float(r_ckpt.get("best_val_wer", float("inf")))
+        prev_distill_cfg = r_ckpt.get("distill_config")
+        if distill_cfg.comet_experiment_key is None and prev_distill_cfg is not None:
+            distill_cfg.comet_experiment_key = getattr(prev_distill_cfg, "comet_experiment_key", None)
         if is_main:
+            best_wer_str = f"{best_val_wer:.4f}" if math.isfinite(best_val_wer) else "N/A"
             _log(
-                f"[Stage 2] Resumed from {resume_path} at step={global_step}, "
-                f"epoch={start_epoch}, best_val_wer={best_val_wer:.4f}"
+                f"[Stage 2] Resumed from {resume_path} at epoch={start_epoch}/{distill_cfg.epochs}, "
+                f"step={global_step}/{total_steps}, best_val_wer={best_wer_str}"
             )
+    elif is_main:
+        if distill_cfg.resume_from == "auto":
+            _log(f"[Stage 2] No resume checkpoint at {last_ckpt_path}; starting fresh.")
+        elif distill_cfg.resume_from:
+            _log(f"[Stage 2 WARNING] Resume checkpoint not found at {distill_cfg.resume_from}; starting fresh.")
 
     wrapper: nn.Module = (
         DDP(raw_wrapper, device_ids=[device.index])
@@ -382,31 +453,112 @@ def train_stage2(
     val_batches = _build_val_batches(model_cfg, distill_cfg, tokenizer) if is_main else []
     best_ckpt_path = os.path.join(distill_cfg.output_dir, "best_wer.pt")
 
+    grad_accum = max(1, distill_cfg.grad_accum_steps)
     if is_main:
         enc_params = sum(p.numel() for p in raw_wrapper.encoder.parameters())
         dec_train_params = sum(p.numel() for p in raw_wrapper.aed_decoder.parameters() if p.requires_grad)
+        dec_frozen_params = sum(p.numel() for p in raw_wrapper.aed_decoder.parameters() if not p.requires_grad)
         _log(
-            f"[Stage 2] enc={enc_params/1e6:.2f}M dec_trainable={dec_train_params/1e6:.2f}M "
-            f"teacher_vocab={distill_cfg.teacher_vocab_size} device={device} "
-            f"amp={amp_enabled}({amp_dtype}) epochs={distill_cfg.epochs} accum={distill_cfg.grad_accum_steps}"
+            f"[Stage 2] Model: enc={enc_params/1e6:.2f}M, dec_trainable={dec_train_params/1e6:.2f}M, "
+            f"dec_frozen={dec_frozen_params/1e6:.2f}M (layers={distill_cfg.decoder_layers}, "
+            f"dim={distill_cfg.decoder_dim}, heads={distill_cfg.decoder_heads}, top_k={distill_cfg.top_k_tokens})"
+        )
+        _log(
+            f"[Stage 2] Runtime: device={device}, ddp={is_ddp}(world={world_size}), "
+            f"amp={amp_enabled}({amp_dtype}), output_dir={distill_cfg.output_dir}"
+        )
+        est_tag = " (estimated)" if (is_stream and not distill_cfg.steps_per_epoch) else ""
+        _log(
+            f"[Stage 2] Optim: epochs={distill_cfg.epochs}, steps_per_epoch={steps_per_epoch}{est_tag}, "
+            f"total_steps={total_steps}, grad_accum={grad_accum}, max_batch_dur={distill_cfg.max_batch_duration_sec}s, "
+            f"enc_lr={distill_cfg.encoder_max_lr:.2e}, dec_lr={distill_cfg.decoder_max_lr:.2e}, "
+            f"weights=(ctc={distill_cfg.ctc_loss_weight}, distill={distill_cfg.distill_loss_weight}), "
+            f"grad_clip={distill_cfg.grad_clip_norm}"
+        )
+        if is_stream:
+            n_shards = len(getattr(sampler_or_ds, "shards", []))
+            _log(
+                f"[Stage 2] Data: WebDatasetTarStream ({n_shards} shards, "
+                f"shuffle_buf={distill_cfg.shuffle_buffer_size}, bucket_pool={distill_cfg.bucket_pool_size}, "
+                f"num_workers={distill_cfg.num_workers})"
+            )
+        elif distill_cfg.smoke_test or distill_cfg.manifest_path is None:
+            n_utts = len(loader.dataset)
+            _log(f"[Stage 2] Data: SyntheticSmokeDataset ({n_utts} samples, num_workers={distill_cfg.num_workers})")
+        else:
+            n_utts = len(loader.dataset)
+            sampler_name = "Bucketed" if distill_cfg.use_bucketed_sampler else "Balanced"
+            _log(
+                f"[Stage 2] Data: ManifestDataset ({n_utts} utterances, sampler={sampler_name}, "
+                f"num_workers={distill_cfg.num_workers})"
+            )
+        if val_batches:
+            val_utts = sum(int(b["waveforms"].shape[0]) for b in val_batches)
+            val_audio_sec = sum(float(b["waveform_lengths"].sum().item()) / max(1, model_cfg.sample_rate) for b in val_batches)
+            _log(
+                f"[Stage 2] Validation: {len(val_batches)} batches ({val_utts} utterances, {val_audio_sec:.1f}s audio), "
+                f"eval_every={distill_cfg.eval_every_steps} steps"
+            )
+        else:
+            _log("[Stage 2] Validation: disabled (no val_manifest_path or val_shard_urls)")
+        _log(
+            f"[Stage 2] Logging: log_every={distill_cfg.log_every_steps} steps, "
+            f"save_every={distill_cfg.save_every_steps} steps, jsonl={jsonl_path}, "
+            f"tb={tb_writer is not None}, comet={comet_exp is not None}"
         )
 
-    grad_accum = max(1, distill_cfg.grad_accum_steps)
+    start_step = global_step
     micro_step = 0
+    nan_count = 0
+    loss_history: List[float] = []
     train_start_t = time.monotonic()
+    last_log_t = train_start_t
+    last_log_step = start_step
 
     try:
         wrapper.train()
         frontend.train()
         optimizer.zero_grad(set_to_none=True)
 
+        if is_main and start_epoch >= distill_cfg.epochs:
+            _log(
+                f"[Stage 2] Already completed {start_epoch}/{distill_cfg.epochs} epochs; "
+                f"skipping training loop."
+            )
+
         for epoch in range(start_epoch, distill_cfg.epochs):
             if hasattr(sampler_or_ds, "set_epoch"):
                 sampler_or_ds.set_epoch(epoch)
+            epoch_start_t = time.monotonic()
             epoch_opt_steps = 0
+            epoch_micro = 0
+            epoch_skipped = 0
+            epoch_total_loss = 0.0
+            epoch_ctc_loss = 0.0
+            epoch_kl_loss = 0.0
+            epoch_utts = 0
+            epoch_audio_sec = 0.0
+
+            accum_total = 0.0
+            accum_ctc = 0.0
+            accum_ctc_final = 0.0
+            accum_ctc_inter = 0.0
+            accum_kl = 0.0
+            accum_blank = 0.0
+            accum_micro = 0
+            accum_utts = 0
+            accum_audio_sec = 0.0
+
+            if is_main:
+                best_wer_str = f"{best_val_wer:.4f}" if math.isfinite(best_val_wer) else "N/A"
+                _log(
+                    f"[Stage 2] === Starting Epoch {epoch + 1}/{distill_cfg.epochs} "
+                    f"(global_step={global_step}/{total_steps}, best_val_wer={best_wer_str}) ==="
+                )
 
             for batch in loader:
                 micro_step += 1
+                epoch_micro += 1
                 wavs = batch["waveforms"].to(device, non_blocking=True)
                 wav_lens = batch["waveform_lengths"].to(device, non_blocking=True)
                 targets = batch["targets"].to(device, non_blocking=True)
@@ -415,6 +567,9 @@ def train_stage2(
                 teacher_lens = batch["teacher_lengths"].to(device, non_blocking=True)
                 teacher_topk_ids = batch["teacher_topk_ids"].to(device, non_blocking=True)
                 teacher_topk_probs = batch["teacher_topk_probs"].to(device, non_blocking=True)
+
+                batch_utts = int(wavs.shape[0])
+                batch_audio_sec = float(wav_lens.sum().item()) / max(1, model_cfg.sample_rate)
 
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
                     feats, feat_lens = frontend(wavs, wav_lens)
@@ -440,8 +595,29 @@ def train_stage2(
                     scaled_loss = loss / grad_accum
 
                 if not torch.isfinite(loss):
+                    nan_count += 1
+                    epoch_skipped += 1
                     if is_main:
-                        _log(f"[Stage 2 WARNING] Non-finite loss at micro_step={micro_step}; skipping batch.")
+                        wav_fin = bool(torch.isfinite(wavs).all().item())
+                        max_wav_s = float(wav_lens.max().item()) / max(1, model_cfg.sample_rate)
+                        max_tgt = int(target_lens.max().item())
+                        min_t_len = int(teacher_lens.min().item())
+                        max_t_len = int(teacher_lens.max().item())
+                        _log(
+                            f"[Stage 2 WARNING] Non-finite loss at epoch={epoch + 1} micro_step={micro_step} "
+                            f"(total={metrics['total_loss']:.4f}, ctc={metrics['ctc_total']:.4f}, "
+                            f"ctc_f={metrics['ctc_final']:.4f}, ctc_i={metrics['ctc_inter']:.4f}, "
+                            f"kl={metrics['distill_kl']:.4f} | "
+                            f"finite: enc={bool(metrics.get('enc_out_finite', 1))}, "
+                            f"enc_logits={bool(metrics.get('enc_logits_finite', 1))}, "
+                            f"aed_logits={bool(metrics.get('student_logits_finite', 1))}, "
+                            f"t_probs={bool(metrics.get('teacher_probs_finite', 1))}, wav={wav_fin} | "
+                            f"utts={batch_utts}, max_wav={max_wav_s:.2f}s, max_tgt={max_tgt}, "
+                            f"t_len=[{min_t_len},{max_t_len}], nan_count={nan_count}); skipping batch."
+                        )
+                    accum_total = accum_ctc = accum_ctc_final = accum_ctc_inter = 0.0
+                    accum_kl = accum_blank = accum_audio_sec = 0.0
+                    accum_micro = accum_utts = 0
                     optimizer.zero_grad(set_to_none=True)
                     continue
 
@@ -449,6 +625,16 @@ def train_stage2(
                     scaler.scale(scaled_loss).backward()
                 else:
                     scaled_loss.backward()
+
+                accum_total += metrics["total_loss"]
+                accum_ctc += metrics["ctc_total"]
+                accum_ctc_final += metrics["ctc_final"]
+                accum_ctc_inter += metrics["ctc_inter"]
+                accum_kl += metrics["distill_kl"]
+                accum_blank += metrics.get("blank_ratio", 0.0)
+                accum_micro += 1
+                accum_utts += batch_utts
+                accum_audio_sec += batch_audio_sec
 
                 if micro_step % grad_accum != 0:
                     continue
@@ -459,8 +645,17 @@ def train_stage2(
                     nn.utils.clip_grad_norm_(raw_wrapper.parameters(), max_norm=distill_cfg.grad_clip_norm)
                 )
                 if not math.isfinite(grad_norm):
+                    nan_count += 1
+                    epoch_skipped += 1
                     if is_main:
-                        _log(f"[Stage 2 WARNING] Non-finite grad_norm at step={global_step + 1}; skipping step.")
+                        scale_info = f", scaler_scale={scaler.get_scale():.0f}" if scaler is not None else ""
+                        _log(
+                            f"[Stage 2 WARNING] Non-finite grad_norm={grad_norm} at epoch={epoch + 1} "
+                            f"step={global_step + 1}{scale_info} (nan_count={nan_count}); skipping optimizer step."
+                        )
+                    accum_total = accum_ctc = accum_ctc_final = accum_ctc_inter = 0.0
+                    accum_kl = accum_blank = accum_audio_sec = 0.0
+                    accum_micro = accum_utts = 0
                     if scaler is not None:
                         scaler.update()
                     optimizer.zero_grad(set_to_none=True)
@@ -474,29 +669,71 @@ def train_stage2(
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
 
+                n_acc = max(1, accum_micro)
+                step_total = accum_total / n_acc
+                step_ctc = accum_ctc / n_acc
+                step_ctc_final = accum_ctc_final / n_acc
+                step_ctc_inter = accum_ctc_inter / n_acc
+                step_kl = accum_kl / n_acc
+                step_blank = accum_blank / n_acc
+                step_utts = accum_utts
+                step_audio_sec = accum_audio_sec
+
+                accum_total = accum_ctc = accum_ctc_final = accum_ctc_inter = 0.0
+                accum_kl = accum_blank = accum_audio_sec = 0.0
+                accum_micro = accum_utts = 0
+
                 global_step += 1
                 epoch_opt_steps += 1
+                epoch_total_loss += step_total
+                epoch_ctc_loss += step_ctc
+                epoch_kl_loss += step_kl
+                epoch_utts += step_utts
+                epoch_audio_sec += step_audio_sec
+                loss_history.append(step_total)
 
                 if is_main and (
                     global_step == 1
-                    or global_step % distill_cfg.log_every_steps == 0
+                    or global_step == start_step + 1
+                    or (distill_cfg.log_every_steps > 0 and global_step % distill_cfg.log_every_steps == 0)
                     or global_step == total_steps
                 ):
-                    elapsed = _format_duration(time.monotonic() - train_start_t)
-                    enc_lr = float(optimizer.param_groups[0]["lr"])
+                    now_t = time.monotonic()
+                    elapsed_sec = now_t - train_start_t
+                    steps_window = max(1, global_step - last_log_step)
+                    sec_per_step = (now_t - last_log_t) / steps_window
+                    avg_sec_per_step = elapsed_sec / max(1, global_step - start_step)
+                    eta_sec = max(0, total_steps - global_step) * avg_sec_per_step
+                    pct = 100.0 * global_step / max(1, total_steps)
+                    last_log_t = now_t
+                    last_log_step = global_step
+
+                    window_losses = loss_history[-steps_window:]
+                    avg_total = sum(window_losses) / max(1, len(window_losses))
+
+                    enc_lr = float(optimizer.param_groups[enc_lr_group_idx]["lr"]) if enc_lr_group_idx is not None else 0.0
+                    dec_lr = float(optimizer.param_groups[dec_lr_group_idx]["lr"]) if dec_lr_group_idx is not None else 0.0
                     _log(
-                        f"[Stage 2] epoch={epoch + 1}/{distill_cfg.epochs} step={global_step}/{total_steps} "
-                        f"total={metrics['total_loss']:.4f} ctc={metrics['ctc_total']:.4f} "
-                        f"distill_kl={metrics['distill_kl']:.4f} lr={enc_lr:.2e} "
-                        f"grad_norm={grad_norm:.2f} elapsed={elapsed}"
+                        f"[Stage 2] ep={epoch + 1}/{distill_cfg.epochs} step={global_step}/{total_steps} ({pct:.1f}%) | "
+                        f"total={step_total:.4f} (avg={avg_total:.4f}) ctc={step_ctc:.4f} kl={step_kl:.4f} | "
+                        f"blank={step_blank:.3f} | lr(enc={enc_lr:.2e}, dec={dec_lr:.2e}) | "
+                        f"gnorm={grad_norm:.2f} | utts={step_utts} ({step_audio_sec:.1f}s) | "
+                        f"{sec_per_step:.2f}s/step | elapsed={_format_duration(elapsed_sec)} eta={_format_duration(eta_sec)}"
                     )
                     _log_metrics(
                         {
-                            "train/total_loss": metrics["total_loss"],
-                            "train/ctc_total": metrics["ctc_total"],
-                            "train/distill_kl": metrics["distill_kl"],
+                            "train/total_loss": step_total,
+                            "train/avg_loss": avg_total,
+                            "train/ctc_total": step_ctc,
+                            "train/ctc_final": step_ctc_final,
+                            "train/ctc_inter": step_ctc_inter,
+                            "train/distill_kl": step_kl,
+                            "train/blank_ratio": step_blank,
                             "train/grad_norm": grad_norm,
                             "train/enc_lr": enc_lr,
+                            "train/dec_lr": dec_lr,
+                            "train/sec_per_step": sec_per_step,
+                            "train/epoch": float(epoch + 1),
                         },
                         global_step,
                         jsonl_path,
@@ -505,8 +742,10 @@ def train_stage2(
                     )
 
                 if is_main and val_batches and (
-                    global_step % distill_cfg.eval_every_steps == 0 or global_step == total_steps
+                    (distill_cfg.eval_every_steps > 0 and global_step % distill_cfg.eval_every_steps == 0)
+                    or global_step == total_steps
                 ):
+                    eval_t0 = time.monotonic()
                     eval_res = evaluate_validation(
                         raw_model=raw_wrapper.encoder,
                         frontend=frontend,
@@ -517,17 +756,34 @@ def train_stage2(
                         tokenizer=tokenizer,
                         num_fixed_samples=distill_cfg.num_fixed_dev_samples,
                     )
+                    eval_dur = _format_duration(time.monotonic() - eval_t0)
+                    total_elapsed = _format_duration(time.monotonic() - train_start_t)
+                    prev_best_str = f"{best_val_wer:.4f}" if math.isfinite(best_val_wer) else "N/A"
                     _log(
-                        f"[Stage 2 Eval @step={global_step}] val_loss={eval_res['val_loss']:.4f} "
-                        f"blank={eval_res['val_blank_ratio']:.3f} cer={eval_res['cer']:.4f} "
-                        f"wer={eval_res['wer']:.4f}"
+                        f"[Stage 2 Eval @step={global_step}] ({eval_dur}, elapsed={total_elapsed}) "
+                        f"val_loss={eval_res['val_loss']:.4f} blank={eval_res['val_blank_ratio']:.3f} "
+                        f"cer={eval_res['cer']:.4f} wer={eval_res['wer']:.4f} "
+                        f"(S={eval_res['wer_sub']:.3f}, D={eval_res['wer_del']:.3f}, "
+                        f"I={eval_res['wer_ins']:.3f}, best_wer={prev_best_str})"
                     )
+                    for idx_s, (r_txt, h_txt) in enumerate(eval_res.get("fixed_samples", []), start=1):
+                        _log(f"  [DEV #{idx_s}] REF: {r_txt!r} | HYP: {h_txt!r}")
+                    if comet_exp is not None and eval_res.get("fixed_samples"):
+                        sample_lines = "\n".join(
+                            f"[DEV #{idx_s}] REF: {r_txt!r} | HYP: {h_txt!r}"
+                            for idx_s, (r_txt, h_txt) in enumerate(eval_res["fixed_samples"], start=1)
+                        )
+                        comet_exp.log_text(sample_lines, step=global_step)
+
                     _log_metrics(
                         {
                             "val/loss": eval_res["val_loss"],
                             "val/blank_ratio": eval_res["val_blank_ratio"],
                             "val/cer": eval_res["cer"],
                             "val/wer": eval_res["wer"],
+                            "val/wer_sub": eval_res["wer_sub"],
+                            "val/wer_del": eval_res["wer_del"],
+                            "val/wer_ins": eval_res["wer_ins"],
                         },
                         global_step,
                         jsonl_path,
@@ -544,7 +800,10 @@ def train_stage2(
                             global_step,
                             best_val_wer,
                         )
-                        _log(f"[Stage 2] New best val_wer={best_val_wer:.4f} saved to {best_ckpt_path}")
+                        _log(
+                            f"[Stage 2] New best val_wer: {prev_best_str} -> {best_val_wer:.4f} "
+                            f"(saved to {best_ckpt_path})"
+                        )
 
                 if is_main and distill_cfg.save_every_steps > 0 and global_step % distill_cfg.save_every_steps == 0:
                     _save_stage2_resume_checkpoint(
@@ -559,12 +818,34 @@ def train_stage2(
                         epoch=epoch,
                         best_val_wer=best_val_wer,
                     )
-                    _log(f"[Stage 2] Saved resume checkpoint @step={global_step} -> {last_ckpt_path}")
+                    _log(f"[Stage 2] Saved periodic resume checkpoint @step={global_step} -> {last_ckpt_path}")
 
                 if is_stream and distill_cfg.steps_per_epoch and epoch_opt_steps >= distill_cfg.steps_per_epoch:
+                    if is_main:
+                        _log(
+                            f"[Stage 2] Reached steps_per_epoch={distill_cfg.steps_per_epoch} "
+                            f"for epoch {epoch + 1}."
+                        )
                     break
 
             if is_main:
+                epoch_dur = _format_duration(time.monotonic() - epoch_start_t)
+                if epoch_opt_steps == 0:
+                    _log(
+                        f"[Stage 2 WARNING] Epoch {epoch + 1}/{distill_cfg.epochs} ({epoch_dur}) finished with "
+                        f"0 optimizer steps (micro_batches={epoch_micro}, skipped={epoch_skipped}). "
+                        f"Check dataset and teacher_topk_db matching."
+                    )
+                else:
+                    ep_avg_total = epoch_total_loss / epoch_opt_steps
+                    ep_avg_ctc = epoch_ctc_loss / epoch_opt_steps
+                    ep_avg_kl = epoch_kl_loss / epoch_opt_steps
+                    _log(
+                        f"[Stage 2] === Finished Epoch {epoch + 1}/{distill_cfg.epochs} ({epoch_dur}) | "
+                        f"epoch_steps={epoch_opt_steps} global_step={global_step} | "
+                        f"avg_total={ep_avg_total:.4f} avg_ctc={ep_avg_ctc:.4f} avg_kl={ep_avg_kl:.4f} | "
+                        f"utts={epoch_utts} audio={epoch_audio_sec / 3600.0:.2f}h skipped={epoch_skipped} ==="
+                    )
                 _save_stage2_resume_checkpoint(
                     last_ckpt_path,
                     raw_wrapper,
@@ -577,6 +858,7 @@ def train_stage2(
                     epoch=epoch + 1,
                     best_val_wer=best_val_wer,
                 )
+                _log(f"[Stage 2] Saved epoch {epoch + 1} resume checkpoint @step={global_step} -> {last_ckpt_path}")
 
         # Discard AED decoder and export only the CTC encoder weights
         ckpt_path = os.path.join(distill_cfg.output_dir, "stage2_distilled.pt")
@@ -588,6 +870,12 @@ def train_stage2(
                 distill_cfg,
                 global_step,
                 best_val_wer,
+            )
+            total_elapsed = _format_duration(time.monotonic() - train_start_t)
+            best_wer_str = f"{best_val_wer:.4f}" if math.isfinite(best_val_wer) else "N/A"
+            _log(
+                f"[Stage 2] Training complete in {total_elapsed} | final_step={global_step} | "
+                f"best_val_wer={best_wer_str} | nan_skips={nan_count}"
             )
             _log(f"[Stage 2] Saved distilled CTC checkpoint (AED discarded) to {ckpt_path}")
             if tb_writer is not None:
@@ -627,8 +915,14 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--teacher_hidden_size", type=int, default=None)
     parser.add_argument("--amp_dtype", choices=["auto", "bf16", "fp16", "fp32"], default=None)
     parser.add_argument("--num_workers", type=int, default=None)
+    parser.add_argument("--log_every_steps", type=int, default=None)
     parser.add_argument("--eval_every_steps", type=int, default=None)
     parser.add_argument("--save_every_steps", type=int, default=None)
+    parser.add_argument("--tensorboard", action="store_true")
+    parser.add_argument("--comet", action="store_true")
+    parser.add_argument("--comet_project", type=str, default=None)
+    parser.add_argument("--comet_workspace", type=str, default=None)
+    parser.add_argument("--comet_experiment_key", type=str, default=None)
     parser.add_argument("--smoke_test", action="store_true")
     return parser.parse_args()
 
@@ -686,10 +980,22 @@ def main() -> None:
         distill_cfg.amp_dtype = args.amp_dtype
     if args.num_workers is not None:
         distill_cfg.num_workers = args.num_workers
+    if args.log_every_steps is not None:
+        distill_cfg.log_every_steps = args.log_every_steps
     if args.eval_every_steps is not None:
         distill_cfg.eval_every_steps = args.eval_every_steps
     if args.save_every_steps is not None:
         distill_cfg.save_every_steps = args.save_every_steps
+    if args.tensorboard:
+        distill_cfg.use_tensorboard = True
+    if args.comet:
+        distill_cfg.use_comet = True
+    if args.comet_project is not None:
+        distill_cfg.comet_project = args.comet_project
+    if args.comet_workspace is not None:
+        distill_cfg.comet_workspace = args.comet_workspace
+    if args.comet_experiment_key is not None:
+        distill_cfg.comet_experiment_key = args.comet_experiment_key
     if args.smoke_test:
         distill_cfg.smoke_test = True
 
