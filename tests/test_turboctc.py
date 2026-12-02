@@ -1154,6 +1154,108 @@ class TestTurboCTC(unittest.TestCase):
         self.assertEqual(captured["distill_cfg"].max_batch_duration_sec, 120.0)
         self.assertEqual(captured["distill_cfg"].grad_accum_steps, 2)
 
+    def test_prepare_stage2_dataset_filters_and_mixes_gs2_and_common_voice(self):
+        import csv
+        from turboctc.prepare_stage2_dataset import (
+            is_stage2_text_clean,
+            iter_common_voice_tsv,
+            iter_gigaspeech2_shards,
+            prepare_stage2_mixed_dataset,
+        )
+
+        # Verify text quality filter
+        self.assertFalse(is_stage2_text_clean("halo dunia", min_words=5))
+        self.assertFalse(is_stage2_text_clean("iya iya iya benar sekali ini", min_words=5))
+        self.assertFalse(is_stage2_text_clean("satu satu satu satu satu dua", min_words=5, max_consecutive_repeats=10))
+        self.assertTrue(is_stage2_text_clean("saya pergi ke pasar pagi ini", min_words=5))
+
+        class _DummyBPE:
+            def encode(self, text: str):
+                return [2 + (i % 10) for i, _ in enumerate(text.split())]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sr = 16000
+            def _make_wav_bytes(dur_sec: float) -> bytes:
+                samples = (np.sin(2 * np.pi * 220.0 * np.arange(int(sr * dur_sec)) / sr) * 0.2 * 32767).astype(np.int16)
+                buf = io.BytesIO()
+                with wave.open(buf, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(samples.tobytes())
+                return buf.getvalue()
+
+            wav_good = _make_wav_bytes(2.5)
+            wav_short = _make_wav_bytes(1.0)
+
+            # 1. Mock GigaSpeech 2 shard (1 valid >=2s >=5 words, 1 too short, 1 too few words)
+            gs2_shard = os.path.join(tmpdir, "gs2-000000.tar")
+            with tarfile.open(gs2_shard, "w") as tf:
+                entries = [
+                    ("g_good", wav_good, {"id": "0_1", "duration": 2.5, "text": "petugas menurunkan alat berat di lokasi"}),
+                    ("g_short", wav_short, {"id": "0_2", "duration": 1.0, "text": "kalimat ini cukup panjang tapi audio pendek"}),
+                    ("g_few", wav_good, {"id": "0_3", "duration": 2.5, "text": "terlalu singkat"}),
+                ]
+                for stem, wav_b, meta in entries:
+                    meta_b = json.dumps(meta).encode("utf-8")
+                    for fname, blob in ((f"{stem}.wav", wav_b), (f"{stem}.json", meta_b)):
+                        info = tarfile.TarInfo(name=fname)
+                        info.size = len(blob)
+                        tf.addfile(info, io.BytesIO(blob))
+
+            # 2. Mock local Mozilla Common Voice directory (validated.tsv + clips/)
+            cv_dir = os.path.join(tmpdir, "cv_id")
+            clips_dir = os.path.join(cv_dir, "clips")
+            os.makedirs(clips_dir, exist_ok=True)
+            for fname, blob in [("cv_good.wav", wav_good), ("cv_downvoted.wav", wav_good), ("cv_repeat.wav", wav_good)]:
+                with open(os.path.join(clips_dir, fname), "wb") as f:
+                    f.write(blob)
+
+            with open(os.path.join(cv_dir, "validated.tsv"), "w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f, delimiter="\t")
+                writer.writerow(["client_id", "path", "sentence", "up_votes", "down_votes"])
+                writer.writerow(["c1", "cv_good.wav", "Saya membaca buku di perpustakaan kota.", "2", "0"])
+                writer.writerow(["c2", "cv_downvoted.wav", "Kalimat ini ditolak karena banyak downvote.", "2", "1"])
+                writer.writerow(["c3", "cv_repeat.wav", "halo halo halo dunia ini tes", "3", "0"])
+
+            out_dir = os.path.join(tmpdir, "stage2_ready")
+            stats = prepare_stage2_mixed_dataset(
+                tokenizer=_DummyBPE(),
+                output_dir=out_dir,
+                gs2_samples=iter_gigaspeech2_shards(gs2_shard),
+                cv_samples=iter_common_voice_tsv(cv_dir, min_up_votes=1, max_down_votes=0),
+                min_duration_sec=2.0,
+                max_duration_sec=20.0,
+                min_words=5,
+                write_tar_shards=True,
+                shard_size_mb=10,
+                log_every=100,
+            )
+
+            self.assertEqual(stats["kept"], 2)
+            self.assertEqual(stats["per_source_kept"]["gigaspeech2_id"], 1)
+            self.assertEqual(stats["per_source_kept"]["common_voice_id"], 1)
+
+            manifest_path = os.path.join(out_dir, "stage2_train.jsonl")
+            self.assertTrue(os.path.exists(manifest_path))
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                rows = [json.loads(line) for line in mf if line.strip()]
+            self.assertEqual(len(rows), 2)
+            ids = {r["id"] for r in rows}
+            self.assertEqual(ids, {"gs2_0_1", "cv_cv_good"})
+
+            # Verify output shards stream cleanly with WebDatasetTarStreamDataset
+            ds = WebDatasetTarStreamDataset(
+                shard_urls=os.path.join(out_dir, "stage2_shards", "shard-*.tar"),
+                max_batch_duration_sec=10.0,
+                min_duration_sec=2.0,
+                max_duration_sec=20.0,
+                shuffle_buffer_size=1,
+                bucket_pool_size=4,
+            )
+            batches = list(ds)
+            self.assertEqual(sum(b["waveforms"].shape[0] for b in batches), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
