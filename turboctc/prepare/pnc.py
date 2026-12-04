@@ -359,30 +359,30 @@ class BatchedPunctuationTruecaser:
             )
         return results
 
-        def restore_with_cache(
-            self,
-            items: Sequence[Tuple[str, str]],
-            cache_store: Optional[PncCacheStore] = None,
-        ) -> List[str]:
-            """Restore `(utt_id, text)` items using an optional SQLite cache to resume across interruptions."""
-            if not items:
-                return []
-            if cache_store is None:
-                return self.restore_batch([txt for _, txt in items])
+    def restore_with_cache(
+        self,
+        items: Sequence[Tuple[str, str]],
+        cache_store: Optional[PncCacheStore] = None,
+    ) -> List[str]:
+        """Restore `(utt_id, text)` items using an optional SQLite cache to resume across interruptions."""
+        if not items:
+            return []
+        if cache_store is None:
+            return self.restore_batch([txt for _, txt in items])
 
-            utt_ids = [uid for uid, _ in items]
-            cached = cache_store.get_many(utt_ids)
-            missing_indices = [
-                idx for idx, uid in enumerate(utt_ids) if uid not in cached
-            ]
-            outputs = [cached.get(uid, "") for uid in utt_ids]
+        utt_ids = [uid for uid, _ in items]
+        cached = cache_store.get_many(utt_ids)
+        missing_indices = [
+            idx for idx, uid in enumerate(utt_ids) if uid not in cached
+        ]
+        outputs = [cached.get(uid, "") for uid in utt_ids]
 
-            if missing_indices:
-                missing_texts = [items[idx][1] for idx in missing_indices]
-                restored_missing = self.restore_batch(missing_texts)
-                to_cache: List[Tuple[str, str]] = []
-                for idx, restored_txt in zip(missing_indices, restored_missing):
-                    outputs[idx] = restored_txt
-                    to_cache.append((utt_ids[idx], restored_txt))
-                cache_store.put_batch(to_cache)
-            return outputs
+        if missing_indices:
+            missing_texts = [items[idx][1] for idx in missing_indices]
+            restored_missing = self.restore_batch(missing_texts)
+            to_cache: List[Tuple[str, str]] = []
+            for idx, restored_txt in zip(missing_indices, restored_missing):
+                outputs[idx] = restored_txt
+                to_cache.append((utt_ids[idx], restored_txt))
+            cache_store.put_batch(to_cache)
+        return outputs
