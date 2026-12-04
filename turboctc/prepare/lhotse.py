@@ -15,8 +15,8 @@ from turboctc.hydra_config import (
 )
 from turboctc.prepare.lhotse_export_hf import (
     _build_hf_sample_iterator,
+    _detect_hf_num_slices,
     _parallel_export_worker_main,
-    _process_one_shar_batch,
     _run_parallel_export_hf_shar,
     _write_sample_batch_to_shar,
     export_samples_to_lhotse_shar,
