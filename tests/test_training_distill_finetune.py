@@ -1,0 +1,471 @@
+"""Unit and integration tests for Stage 1 training, Stage 2 distillation, and Stage 3 fine-tuning."""
+
+import json
+import os
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+import torch
+import torch.nn.functional as F
+from torch.optim import AdamW
+
+from turboctc.config import BaseTrainConfig, DistillTrainConfig, RobustTrainConfig, TurboCTCConfig
+from turboctc.distillation import (
+    AuxiliaryAEDDecoder,
+    compute_topk_distillation_loss,
+    stage2_distill,
+    train_stage2,
+)
+from turboctc.finetuning import interpolate_state_dicts, train_stage3
+from turboctc.models import GraniteTurboCTC
+from turboctc.training import (
+    build_optimizer_and_scheduler,
+    create_fabric,
+    init_loggers,
+    log_metrics,
+    partition_parameters_for_adamw,
+    resolve_fabric_precision,
+    stage1_base,
+    train_stage1,
+)
+
+
+class TestTrainingDistillFinetune(unittest.TestCase):
+    def test_optimizer_partition_and_onecycle_momentum(self):
+        cfg = TurboCTCConfig(
+            hidden_dim=64, num_layers=4, num_heads=2, head_dim=32, intermediate_layer_idx=1, vocab_size=128
+        )
+        model = GraniteTurboCTC(cfg)
+        groups = partition_parameters_for_adamw(model)
+        self.assertGreater(len(groups["decay"]), 0)
+        self.assertGreater(len(groups["no_decay"]), 0)
+        self.assertEqual(
+            len(groups["decay"]) + len(groups["no_decay"]),
+            sum(1 for p in model.parameters() if p.requires_grad),
+        )
+
+        optimizer, scheduler = build_optimizer_and_scheduler(
+            model, warmup_steps=2, anneal_steps=4
+        )
+        self.assertIsInstance(optimizer, AdamW)
+        optimizer.step()
+        scheduler.step()
+
+    def test_all_three_training_stages_smoke(self):
+        model_cfg = TurboCTCConfig(
+            hidden_dim=64,
+            num_layers=4,
+            num_heads=2,
+            head_dim=32,
+            intermediate_layer_idx=1,
+            vocab_size=128,
+            attention_block_size=16,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s1_ckpt = train_stage1(
+                model_cfg=model_cfg,
+                train_cfg=BaseTrainConfig(
+                    manifest_path=None,
+                    output_dir=os.path.join(tmpdir, "s1"),
+                    total_steps=2,
+                    use_amp=False,
+                    device="cpu",
+                    smoke_test=True,
+                ),
+            )
+            self.assertTrue(os.path.exists(s1_ckpt))
+
+            s2_ckpt = train_stage2(
+                model_cfg=model_cfg,
+                distill_cfg=DistillTrainConfig(
+                    stage1_ckpt=s1_ckpt,
+                    manifest_path=None,
+                    output_dir=os.path.join(tmpdir, "s2"),
+                    steps_per_epoch=2,
+                    use_amp=False,
+                    device="cpu",
+                    smoke_test=True,
+                    decoder_layers=2,
+                    decoder_dim=64,
+                    decoder_heads=2,
+                    teacher_vocab_size=256,
+                    epochs=1,
+                ),
+            )
+            self.assertTrue(os.path.exists(s2_ckpt))
+
+            s3_ckpt = train_stage3(
+                model_cfg=model_cfg,
+                robust_cfg=RobustTrainConfig(
+                    stage2_ckpt=s2_ckpt,
+                    manifest_path=None,
+                    output_dir=os.path.join(tmpdir, "s3"),
+                    total_steps=2,
+                    use_amp=False,
+                    device="cpu",
+                    smoke_test=True,
+                    epochs=1,
+                ),
+            )
+            self.assertTrue(os.path.exists(s3_ckpt))
+
+    def test_parameter_interpolation(self):
+        t0 = {"w": torch.zeros(4, 4)}
+        tr = {"w": torch.ones(4, 4)}
+        ti = interpolate_state_dicts(t0, tr, gamma=0.4)
+        self.assertTrue(torch.allclose(ti["w"], torch.full((4, 4), 0.4)))
+
+    def test_stage1_overfit_gate_and_checkpoint_resume(self):
+        model_cfg = TurboCTCConfig(
+            hidden_dim=64,
+            num_layers=4,
+            num_heads=2,
+            head_dim=32,
+            intermediate_layer_idx=1,
+            vocab_size=64,
+            attention_block_size=16,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            overfit_cfg = BaseTrainConfig.indonesian_overfit(
+                output_dir=os.path.join(tmpdir, "gate2"),
+                total_steps=3,
+                overfit_steps=3,
+                overfit_batch_size=4,
+                use_amp=False,
+                device="cpu",
+                smoke_test=True,
+                num_workers=0,
+                log_every_steps=1,
+            )
+            ckpt1 = train_stage1(model_cfg=model_cfg, train_cfg=overfit_cfg)
+            self.assertTrue(os.path.exists(ckpt1))
+            self.assertTrue(os.path.exists(os.path.join(overfit_cfg.output_dir, "metrics.jsonl")))
+
+            mini_dir = os.path.join(tmpdir, "gate3")
+            mini_cfg = BaseTrainConfig.indonesian_mini_50h(
+                output_dir=mini_dir,
+                total_steps=2,
+                grad_accum_steps=1,
+                max_batch_duration_sec=10.0,
+                use_amp=False,
+                device="cpu",
+                smoke_test=True,
+                num_workers=0,
+                log_every_steps=1,
+                save_every_steps=2,
+            )
+            train_stage1(model_cfg=model_cfg, train_cfg=mini_cfg)
+            last_ckpt = torch.load(os.path.join(mini_dir, "last.pt"), map_location="cpu", weights_only=False)
+            self.assertEqual(last_ckpt["global_step"], 2)
+            self.assertEqual(last_ckpt["epoch"], 1)
+
+            resume_cfg = BaseTrainConfig.indonesian_mini_50h(
+                output_dir=mini_dir,
+                total_steps=4,
+                grad_accum_steps=1,
+                max_batch_duration_sec=10.0,
+                use_amp=False,
+                device="cpu",
+                smoke_test=True,
+                num_workers=0,
+                log_every_steps=1,
+                resume_from="auto",
+            )
+            train_stage1(model_cfg=model_cfg, train_cfg=resume_cfg)
+            resumed_ckpt = torch.load(os.path.join(mini_dir, "last.pt"), map_location="cpu", weights_only=False)
+            self.assertEqual(resumed_ckpt["global_step"], 4)
+            self.assertEqual(resumed_ckpt["epoch"], 2)
+
+    def test_comet_logger_init_and_metrics(self):
+        created = []
+
+        class _FakeExp:
+            def __init__(self, key="exp-key-1", **kwargs):
+                self._key = key
+                self.kwargs = kwargs
+                self.params = {}
+                self.metrics = []
+                self.ended = False
+                created.append(("new", kwargs))
+
+            def get_key(self):
+                return self._key
+
+            def log_parameters(self, p):
+                self.params.update(p)
+
+            def log_metrics(self, m, step=None):
+                self.metrics.append((step, dict(m)))
+
+            def end(self):
+                self.ended = True
+
+        class _FakeExistingExp(_FakeExp):
+            def __init__(self, previous_experiment, **kwargs):
+                super().__init__(key=previous_experiment, **kwargs)
+                created[-1] = ("existing", {"previous_experiment": previous_experiment, **kwargs})
+
+        fake_comet = types.ModuleType("comet_ml")
+        fake_comet.Experiment = _FakeExp
+        fake_comet.ExistingExperiment = _FakeExistingExp
+
+        old_mod = sys.modules.get("comet_ml")
+        sys.modules["comet_ml"] = fake_comet
+        try:
+            model_cfg = TurboCTCConfig(hidden_dim=64, num_layers=2, num_heads=2, head_dim=32)
+            train_cfg = BaseTrainConfig(
+                use_comet=True,
+                comet_project="test-proj",
+                comet_workspace="test-ws",
+            )
+            self.assertFalse(hasattr(train_cfg, "use_wandb"))
+
+            _, exp = init_loggers(train_cfg, model_cfg, is_main=True)
+            self.assertIsNotNone(exp)
+            self.assertEqual(train_cfg.comet_experiment_key, "exp-key-1")
+            self.assertEqual(created[0][0], "new")
+            self.assertEqual(created[0][1]["project_name"], "test-proj")
+            self.assertEqual(created[0][1]["workspace"], "test-ws")
+            self.assertIn("model/hidden_dim", exp.params)
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                jpath = os.path.join(tmpdir, "metrics.jsonl")
+                log_metrics({"train/ctc_total": 1.25}, 10, jpath, None, exp)
+                self.assertEqual(exp.metrics, [(10, {"train/ctc_total": 1.25})])
+
+            _, resumed_exp = init_loggers(train_cfg, model_cfg, is_main=True)
+            self.assertEqual(created[1][0], "existing")
+            self.assertEqual(created[1][1]["previous_experiment"], "exp-key-1")
+        finally:
+            if old_mod is None:
+                sys.modules.pop("comet_ml", None)
+            else:
+                sys.modules["comet_ml"] = old_mod
+
+    def test_indonesian_presets_stability_and_specaugment_warmup(self):
+        mini = BaseTrainConfig.indonesian_mini_50h()
+        full = BaseTrainConfig.indonesian_full()
+        self.assertLessEqual(mini.max_lr, 2.5e-4)
+        self.assertGreaterEqual(mini.warmup_steps, 1500)
+        self.assertEqual(mini.warmup_strategy, "linear")
+        self.assertGreater(mini.spec_augment_warmup_steps, 0)
+        self.assertLessEqual(full.max_lr, 2.5e-4)
+        self.assertEqual(full.grad_accum_steps, 6)
+        self.assertEqual(full.warmup_steps, 3000)
+        self.assertEqual(full.anneal_steps, 97_000)
+        self.assertEqual(full.warmup_strategy, "linear")
+        self.assertLessEqual(full.grad_clip_norm, 2.0)
+        self.assertAlmostEqual(full.ctc_max_length_ratio, 0.75)
+        self.assertAlmostEqual(full.blank_collapse_threshold, 0.99)
+        self.assertEqual(full.blank_collapse_window, 50)
+        self.assertGreater(full.spec_augment_warmup_steps, 0)
+
+        model_cfg = TurboCTCConfig(
+            hidden_dim=64,
+            num_layers=4,
+            num_heads=2,
+            head_dim=32,
+            intermediate_layer_idx=1,
+            vocab_size=64,
+            attention_block_size=16,
+        )
+        test_model = GraniteTurboCTC(model_cfg)
+        opt, sched = build_optimizer_and_scheduler(
+            test_model,
+            initial_lr=3e-5,
+            max_lr=2.5e-4,
+            final_lr=1e-6,
+            warmup_steps=4,
+            anneal_steps=6,
+            warmup_strategy="linear",
+            anneal_strategy="cos",
+        )
+        lrs = [opt.param_groups[0]["lr"]]
+        for _ in range(10):
+            opt.step()
+            sched.step()
+            lrs.append(opt.param_groups[0]["lr"])
+        self.assertAlmostEqual(lrs[0], 3e-5, places=8)
+        self.assertAlmostEqual(lrs[2], 1.4e-4, places=8)
+        self.assertAlmostEqual(lrs[4], 2.5e-4, places=8)
+        self.assertAlmostEqual(lrs[10], 1e-6, places=8)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = BaseTrainConfig.indonesian_mini_50h(
+                output_dir=tmpdir,
+                total_steps=3,
+                grad_accum_steps=1,
+                max_batch_duration_sec=10.0,
+                spec_augment_warmup_steps=2,
+                use_amp=False,
+                device="cpu",
+                smoke_test=True,
+                num_workers=0,
+                log_every_steps=1,
+                save_every_steps=10,
+                abort_on_blank_collapse_step=None,
+            )
+            ckpt_path = train_stage1(model_cfg=model_cfg, train_cfg=cfg)
+            self.assertTrue(os.path.exists(ckpt_path))
+            with open(os.path.join(tmpdir, "metrics.jsonl"), "r", encoding="utf-8") as mf:
+                metric_rows = [json.loads(line) for line in mf if line.strip()]
+            self.assertTrue(any("train/avg_loss" in row for row in metric_rows))
+
+    def test_stage1_cli_save_every_steps_flag(self):
+        captured = {}
+
+        def _fake_train_stage1(model_cfg, train_cfg):
+            captured["train_cfg"] = train_cfg
+            return "ok.pt"
+
+        with mock.patch.object(stage1_base, "train_stage1", side_effect=_fake_train_stage1):
+            with mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "stage1_base.py",
+                    "--preset",
+                    "indonesian_full",
+                    "--save_every_steps",
+                    "200",
+                    "--bucket_pool_size",
+                    "768",
+                ],
+            ):
+                stage1_base.main()
+        self.assertEqual(captured["train_cfg"].save_every_steps, 200)
+        self.assertEqual(captured["train_cfg"].bucket_pool_size, 768)
+        self.assertEqual(BaseTrainConfig().bucket_pool_size, 512)
+
+    def test_distill_projection_and_loss_numerical_equivalence(self):
+        torch.manual_seed(0)
+        logits = torch.randn(2, 5, 64)
+        topk_ids = torch.randint(0, 64, (2, 5, 4))
+        topk_probs = torch.softmax(torch.randn(2, 5, 4), dim=-1)
+        lengths = torch.tensor([5, 3])
+
+        loss_fast = compute_topk_distillation_loss(logits, topk_ids, topk_probs, lengths)
+        full_lp = torch.gather(F.log_softmax(logits.float(), dim=-1), -1, topk_ids)
+        t_probs = topk_probs / topk_probs.sum(dim=-1, keepdim=True)
+        kl = (t_probs * (torch.log(t_probs) - full_lp)).sum(dim=-1)
+        mask = (torch.arange(5).unsqueeze(0) < lengths.unsqueeze(1)).float()
+        loss_ref = (kl * mask).sum() / mask.sum()
+        self.assertTrue(torch.allclose(loss_fast, loss_ref, atol=1e-5))
+
+        cfg = DistillTrainConfig(
+            decoder_layers=2,
+            decoder_dim=32,
+            decoder_heads=4,
+            encoder_dim=48,
+            teacher_vocab_size=64,
+            teacher_hidden_size=96,
+        )
+        frozen_w = torch.randn(64, 96)
+        dec = AuxiliaryAEDDecoder(cfg, frozen_output_weight=frozen_w, bos_token_id=2, pad_token_id=0)
+        self.assertFalse(dec.lm_head.weight.requires_grad)
+        self.assertTrue(all(p.requires_grad for p in dec.enc_proj.parameters()))
+        self.assertTrue(all(p.requires_grad for p in dec.lm_proj.parameters()))
+        enc_out = torch.randn(2, 7, 48)
+        enc_lens = torch.tensor([7, 5])
+        t_toks = torch.randint(1, 64, (2, 4))
+        out_logits = dec(enc_out, enc_lens, t_toks, torch.tensor([4, 3]))
+        self.assertEqual(out_logits.shape, (2, 4, 64))
+
+    def test_stage2_cli_indonesian_colab_t4_preset(self):
+        captured = {}
+
+        def _fake_train_stage2(model_cfg, distill_cfg, base_cfg):
+            captured["model_cfg"] = model_cfg
+            captured["distill_cfg"] = distill_cfg
+            return "ok_s2.pt"
+
+        with mock.patch.object(stage2_distill, "train_stage2", side_effect=_fake_train_stage2):
+            with mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "stage2_distill.py",
+                    "--preset",
+                    "indonesian_colab_t4",
+                    "--teacher_topk_db",
+                    "teacher.sqlite",
+                    "--teacher_head",
+                    "teacher_head.pt",
+                    "--grad_accum",
+                    "2",
+                ],
+            ):
+                stage2_distill.main()
+        self.assertEqual(captured["model_cfg"].hidden_dim, 512)
+        self.assertEqual(captured["distill_cfg"].teacher_vocab_size, 100_352)
+        self.assertEqual(captured["distill_cfg"].teacher_hidden_size, 3072)
+        self.assertEqual(captured["distill_cfg"].decoder_dim, 512)
+        self.assertEqual(captured["distill_cfg"].max_batch_duration_sec, 120.0)
+        self.assertEqual(captured["distill_cfg"].grad_accum_steps, 2)
+
+    def test_fabric_precision_resolution_and_grad_accum_resume(self):
+        self.assertEqual(resolve_fabric_precision("cpu", True, "fp16"), "32-true")
+        self.assertEqual(resolve_fabric_precision(None, False, "fp16"), "32-true")
+        with mock.patch("torch.cuda.is_available", return_value=True):
+            self.assertEqual(resolve_fabric_precision("cuda", True, "fp16"), "16-mixed")
+            self.assertEqual(resolve_fabric_precision("cuda", True, "bf16"), "bf16-mixed")
+            self.assertEqual(resolve_fabric_precision("cuda", True, "fp32"), "32-true")
+            with mock.patch("torch.cuda.get_device_capability", return_value=(8, 0)):
+                self.assertEqual(resolve_fabric_precision("cuda", True, "auto"), "bf16-mixed")
+            with mock.patch("torch.cuda.get_device_capability", return_value=(7, 5)):
+                self.assertEqual(resolve_fabric_precision("cuda", True, "auto"), "16-mixed")
+
+        fabric = create_fabric(device_arg="cpu", use_amp=False, amp_dtype="fp32", strategy="auto")
+        self.assertEqual(fabric.strategy.precision.precision, "32-true")
+
+        model_cfg = TurboCTCConfig(
+            hidden_dim=64,
+            num_layers=4,
+            num_heads=2,
+            head_dim=32,
+            intermediate_layer_idx=1,
+            vocab_size=64,
+            attention_block_size=16,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s1_dir = os.path.join(tmpdir, "s1_accum")
+            train_stage1(
+                model_cfg=model_cfg,
+                train_cfg=BaseTrainConfig(
+                    output_dir=s1_dir,
+                    total_steps=2,
+                    grad_accum_steps=2,
+                    max_batch_duration_sec=10.0,
+                    use_amp=False,
+                    device="cpu",
+                    smoke_test=True,
+                    log_every_steps=1,
+                    save_every_steps=2,
+                ),
+            )
+            ckpt1 = torch.load(os.path.join(s1_dir, "last.pt"), map_location="cpu", weights_only=False)
+            self.assertEqual(ckpt1["global_step"], 2)
+            self.assertIn("sampler_state_dict", ckpt1)
+            self.assertIn("epoch", ckpt1["sampler_state_dict"])
+
+            train_stage1(
+                model_cfg=model_cfg,
+                train_cfg=BaseTrainConfig(
+                    output_dir=s1_dir,
+                    total_steps=4,
+                    grad_accum_steps=2,
+                    max_batch_duration_sec=10.0,
+                    use_amp=False,
+                    device="cpu",
+                    smoke_test=True,
+                    log_every_steps=1,
+                    resume_from="auto",
+                ),
+            )
+            ckpt2 = torch.load(os.path.join(s1_dir, "last.pt"), map_location="cpu", weights_only=False)
+            self.assertEqual(ckpt2["global_step"], 4)
+
+if __name__ == "__main__":
+    unittest.main()

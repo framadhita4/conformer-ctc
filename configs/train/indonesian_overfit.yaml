@@ -1,0 +1,3 @@
+defaults:
+  - indonesian_overfit_schema
+  - _self_

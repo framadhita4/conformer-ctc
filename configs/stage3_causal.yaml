@@ -1,0 +1,15 @@
+defaults:
+  - /stage3_schema
+  - model: indonesian_41m_causal
+  - robust: default
+  - base: indonesian_mini
+  - data@robust: default
+  - _self_
+
+stage: stage3
+
+hydra:
+  job:
+    chdir: false
+  run:
+    dir: ${robust.output_dir}/.hydra_runs/${now:%Y-%m-%d_%H-%M-%S}

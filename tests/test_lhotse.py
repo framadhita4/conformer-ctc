@@ -1,0 +1,789 @@
+"""Unit tests for Lhotse data preparation, Shar, DynamicBucketingSampler, and SentencePiece integration."""
+
+import io
+import json
+import os
+import shutil
+import tarfile
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+import wave
+
+import numpy as np
+import soundfile as sf
+import torch
+
+from turboctc.config import (
+    BaseTrainConfig,
+    DistillTrainConfig,
+    RobustTrainConfig,
+    TurboCTCConfig,
+)
+from turboctc.data import (
+    TeacherTopKStore,
+    build_lhotse_dataloader,
+    is_lhotse_available,
+    load_lhotse_cuts,
+)
+from turboctc.data.lhotse import inspect_shar_stats
+from turboctc.distillation import train_stage2
+from turboctc.finetuning import train_stage3
+from turboctc.prepare.distill_teacher import iter_utterance_texts_from_lhotse
+from turboctc.prepare.io import HFShardUploader
+from turboctc.prepare.lhotse import (
+    convert_manifest_to_lhotse_cuts,
+    convert_tar_shards_to_lhotse_shar,
+    create_lhotse_proxy_subset,
+    export_lhotse_shar,
+    export_samples_to_lhotse_shar,
+    iter_lhotse_texts,
+    prepare_gigaspeech2_lhotse,
+    restore_pnc_for_lhotse_cuts,
+    train_tokenizer_from_lhotse,
+)
+from turboctc.prepare.pnc import BatchedPunctuationTruecaser, PncCacheStore
+from turboctc.preprocessing import IndonesianBPETokenizer, normalize_text_for_mode
+from turboctc.training.stage1_base import train_stage1
+
+
+def _write_sine_wav(path: str, duration_sec: float, sr: int = 16000) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    n = int(round(duration_sec * sr))
+    t = np.arange(n, dtype=np.float32) / float(sr)
+    arr = (0.2 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    sf.write(path, arr, sr)
+
+
+@unittest.skipUnless(is_lhotse_available(), "lhotse is not installed")
+class TestLhotseIntegration(unittest.TestCase):
+    def test_prepare_gigaspeech2_proxy_subset_shar_and_tokenizer_swap(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            corpus_dir = os.path.join(tmpdir, "gs2_corpus")
+            id_dir = os.path.join(corpus_dir, "data", "id")
+            os.makedirs(id_dir, exist_ok=True)
+
+            # Lhotse's gigaspeech2 recipe expects train_raw, train_refined, dev, test TSVs
+            # and audio paths `part_dir.joinpath(*segment_id.split("-")[:-1]) / f"{segment_id}.wav"`.
+            split_specs = {
+                "train_refined": [
+                    ("0-91-0", 1.0, "halo apa kabar"),
+                    ("0-91-1", 2.5, "selamat pagi indonesia raya"),
+                    ("0-91-2", 3.0, "saya sedang belajar pengenalan suara"),
+                    ("0-91-3", 4.0, "kita menggunakan pipeline lhotse untuk data"),
+                    ("0-91-4", 16.5, "durasi terlalu panjang untuk filter lima belas detik"),
+                ],
+                "train_raw": [("0-91-0", 1.0, "halo apa kabar")],
+                "dev": [("1-01-0", 2.5, "uji validasi model indonesia")],
+                "test": [("2-01-0", 2.5, "uji evaluasi akhir model")],
+            }
+            for split_name, rows in split_specs.items():
+                part_folder = split_name.replace("_raw", "").replace("_refined", "")
+                with open(os.path.join(id_dir, f"{split_name}.tsv"), "w", encoding="utf-8") as f:
+                    for seg_id, dur, txt in rows:
+                        f.write(f"{seg_id}\t{txt}\n")
+                        wav_path = os.path.join(id_dir, part_folder, *seg_id.split("-")[:-1], f"{seg_id}.wav")
+                        if not os.path.exists(wav_path):
+                            _write_sine_wav(wav_path, dur)
+
+            prep_dir = os.path.join(tmpdir, "lhotse_prep")
+            res = prepare_gigaspeech2_lhotse(
+                corpus_dir=corpus_dir,
+                output_dir=prep_dir,
+                languages=("id",),
+                num_jobs=1,
+            )
+            train_cuts_path = res["id"]["train_refined"]["cuts_path"]
+            self.assertTrue(os.path.exists(train_cuts_path))
+
+            # Proxy subset: filter 2-15s and cap at ~5.5s (0.0016h) without copying audio
+            proxy_path = os.path.join(tmpdir, "proxy_subset.jsonl.gz")
+            sub_stats = create_lhotse_proxy_subset(
+                cuts_path=train_cuts_path,
+                output_manifest=proxy_path,
+                min_duration_sec=2.0,
+                max_duration_sec=15.0,
+                max_hours=5.5 / 3600.0,
+                shuffle=True,
+                seed=7,
+            )
+            self.assertGreaterEqual(sub_stats["kept_cuts"], 1)
+            proxy_cuts = list(load_lhotse_cuts(cuts_path=proxy_path))
+            for cut in proxy_cuts:
+                self.assertGreaterEqual(cut.duration, 2.0)
+                self.assertLessEqual(cut.duration, 15.0)
+                # Verify audio paths still point to original corpus_dir (no disk duplication)
+                self.assertIn(corpus_dir, cut.recording.sources[0].source)
+
+            # Export filtered cuts (2-15s) to Lhotse Shar
+            full_filtered_path = os.path.join(tmpdir, "filtered_all.jsonl.gz")
+            create_lhotse_proxy_subset(
+                cuts_path=train_cuts_path,
+                output_manifest=full_filtered_path,
+                min_duration_sec=2.0,
+                max_duration_sec=15.0,
+                max_hours=None,
+                shuffle=False,
+            )
+            shar_dir = os.path.join(tmpdir, "shar_train")
+            shar_out = export_lhotse_shar(
+                cuts=load_lhotse_cuts(cuts_path=full_filtered_path),
+                output_dir=shar_dir,
+                audio_format="flac",
+                shard_size=2,
+            )
+            self.assertGreaterEqual(len(shar_out["cuts"]), 1)
+            self.assertTrue(any(f.endswith(".tar") for f in os.listdir(shar_dir)))
+
+            # Train & swap two BPE tokenizers directly from Shar cut metadata (no audio decoding)
+            tok1_path = train_tokenizer_from_lhotse(
+                output_prefix=os.path.join(tmpdir, "spm_small"),
+                vocab_size=32,
+                shar_dir=shar_dir,
+            )
+            tok2_path = train_tokenizer_from_lhotse(
+                output_prefix=os.path.join(tmpdir, "spm_larger"),
+                vocab_size=48,
+                shar_dir=shar_dir,
+            )
+            tok1 = IndonesianBPETokenizer(tok1_path)
+            tok2 = IndonesianBPETokenizer(tok2_path)
+            self.assertEqual(tok1.vocab_size, 32)
+            self.assertEqual(tok2.vocab_size, 48)
+
+            # Swap tokenizers seamlessly on the same Shar dataset using DynamicBucketingSampler
+            loader1, _ = build_lhotse_dataloader(
+                shar_dir=shar_dir,
+                max_duration=180.0,
+                tokenizer=tok1,
+                min_duration_sec=1.0,
+                max_duration_sec=15.0,
+                num_workers=0,
+                pin_memory=False,
+            )
+            loader2, _ = build_lhotse_dataloader(
+                shar_dir=shar_dir,
+                max_duration=180.0,
+                tokenizer=tok2,
+                min_duration_sec=1.0,
+                max_duration_sec=15.0,
+                num_workers=2,
+                pin_memory=False,
+            )
+            b1 = next(iter(loader1))
+            b2 = next(iter(loader2))
+            self.assertIn("waveforms", b1)
+            self.assertIn("targets", b1)
+            self.assertLess(int(b1["targets"].max().item()), 32)
+            self.assertLess(int(b2["targets"].max().item()), 48)
+
+            # Verify teacher text iterator reads Lhotse Shar without decoding audio
+            texts = list(iter_utterance_texts_from_lhotse(shar_dir=shar_dir, normalize=True))
+            self.assertEqual(len(texts), 3)
+
+    def test_dynamic_bucketing_groups_similar_durations_and_converts_webdataset_shar(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Create mixed short (~1s) and long (~8s) samples in WebDataset tar shards
+            sr = 16000
+            shard_path = os.path.join(tmpdir, "shard-000000.tar")
+            durs = [1.0, 10.5, 1.5, 10.0, 2.0, 9.5, 2.5, 9.0, 3.0, 8.5, 3.5, 8.0, 4.0, 7.5, 4.5, 7.0, 5.0, 6.5, 5.5, 6.0]
+            with tarfile.open(shard_path, "w") as tf:
+                for idx, dur in enumerate(durs):
+                    n = int(dur * sr)
+                    samples = (np.sin(2 * np.pi * 220.0 * np.arange(n) / sr) * 0.2 * 32767).astype(np.int16)
+                    wav_buf = io.BytesIO()
+                    with wave.open(wav_buf, "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(sr)
+                        wf.writeframes(samples.tobytes())
+                    meta = json.dumps(
+                        {"id": f"utt_{idx}", "duration": dur, "text": f"contoh kalimat ke {idx}"}
+                    ).encode("utf-8")
+                    for name, data in [(f"utt_{idx}.wav", wav_buf.getvalue()), (f"utt_{idx}.json", meta)]:
+                        info = tarfile.TarInfo(name=name)
+                        info.size = len(data)
+                        tf.addfile(info, io.BytesIO(data))
+
+            shar_dir = os.path.join(tmpdir, "converted_shar")
+            conv_stats = convert_tar_shards_to_lhotse_shar(
+                shard_urls=shard_path,
+                output_dir=shar_dir,
+                audio_format="flac",
+                shard_size=10,
+            )
+            self.assertEqual(conv_stats["kept_cuts"], len(durs))
+
+            tok_path = train_tokenizer_from_lhotse(
+                output_prefix=os.path.join(tmpdir, "spm"),
+                vocab_size=32,
+                shar_dir=shar_dir,
+            )
+            tok = IndonesianBPETokenizer(tok_path)
+
+            loader, _ = build_lhotse_dataloader(
+                shar_dir=shar_dir,
+                max_duration=15.0,
+                tokenizer=tok,
+                min_duration_sec=0.5,
+                max_duration_sec=25.0,
+                num_buckets=5,
+                shuffle=False,
+                shuffle_shards=False,
+                num_workers=0,
+                pin_memory=False,
+            )
+            batches = list(loader)
+            self.assertGreaterEqual(len(batches), 2)
+            for b in batches:
+                lens_sec = b["waveform_lengths"].float() / float(sr)
+                self.assertLessEqual(float(lens_sec.max() - lens_sec.min()), 2.0)
+
+    def test_stage1_stage2_stage3_with_lhotse(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            audio_dir = os.path.join(tmpdir, "audio")
+            manifest_path = os.path.join(tmpdir, "raw.jsonl")
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                for idx in range(6):
+                    wav_path = os.path.join(audio_dir, f"utt_{idx:02d}.wav")
+                    _write_sine_wav(wav_path, 2.0 + 0.1 * idx)
+                    f.write(
+                        json.dumps(
+                            {
+                                "id": f"utt_{idx:02d}",
+                                "audio_path": wav_path,
+                                "duration": 2.0 + 0.1 * idx,
+                                "text": f"selamat pagi indonesia contoh ke {idx}",
+                            }
+                        )
+                        + "\n"
+                    )
+
+            cuts_path = os.path.join(tmpdir, "cuts.jsonl.gz")
+            conv = convert_manifest_to_lhotse_cuts(manifest_path, cuts_path)
+            self.assertEqual(conv["kept_cuts"], 6)
+
+            tok_path = train_tokenizer_from_lhotse(
+                output_prefix=os.path.join(tmpdir, "spm_id"),
+                vocab_size=32,
+                cuts_path=cuts_path,
+            )
+
+            model_cfg = TurboCTCConfig(
+                hidden_dim=32,
+                num_layers=4,
+                num_heads=2,
+                head_dim=16,
+                intermediate_layer_idx=1,
+                vocab_size=32,
+                attention_block_size=16,
+            )
+
+            # Stage 1 with Lhotse CutSet + validation Lhotse CutSet
+            s1_out = os.path.join(tmpdir, "s1")
+            s1_cfg = BaseTrainConfig(
+                lhotse_cuts_path=cuts_path,
+                val_lhotse_cuts_path=cuts_path,
+                tokenizer_path=tok_path,
+                output_dir=s1_out,
+                total_steps=2,
+                warmup_steps=1,
+                max_batch_duration_sec=180.0,
+                lhotse_num_buckets=2,
+                log_every_steps=1,
+                eval_every_steps=2,
+                save_every_steps=2,
+                use_amp=False,
+                device="cpu",
+            )
+            s1_ckpt = train_stage1(model_cfg=model_cfg, train_cfg=s1_cfg)
+            self.assertTrue(os.path.exists(s1_ckpt))
+
+            # Stage 2 with Lhotse CutSet + TeacherTopKStore
+            teacher_db = os.path.join(tmpdir, "teacher.sqlite")
+            store = TeacherTopKStore(teacher_db, read_only=False)
+            rows = []
+            for utt_id, _ in iter_utterance_texts_from_lhotse(cuts_path=cuts_path):
+                t_toks = np.array([2, 3, 4], dtype=np.int32)
+                topk_ids = np.array([[2, 3], [3, 4], [4, 5]], dtype=np.int32)
+                topk_probs = np.array([[0.7, 0.3], [0.6, 0.4], [0.8, 0.2]], dtype=np.float16)
+                rows.append((utt_id, t_toks, topk_ids, topk_probs))
+            store.put_batch(rows)
+            store.close()
+
+            s2_out = os.path.join(tmpdir, "s2")
+            s2_cfg = DistillTrainConfig(
+                stage1_ckpt=s1_ckpt,
+                lhotse_cuts_path=cuts_path,
+                val_lhotse_cuts_path=cuts_path,
+                tokenizer_path=tok_path,
+                teacher_topk_path=teacher_db,
+                output_dir=s2_out,
+                epochs=1,
+                steps_per_epoch=2,
+                max_batch_duration_sec=180.0,
+                lhotse_num_buckets=2,
+                decoder_layers=1,
+                decoder_dim=32,
+                decoder_heads=2,
+                encoder_dim=32,
+                teacher_vocab_size=64,
+                top_k_tokens=2,
+                use_amp=False,
+                device="cpu",
+            )
+            s2_ckpt = train_stage2(model_cfg=model_cfg, distill_cfg=s2_cfg)
+            self.assertTrue(os.path.exists(s2_ckpt))
+
+            # Stage 3 with Lhotse CutSet
+            s3_out = os.path.join(tmpdir, "s3")
+            s3_cfg = RobustTrainConfig(
+                stage2_ckpt=s2_ckpt,
+                lhotse_cuts_path=cuts_path,
+                tokenizer_path=tok_path,
+                output_dir=s3_out,
+                epochs=1,
+                total_steps=2,
+                max_batch_duration_sec=180.0,
+                lhotse_num_buckets=2,
+                use_amp=False,
+                device="cpu",
+            )
+            s3_ckpt = train_stage3(model_cfg=model_cfg, robust_cfg=s3_cfg)
+            self.assertTrue(os.path.exists(s3_ckpt))
+
+    def test_multi_corpus_pnc_shar_restore_and_balanced_training(self):
+        from types import SimpleNamespace
+
+        id2label = {0: "0|lower", 1: "0|Cap", 2: ".|lower"}
+
+        class _FakeTok:
+            cls_token_id = 1
+            sep_token_id = 2
+            pad_token_id = 0
+
+            def __call__(self, texts, return_offsets_mapping=True, add_special_tokens=False):
+                all_ids, all_offs = [], []
+                for t in texts:
+                    ids, offs = [], []
+                    pos = 0
+                    for w in t.split(" "):
+                        ids.append(10)
+                        offs.append((pos, pos + len(w)))
+                        pos += len(w) + 1
+                    all_ids.append(ids)
+                    all_offs.append(offs)
+                return {"input_ids": all_ids, "offset_mapping": all_offs}
+
+        class _FakePncModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace(
+                    id2label=id2label, cls_token_id=1, sep_token_id=2, pad_token_id=0
+                )
+                self.p = torch.nn.Parameter(torch.zeros(1))
+
+            def forward(self, input_ids, attention_mask=None):
+                bsz, seqlen = input_ids.shape
+                logits = torch.zeros((bsz, seqlen, len(id2label)), dtype=torch.float32)
+                logits[..., 0] = 5.0
+                for b in range(bsz):
+                    valid_n = int(attention_mask[b].sum().item()) if attention_mask is not None else seqlen
+                    if valid_n > 2:
+                        logits[b, 1, 0] = -5.0
+                        logits[b, 1, 1] = 10.0
+                        logits[b, valid_n - 2, 0] = -5.0
+                        logits[b, valid_n - 2, 2] = 10.0
+                return SimpleNamespace(logits=logits)
+
+        sr = 16000
+        t = np.arange(int(sr * 2.0), dtype=np.float32) / sr
+        wav = (0.2 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            restorer = BatchedPunctuationTruecaser(
+                device="cpu",
+                dtype="fp32",
+                batch_size=4,
+                numbers_to_words=True,
+                tokenizer=_FakeTok(),
+                model=_FakePncModel(),
+            )
+            cache = PncCacheStore(os.path.join(tmpdir, "pnc.sqlite"))
+
+            gs2_dir = os.path.join(tmpdir, "shar", "gs2")
+            cv_dir = os.path.join(tmpdir, "shar", "cv")
+            yodas_dir = os.path.join(tmpdir, "shar", "yodas")
+
+            # 1. Export GS2 raw first without P&C, then apply zero-audio-rewrite `restore_pnc_for_lhotse_cuts`
+            gs2_samples = [
+                {
+                    "id": f"gs2_{i}",
+                    "dataset": "gigaspeech2_id",
+                    "text": f"selamat pagi indonesia ke {i + 1}",
+                    "duration": 2.0,
+                    "audio_array": wav,
+                    "sample_rate": sr,
+                }
+                for i in range(8)
+            ]
+            gs2_stats = export_samples_to_lhotse_shar(
+                samples=gs2_samples,
+                output_dir=gs2_dir,
+                text_mode="lowercase",
+                numbers_to_words=True,
+                pnc_mode="none",
+                shard_size=4,
+                log_every=0,
+            )
+            self.assertEqual(gs2_stats["kept_cuts"], 8)
+
+            rest_stats = restore_pnc_for_lhotse_cuts(
+                shar_dir=gs2_dir,
+                restorer=restorer,
+                pnc_mode="always",
+                pnc_cache_db=os.path.join(tmpdir, "pnc_restore.sqlite"),
+                pnc_batch_size=4,
+                numbers_to_words=True,
+            )
+            self.assertEqual(rest_stats["updated_cuts"], 8)
+            gs2_cuts = list(load_lhotse_cuts(shar_dir=gs2_dir))
+            self.assertTrue(gs2_cuts[0].supervisions[0].text.startswith("Selamat "))
+            self.assertTrue(gs2_cuts[0].supervisions[0].text.endswith("."))
+            self.assertTrue(gs2_cuts[0].custom["has_pnc"])
+
+            # 2. Export CV (already has P&C + digits -> spoken words) & YODAS (`if_missing`)
+            cv_samples = [
+                {
+                    "id": f"cv_{i}",
+                    "dataset": "common_voice_id",
+                    "text": f"Tahun 2024, Budi ke-{i + 1} tiba!",
+                    "duration": 2.0,
+                    "audio_array": wav,
+                    "sample_rate": sr,
+                }
+                for i in range(2)
+            ]
+            cv_stats = export_samples_to_lhotse_shar(
+                samples=cv_samples,
+                output_dir=cv_dir,
+                text_mode="pnc",
+                numbers_to_words=True,
+                pnc_mode="none",
+                shard_size=4,
+                log_every=0,
+            )
+            self.assertEqual(cv_stats["kept_cuts"], 2)
+            cv_cuts = list(load_lhotse_cuts(shar_dir=cv_dir))
+            self.assertIn("dua ribu dua puluh empat, Budi", cv_cuts[0].supervisions[0].text)
+            self.assertTrue(cv_cuts[0].supervisions[0].text.endswith("!"))
+
+            yodas_samples = [
+                {
+                    "id": "yodas_0",
+                    "dataset": "yodas_id000",
+                    "text": "halo dunia apa kabar",
+                    "duration": 2.0,
+                    "audio_array": wav,
+                    "sample_rate": sr,
+                },
+                {
+                    "id": "yodas_1",
+                    "dataset": "yodas_id000",
+                    "text": "Apa kabar, Jakarta?",
+                    "duration": 2.0,
+                    "audio_array": wav,
+                    "sample_rate": sr,
+                },
+            ]
+            yodas_stats = export_samples_to_lhotse_shar(
+                samples=yodas_samples,
+                output_dir=yodas_dir,
+                text_mode="pnc",
+                numbers_to_words=True,
+                pnc_restorer=restorer,
+                pnc_mode="if_missing",
+                pnc_cache=cache,
+                pnc_batch_size=2,
+                shard_size=4,
+                log_every=0,
+            )
+            cache.close()
+            self.assertEqual(yodas_stats["kept_cuts"], 2)
+            y_cuts = {c.id: c.supervisions[0].text for c in load_lhotse_cuts(shar_dir=yodas_dir)}
+            self.assertEqual(y_cuts["yodas_0"], "Halo dunia apa kabar.")
+            self.assertEqual(y_cuts["yodas_1"], "Apa kabar, Jakarta?")
+
+            # 3. Train shared P&C BPE tokenizer across all 3 separate Shar directories
+            multi_shar = f"{gs2_dir},{cv_dir},{yodas_dir}"
+            tok_path = train_tokenizer_from_lhotse(
+                output_prefix=os.path.join(tmpdir, "spm_pnc"),
+                vocab_size=64,
+                shar_dir=multi_shar,
+                text_mode="pnc",
+                numbers_to_words=True,
+            )
+            tok = IndonesianBPETokenizer(tok_path)
+            encoded = tok.encode(normalize_text_for_mode("Selamat pagi, Jakarta 2024!", text_mode="pnc"))
+            self.assertGreater(len(encoded), 0)
+            decoded = tok.decode(encoded)
+            self.assertIn("Selamat", decoded)
+            self.assertIn(",", decoded)
+            self.assertIn("dua ribu dua puluh empat", decoded)
+
+            # 4. Temperature-balanced muxed CutSet & Stage 1 P&C training
+            muxed = load_lhotse_cuts(
+                shar_dir=multi_shar,
+                shuffle_shards=True,
+                balance_alpha=0.5,
+                balance_corpora=True,
+                seed=7,
+            )
+            mux_ids = [c.id for c in muxed]
+            self.assertGreater(sum(1 for cid in mux_ids if cid.startswith("cv_")), 2)
+
+            s1_ckpt = train_stage1(
+                model_cfg=TurboCTCConfig(
+                    hidden_dim=32,
+                    num_layers=4,
+                    num_heads=2,
+                    head_dim=16,
+                    intermediate_layer_idx=1,
+                    vocab_size=64,
+                    attention_block_size=16,
+                ),
+                train_cfg=BaseTrainConfig(
+                    lhotse_shar_dir=multi_shar,
+                    val_lhotse_shar_dir=cv_dir,
+                    tokenizer_path=tok_path,
+                    text_mode="pnc",
+                    numbers_to_words=True,
+                    balance_alpha=0.5,
+                    output_dir=os.path.join(tmpdir, "s1_pnc"),
+                    total_steps=2,
+                    warmup_steps=1,
+                    max_batch_duration_sec=12.0,
+                    lhotse_num_buckets=2,
+                    log_every_steps=1,
+                    eval_every_steps=2,
+                    save_every_steps=2,
+                    use_amp=False,
+                    device="cpu",
+                ),
+            )
+            self.assertTrue(os.path.exists(s1_ckpt))
+
+    def _make_mock_hf_module(self, remote_root: str):
+        class _FakeHfApi:
+            def dataset_info(self, repo_id: str, revision: str = "main"):
+                return SimpleNamespace(private=False, gated=False)
+
+            def list_repo_files(self, repo_id: str, repo_type: str = "dataset", revision: str = "main"):
+                files = []
+                for dirpath, _, filenames in os.walk(remote_root):
+                    for fn in filenames:
+                        full = os.path.join(dirpath, fn)
+                        files.append(os.path.relpath(full, remote_root).replace(os.sep, "/"))
+                return sorted(files)
+
+        def _fake_download(repo_id: str, filename: str, repo_type: str = "dataset", revision: str = "main"):
+            target = os.path.join(remote_root, filename)
+            if not os.path.exists(target):
+                raise FileNotFoundError(target)
+            return target
+
+        def _fake_url(repo_id: str, filename: str, repo_type: str = "dataset", revision: str = "main"):
+            return os.path.join(remote_root, filename)
+
+        return SimpleNamespace(
+            HfApi=_FakeHfApi,
+            hf_hub_download=_fake_download,
+            hf_hub_url=_fake_url,
+            get_token=lambda: None,
+        )
+
+    def test_shar_streaming_hf_upload_cleanup_and_remote_loading(self):
+        sr = 16000
+        t = np.linspace(0, 0.7, int(sr * 0.7), dtype=np.float32)
+        wav = 0.2 * np.sin(2 * np.pi * 440.0 * t)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            remote_root = os.path.join(tmpdir, "remote_hf_repo")
+            os.makedirs(remote_root, exist_ok=True)
+
+            def _mirror_upload(local_path: str, path_in_repo: str) -> None:
+                dest = os.path.join(remote_root, path_in_repo)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copy2(local_path, dest)
+
+            # 1. Full cleanup (delete_after_upload=True, keep_cuts_local=False) with shard_size=2 < pnc_batch_size=3
+            gs2_part1_dir = os.path.join(tmpdir, "local_gs2_p1")
+            uploader1 = HFShardUploader(
+                repo_id="user/indo-asr-shar",
+                base_dir=gs2_part1_dir,
+                delete_after_upload=True,
+                max_pending=1,
+                path_prefix="gs2",
+                upload_fn=_mirror_upload,
+            )
+            gs2_samples_1 = [
+                {"id": f"gs2_a_{i}", "text": f"Selamat pagi ke {i + 1}.", "audio_array": wav, "sample_rate": sr}
+                for i in range(3)
+            ]
+            stats1 = export_samples_to_lhotse_shar(
+                samples=gs2_samples_1,
+                output_dir=gs2_part1_dir,
+                shard_size=2,
+                pnc_batch_size=3,
+                text_mode="pnc",
+                numbers_to_words=True,
+                uploader=uploader1,
+                keep_cuts_local=False,
+                log_every=0,
+            )
+            self.assertEqual(stats1["kept_cuts"], 3)
+            self.assertEqual(stats1["num_shards"], 2)
+            # Local output_dir is completely clean after streaming HF upload + deletion
+            local_files_1 = sorted(os.listdir(gs2_part1_dir))
+            self.assertEqual(local_files_1, [])
+            self.assertTrue(os.path.isfile(os.path.join(remote_root, "gs2", "cuts.000000.jsonl.gz")))
+            self.assertTrue(os.path.isfile(os.path.join(remote_root, "gs2", "recording.000001.tar")))
+            self.assertTrue(os.path.isfile(os.path.join(remote_root, "gs2", "shar_index.json")))
+
+            # 2. Second chunk with shard_offset=5 into same `gs2` subpath + dangling incomplete tar
+            gs2_part2_dir = os.path.join(tmpdir, "local_gs2_p2")
+            uploader2 = HFShardUploader(
+                repo_id="user/indo-asr-shar",
+                base_dir=gs2_part2_dir,
+                delete_after_upload=True,
+                max_pending=1,
+                path_prefix="gs2",
+                upload_fn=_mirror_upload,
+            )
+            gs2_samples_2 = [
+                {"id": f"gs2_b_{i}", "text": f"Apa kabar nomor {i + 10}?", "audio_array": wav, "sample_rate": sr}
+                for i in range(2)
+            ]
+            stats2 = export_samples_to_lhotse_shar(
+                samples=gs2_samples_2,
+                output_dir=gs2_part2_dir,
+                shard_size=2,
+                pnc_batch_size=2,
+                text_mode="pnc",
+                numbers_to_words=True,
+                uploader=uploader2,
+                shard_offset=5,
+                log_every=0,
+            )
+            self.assertEqual(stats2["kept_cuts"], 2)
+            self.assertTrue(os.path.isfile(os.path.join(remote_root, "gs2", "cuts.000005.jsonl.gz")))
+            self.assertTrue(os.path.isfile(os.path.join(remote_root, "gs2", "shar_index.000005.json")))
+            # Simulate an interrupted upload leaving an orphan tar without cuts
+            with open(os.path.join(remote_root, "gs2", "recording.000099.tar"), "wb") as orphan_fh:
+                orphan_fh.write(b"orphan")
+
+            # 3. Second corpus `cv` with keep_cuts_local=True
+            cv_local_dir = os.path.join(tmpdir, "local_cv")
+            uploader_cv = HFShardUploader(
+                repo_id="user/indo-asr-shar",
+                base_dir=cv_local_dir,
+                delete_after_upload=True,
+                max_pending=1,
+                path_prefix="cv",
+                upload_fn=_mirror_upload,
+            )
+            cv_samples = [
+                {"id": "cv_0", "text": "Tahun 2025 sangat cerah!", "audio_array": wav, "sample_rate": sr}
+            ]
+            export_samples_to_lhotse_shar(
+                samples=cv_samples,
+                output_dir=cv_local_dir,
+                shard_size=2,
+                pnc_batch_size=2,
+                text_mode="pnc",
+                numbers_to_words=True,
+                uploader=uploader_cv,
+                keep_cuts_local=True,
+                log_every=0,
+            )
+            self.assertFalse(os.path.exists(os.path.join(cv_local_dir, "recording.000000.tar")))
+            self.assertTrue(os.path.exists(os.path.join(cv_local_dir, "cuts.000000.jsonl.gz")))
+
+            # 4. Verify hf:// remote streaming + index merging + multi-corpus mux + text iteration
+            fake_hf = self._make_mock_hf_module(remote_root)
+            with mock.patch.dict("sys.modules", {"huggingface_hub": fake_hf}):
+                gs2_count, gs2_sec = inspect_shar_stats("hf://user/indo-asr-shar/gs2")
+                self.assertEqual(gs2_count, 5)
+                self.assertAlmostEqual(gs2_sec, 5 * 0.7, places=1)
+
+                remote_spec = "hf://user/indo-asr-shar/gs2,hf://user/indo-asr-shar/cv"
+                texts = list(iter_lhotse_texts(shar_dir=remote_spec, text_mode="pnc", numbers_to_words=True))
+                self.assertEqual(len(texts), 6)
+                self.assertTrue(any("dua ribu dua puluh lima" in txt for _, txt in texts))
+
+                muxed = load_lhotse_cuts(
+                    shar_dir=remote_spec,
+                    shuffle_shards=True,
+                    balance_alpha=0.5,
+                    balance_corpora=True,
+                    seed=17,
+                )
+                mux_cuts = list(muxed)
+                self.assertGreater(sum(1 for c in mux_cuts if c.id == "cv_0"), 1)
+                self.assertTrue(any(c.id == "gs2_b_1" for c in mux_cuts))
+                # Verify real audio can be decoded straight from the remote recording tar
+                loaded_audio = mux_cuts[0].load_audio()
+                self.assertEqual(loaded_audio.shape[0], 1)
+                self.assertGreater(loaded_audio.shape[1], 8000)
+
+    def test_convert_tar_shards_to_lhotse_shar_with_max_hours_and_uploader(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tar_path = os.path.join(tmpdir, "src_000000.tar")
+            sr = 16000
+            samples = np.zeros(int(sr * 1.0), dtype=np.float32)
+            with tarfile.open(tar_path, "w") as tf:
+                for i in range(4):
+                    buf = io.BytesIO()
+                    sf.write(buf, samples, sr, format="FLAC")
+                    audio_bytes = buf.getvalue()
+                    info_a = tarfile.TarInfo(name=f"utt_{i}.flac")
+                    info_a.size = len(audio_bytes)
+                    tf.addfile(info_a, io.BytesIO(audio_bytes))
+
+                    meta_bytes = json.dumps({"id": f"utt_{i}", "text": f"halo {i}", "duration": 1.0}).encode("utf-8")
+                    info_m = tarfile.TarInfo(name=f"utt_{i}.json")
+                    info_m.size = len(meta_bytes)
+                    tf.addfile(info_m, io.BytesIO(meta_bytes))
+
+            remote_root = os.path.join(tmpdir, "hf_remote")
+            out_dir = os.path.join(tmpdir, "shar_out")
+            os.makedirs(remote_root, exist_ok=True)
+
+            def _mirror_upload(local_path: str, path_in_repo: str) -> None:
+                dest = os.path.join(remote_root, path_in_repo)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copy2(local_path, dest)
+
+            uploader = HFShardUploader(
+                repo_id="user/tar2shar",
+                base_dir=out_dir,
+                delete_after_upload=True,
+                path_prefix="gs2",
+                upload_fn=_mirror_upload,
+            )
+            stats = convert_tar_shards_to_lhotse_shar(
+                shard_urls=tar_path,
+                output_dir=out_dir,
+                shard_size=1,
+                max_hours=2.0 / 3600.0,
+                uploader=uploader,
+            )
+            self.assertEqual(stats["kept_cuts"], 2)
+            self.assertEqual(stats["num_shards"], 2)
+            self.assertTrue(os.path.isfile(os.path.join(remote_root, "gs2", "shar_index.json")))
+            self.assertTrue(os.path.isfile(os.path.join(remote_root, "gs2", "cuts.000001.jsonl.gz")))
+
+
+if __name__ == "__main__":
+    unittest.main()

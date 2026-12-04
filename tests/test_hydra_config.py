@@ -1,0 +1,243 @@
+"""Unit tests for Hydra structured configs, YAML composition, and CLI dispatch."""
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import numpy as np
+import soundfile as sf
+
+from turboctc.config import (
+    BaseTrainConfig,
+    DistillTrainConfig,
+    RobustTrainConfig,
+    TurboCTCConfig,
+)
+from turboctc.distillation import stage2_distill
+from turboctc.hydra_config import compose_hydra_config, is_hydra_argv, to_dataclass
+from turboctc.train import run_from_hydra_config
+from turboctc.training import stage1_base
+
+
+class TestHydraConfig(unittest.TestCase):
+    def test_compose_stage1_stage2_stage3_and_preserve_tuples(self):
+        cfg1 = compose_hydra_config(
+            "stage1",
+            [
+                "model=indonesian_bpe1024",
+                "train=indonesian_mini",
+                "data@train=lhotse_shar",
+                "train.max_batch_duration_sec=180.0",
+            ],
+        )
+        m1 = to_dataclass(cfg1.model, TurboCTCConfig)
+        t1 = to_dataclass(cfg1.train, BaseTrainConfig)
+        self.assertEqual(m1.vocab_size, 1024)
+        self.assertEqual(m1.num_layers, 10)
+        self.assertIsInstance(m1.subsampling_layers, tuple)
+        self.assertEqual(m1.subsampling_layers, (0, 1))
+        self.assertEqual(t1.mode, "mini")
+        self.assertEqual(t1.lhotse_shar_dir, "data/lhotse_gs2/shar_150h")
+        self.assertEqual(t1.max_batch_duration_sec, 180.0)
+        self.assertIsInstance(t1.adamw_betas, tuple)
+
+        cfg_bpe512 = compose_hydra_config("stage1", ["model=indonesian_bpe512"])
+        self.assertEqual(to_dataclass(cfg_bpe512.model, TurboCTCConfig).vocab_size, 512)
+
+        cfg_causal = compose_hydra_config(
+            "stage1",
+            [
+                "model=indonesian_bpe1024",
+                "model.causal=true",
+                "model.causal_chunk_size=6",
+                "model.causal_left_context_chunks=4",
+            ],
+        )
+        m_causal = to_dataclass(cfg_causal.model, TurboCTCConfig)
+        self.assertTrue(m_causal.causal)
+        self.assertEqual(m_causal.causal_chunk_size, 6)
+        self.assertEqual(m_causal.causal_left_context_chunks, 4)
+        self.assertEqual(m_causal.causal_input_chunk_size, 24)
+
+        # Verify causal YAML presets & root entrypoints
+        s1_causal = compose_hydra_config("stage1_causal")
+        m_s1_causal = to_dataclass(s1_causal.model, TurboCTCConfig)
+        self.assertTrue(m_s1_causal.causal)
+        self.assertEqual(m_s1_causal.num_layers, 16)
+        self.assertEqual(m_s1_causal.causal_chunk_size, 8)
+
+        s2_causal = compose_hydra_config("stage2_causal")
+        m_s2_causal = to_dataclass(s2_causal.model, TurboCTCConfig)
+        self.assertTrue(m_s2_causal.causal)
+        self.assertEqual(m_s2_causal.num_layers, 10)
+        self.assertEqual(m_s2_causal.vocab_size, 2048)
+
+        s3_causal = compose_hydra_config("stage3_causal")
+        m_s3_causal = to_dataclass(s3_causal.model, TurboCTCConfig)
+        self.assertTrue(m_s3_causal.causal)
+        self.assertEqual(m_s3_causal.num_layers, 10)
+
+        for preset, expected_vocab in (
+            ("indonesian_bpe512_causal", 512),
+            ("indonesian_bpe1024_causal", 1024),
+            ("indonesian_bpe2048_causal", 2048),
+        ):
+            c = compose_hydra_config("stage1", [f"model={preset}"])
+            m = to_dataclass(c.model, TurboCTCConfig)
+            self.assertTrue(m.causal)
+            self.assertEqual(m.vocab_size, expected_vocab)
+            self.assertEqual(m.causal_chunk_size, 8)
+
+        cfg2 = compose_hydra_config(
+            "stage2",
+            ["distill=indonesian_colab_t4", "data@distill=lhotse_cuts"],
+        )
+        d2 = to_dataclass(cfg2.distill, DistillTrainConfig)
+        self.assertEqual(d2.teacher_vocab_size, 100_352)
+        self.assertEqual(d2.lhotse_cuts_path, "data/lhotse_gs2/proxy_150h_cuts.jsonl.gz")
+        self.assertEqual(d2.max_batch_duration_sec, 180.0)
+
+        cfg3 = compose_hydra_config("stage3", ["data@robust=lhotse_cuts"])
+        r3 = to_dataclass(cfg3.robust, RobustTrainConfig)
+        self.assertEqual(r3.lhotse_cuts_path, "data/lhotse_gs2/proxy_150h_cuts.jsonl.gz")
+        self.assertIsInstance(r3.speed_factors, tuple)
+        self.assertEqual(r3.speed_factors, (0.8, 0.9, 1.0, 1.1, 1.2))
+
+    def test_run_stage1_and_lhotse_prep_via_hydra_config(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = compose_hydra_config(
+                "stage1",
+                [
+                    "model=indonesian_bpe512",
+                    "model.hidden_dim=32",
+                    "model.num_layers=4",
+                    "model.num_heads=2",
+                    "model.head_dim=16",
+                    "model.intermediate_layer_idx=1",
+                    "model.attention_block_size=16",
+                    "train.smoke_test=true",
+                    "train.total_steps=2",
+                    "train.use_amp=false",
+                    "train.device=cpu",
+                    f"train.output_dir={os.path.join(tmpdir, 's1_hydra')}",
+                ],
+            )
+            ckpt = run_from_hydra_config(cfg)
+            self.assertTrue(os.path.exists(ckpt))
+
+            # Also verify lhotse_prep stage with Hydra
+            from lhotse import CutSet, MonoCut, Recording, SupervisionSegment
+
+            wav_path = os.path.join(tmpdir, "utt.wav")
+            sf.write(wav_path, np.zeros(16000 * 3, dtype=np.float32), 16000)
+            rec = Recording.from_file(wav_path, recording_id="utt_0")
+            sup = SupervisionSegment(
+                id="utt_0",
+                recording_id="utt_0",
+                start=0.0,
+                duration=3.0,
+                text="selamat pagi indonesia raya",
+            )
+            cuts_path = os.path.join(tmpdir, "cuts.jsonl.gz")
+            CutSet.from_cuts([MonoCut(id="utt_0", start=0.0, duration=3.0, channel=0, recording=rec, supervisions=[sup])]).to_file(cuts_path)
+
+            sub_out = os.path.join(tmpdir, "proxy.jsonl.gz")
+            prep_cfg = compose_hydra_config(
+                "lhotse_prep",
+                [
+                    "lhotse.action=subset",
+                    f"lhotse.cuts_path={cuts_path}",
+                    f"lhotse.output_manifest={sub_out}",
+                    "lhotse.min_duration_sec=2.0",
+                    "lhotse.max_duration_sec=15.0",
+                    "lhotse.max_hours=1.0",
+                ],
+            )
+            run_from_hydra_config(prep_cfg)
+            self.assertTrue(os.path.exists(sub_out))
+
+    def test_is_hydra_argv_and_module_dispatch(self):
+        self.assertTrue(is_hydra_argv(["model=indonesian_41m", "train.total_steps=5"]))
+        self.assertTrue(is_hydra_argv(["--config-name", "stage1"]))
+        self.assertFalse(is_hydra_argv(["--preset", "indonesian_full", "--save_every_steps", "200"]))
+
+        captured = {}
+
+        def _fake_train_stage1(model_cfg, train_cfg):
+            captured["model_cfg"] = model_cfg
+            captured["train_cfg"] = train_cfg
+            return "ok_s1.pt"
+
+        with mock.patch.object(stage1_base, "train_stage1", side_effect=_fake_train_stage1):
+            with mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "stage1_base.py",
+                    "model=indonesian_bpe2048",
+                    "train=indonesian_mini",
+                    "train.max_batch_duration_sec=180.0",
+                    "hydra/job_logging=disabled",
+                    "hydra/hydra_logging=disabled",
+                    "hydra.output_subdir=null",
+                ],
+            ):
+                stage1_base.main()
+        self.assertEqual(captured["model_cfg"].vocab_size, 2048)
+        self.assertEqual(captured["train_cfg"].max_batch_duration_sec, 180.0)
+
+        captured2 = {}
+
+        def _fake_train_stage2(model_cfg, distill_cfg, base_cfg):
+            captured2["distill_cfg"] = distill_cfg
+            return "ok_s2.pt"
+
+        with mock.patch.object(stage2_distill, "train_stage2", side_effect=_fake_train_stage2):
+            with mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "stage2_distill.py",
+                    "distill=indonesian_colab_t4",
+                    "distill.max_batch_duration_sec=180.0",
+                    "hydra/job_logging=disabled",
+                    "hydra/hydra_logging=disabled",
+                    "hydra.output_subdir=null",
+                ],
+            ):
+                stage2_distill.main()
+        self.assertEqual(captured2["distill_cfg"].teacher_vocab_size, 100_352)
+        self.assertEqual(captured2["distill_cfg"].max_batch_duration_sec, 180.0)
+
+    def test_hydra_cli_cfg_print(self):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "turboctc.train",
+                "--config-name",
+                "stage1",
+                "model=indonesian_bpe1024",
+                "data@train=lhotse_shar",
+                "--cfg",
+                "job",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("vocab_size: 1024", proc.stdout)
+        self.assertIn("lhotse_shar_dir: data/lhotse_gs2/shar_150h", proc.stdout)
+
+        cfg_pnc = compose_hydra_config("stage1", ["model=indonesian_41m", "data@train=lhotse_shar_pnc"])
+        t_pnc = to_dataclass(cfg_pnc.train, BaseTrainConfig)
+        self.assertEqual(t_pnc.text_mode, "pnc")
+        self.assertTrue(t_pnc.numbers_to_words)
+        self.assertEqual(t_pnc.lhotse_shar_dir, "data/shar_pnc/gs2,data/shar_pnc/cv,data/shar_pnc/yodas")
+
+
+if __name__ == "__main__":
+    unittest.main()

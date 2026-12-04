@@ -1,0 +1,6 @@
+lhotse_cuts_path: data/lhotse_gs2/proxy_150h_cuts.jsonl.gz
+max_batch_duration_sec: 180.0
+min_duration_sec: 2.0
+max_duration_sec: 15.0
+lhotse_num_buckets: 10
+lhotse_buffer_size: 20000

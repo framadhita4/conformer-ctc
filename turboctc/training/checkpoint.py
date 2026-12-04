@@ -1,0 +1,78 @@
+"""Atomic checkpoint serialization utilities (Lightning Fabric + fallback)."""
+
+import os
+from typing import Any, Dict, Optional
+
+import lightning.fabric as lf
+import torch
+
+from turboctc.config import BaseTrainConfig, TurboCTCConfig
+from turboctc.training.runtime import unwrap_module
+
+
+def atomic_torch_save(payload: Dict[str, Any], path: str) -> None:
+    """Write checkpoint atomically via `<path>.tmp` -> `os.replace`."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp"
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def save_checkpoint(
+    path: str,
+    model: Any,
+    model_cfg: TurboCTCConfig,
+    train_cfg: BaseTrainConfig,
+    optimizer: Optional[Any] = None,
+    scheduler: Optional[Any] = None,
+    scaler: Optional[Any] = None,
+    global_step: int = 0,
+    best_val_wer: float = float("inf"),
+    epoch: int = 0,
+    sampler: Optional[Any] = None,
+    fabric: Optional[lf.Fabric] = None,
+) -> None:
+    """Save a Stage 1 training/resume checkpoint atomically via Fabric (or fallback)."""
+    if fabric is not None:
+        state: Dict[str, Any] = {
+            "model_state_dict": model,
+            "model_config": model_cfg,
+            "train_config": train_cfg,
+            "global_step": global_step,
+            "best_val_wer": best_val_wer,
+            "epoch": epoch,
+        }
+        if optimizer is not None:
+            state["optimizer_state_dict"] = optimizer
+        if scheduler is not None:
+            state["scheduler_state_dict"] = scheduler
+        precision_plugin = fabric.strategy.precision
+        if hasattr(precision_plugin, "state_dict") and precision_plugin.state_dict():
+            state["precision_state_dict"] = precision_plugin
+        if sampler is not None and hasattr(sampler, "state_dict") and hasattr(sampler, "load_state_dict"):
+            if getattr(sampler, "constraint", None) is None:
+                state["sampler_state_dict"] = sampler
+        fabric.save(path, state)
+        return
+
+    raw_model = unwrap_module(model)
+    payload: Dict[str, Any] = {
+        "model_state_dict": raw_model.state_dict(),
+        "model_config": model_cfg,
+        "train_config": train_cfg,
+        "global_step": global_step,
+        "best_val_wer": best_val_wer,
+        "epoch": epoch,
+    }
+    if optimizer is not None:
+        payload["optimizer_state_dict"] = optimizer.state_dict()
+    if scheduler is not None:
+        payload["scheduler_state_dict"] = scheduler.state_dict()
+    if scaler is not None:
+        payload["scaler_state_dict"] = scaler.state_dict()
+    if sampler is not None and hasattr(sampler, "state_dict") and hasattr(sampler, "load_state_dict"):
+        if getattr(sampler, "constraint", None) is None:
+            payload["sampler_state_dict"] = sampler.state_dict()
+    atomic_torch_save(payload, path)

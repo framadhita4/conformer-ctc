@@ -1,0 +1,14 @@
+defaults:
+  - /stage1_schema
+  - model: default
+  - train: default
+  - data@train: default
+  - _self_
+
+stage: stage1
+
+hydra:
+  job:
+    chdir: false
+  run:
+    dir: ${train.output_dir}/.hydra_runs/${now:%Y-%m-%d_%H-%M-%S}

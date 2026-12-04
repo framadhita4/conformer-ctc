@@ -27,7 +27,12 @@ class TurboCTCConfig:
     conv_expansion_factor: int = 2
     attention_block_size: int = 128
     subsampling_layers: Tuple[int, ...] = (0, 1)  # First two Conformer blocks (stride=2 -> 12.5 Hz)
-    causal: bool = True  # Strictly causal (zero lookahead) for streaming & offline inference
+
+    # Chunk-wise hybrid causal streaming (causal depthwise conv + chunk-wise causal attention)
+    causal: bool = False
+    causal_chunk_size: int = 8  # Post-subsampling chunk size in frames (8 @ 12.5 Hz = 640 ms)
+    causal_left_context_chunks: Optional[int] = None  # None = attend to all cached past chunks
+    causal_max_rel_pos: Optional[int] = None
 
     # Self-conditioning & CTC head (Section 2)
     intermediate_layer_idx: int = 7  # 0-indexed 8th layer (middle layer)
@@ -41,12 +46,30 @@ class TurboCTCConfig:
     ffn_hidden_dropout: float = 0.1
     output_dropout: float = 0.25
 
+    def __post_init__(self) -> None:
+        if self.causal_chunk_size < 1:
+            raise ValueError(f"causal_chunk_size must be >= 1, got {self.causal_chunk_size}")
+        if self.causal_left_context_chunks is not None and self.causal_left_context_chunks < 0:
+            raise ValueError(
+                f"causal_left_context_chunks must be >= 0 or None, got {self.causal_left_context_chunks}"
+            )
+
+    @property
+    def subsampling_factor(self) -> int:
+        return 2 ** len(self.subsampling_layers)
+
+    @property
+    def causal_input_chunk_size(self) -> int:
+        return self.causal_chunk_size * self.subsampling_factor
+
     @classmethod
-    def indonesian_80m(
+    def indonesian_41m(
         cls,
         vocab_size: int = 2048,
         dropout: float = 0.1,
-        causal: bool = True,
+        causal: bool = False,
+        causal_chunk_size: int = 8,
+        causal_left_context_chunks: Optional[int] = None,
     ) -> "TurboCTCConfig":
         """~41.7M param monolingual Indonesian Conformer-CTC config (10L, D=512, 8x64, ff_mult=2)."""
         return cls(
@@ -60,6 +83,8 @@ class TurboCTCConfig:
             attention_block_size=128,
             subsampling_layers=(0, 1),
             causal=causal,
+            causal_chunk_size=causal_chunk_size,
+            causal_left_context_chunks=causal_left_context_chunks,
             intermediate_layer_idx=4,
             vocab_size=vocab_size,
             blank_id=0,
@@ -80,12 +105,19 @@ class BaseTrainConfig:
     val_manifest_path: Optional[str] = None
     shard_urls: Optional[str] = None
     val_shard_urls: Optional[str] = None
+    lhotse_cuts_path: Optional[str] = None
+    lhotse_recordings_path: Optional[str] = None
+    lhotse_supervisions_path: Optional[str] = None
+    lhotse_shar_dir: Optional[str] = None
+    val_lhotse_cuts_path: Optional[str] = None
+    val_lhotse_shar_dir: Optional[str] = None
     tokenizer_path: Optional[str] = None
     output_dir: str = "checkpoints/stage1"
     total_steps: Optional[int] = None
     use_amp: bool = True
-    amp_dtype: str = "auto"  # "auto" (bf16 on SM80+, fp16+GradScaler on T4/P100), "bf16", "fp16", "fp32"
+    amp_dtype: str = "fp16"  # "fp16" ("16-mixed"), "bf16" ("bf16-mixed"), "fp32" ("32-true"), or "auto"
     device: Optional[str] = None
+    strategy: str = "auto"  # Lightning Fabric strategy ("auto", "ddp", etc.)
     smoke_test: bool = False
     mode: str = "full"  # "overfit", "mini", "full", "cooldown"
     resume_from: Optional[str] = None  # None, "auto" (output_dir/last.pt), or explicit checkpoint path
@@ -103,6 +135,12 @@ class BaseTrainConfig:
     pin_memory: bool = True
     shuffle_buffer_size: int = 1000
     bucket_pool_size: int = 512
+    lhotse_num_buckets: int = 10
+    lhotse_buffer_size: int = 20000
+    lhotse_shuffle_shards: bool = True
+    lhotse_corpus_weights: Optional[str] = None
+    text_mode: str = "lowercase"  # "lowercase" or "pnc" (preserve punctuation & capitalization)
+    numbers_to_words: Optional[bool] = None  # None -> True for "pnc", False for "lowercase"
 
     # Gate 2: Single-batch overfit settings
     overfit_steps: int = 300
@@ -296,6 +334,12 @@ class DistillTrainConfig:
     val_manifest_path: Optional[str] = None
     shard_urls: Optional[str] = None
     val_shard_urls: Optional[str] = None
+    lhotse_cuts_path: Optional[str] = None
+    lhotse_recordings_path: Optional[str] = None
+    lhotse_supervisions_path: Optional[str] = None
+    lhotse_shar_dir: Optional[str] = None
+    val_lhotse_cuts_path: Optional[str] = None
+    val_lhotse_shar_dir: Optional[str] = None
     tokenizer_path: Optional[str] = None
     teacher_topk_path: Optional[str] = None
     teacher_head_path: Optional[str] = None
@@ -303,8 +347,9 @@ class DistillTrainConfig:
     output_dir: str = "checkpoints/stage2"
     steps_per_epoch: Optional[int] = None
     use_amp: bool = True
-    amp_dtype: str = "auto"  # "auto" (bf16 on SM80+, fp16+GradScaler on T4/P100), "bf16", "fp16", "fp32"
+    amp_dtype: str = "fp16"  # "fp16" ("16-mixed"), "bf16" ("bf16-mixed"), "fp32" ("32-true"), or "auto"
     device: Optional[str] = None
+    strategy: str = "auto"  # Lightning Fabric strategy ("auto", "ddp", etc.)
     smoke_test: bool = False
     resume_from: Optional[str] = None  # None, "auto" (output_dir/last.pt), or explicit checkpoint path
 
@@ -321,6 +366,12 @@ class DistillTrainConfig:
     pin_memory: bool = True
     shuffle_buffer_size: int = 1000
     bucket_pool_size: int = 512
+    lhotse_num_buckets: int = 10
+    lhotse_buffer_size: int = 20000
+    lhotse_shuffle_shards: bool = True
+    lhotse_corpus_weights: Optional[str] = None
+    text_mode: str = "lowercase"
+    numbers_to_words: Optional[bool] = None
 
     # Auxiliary AED Transformer decoder & teacher dimensions
     decoder_layers: int = 4
@@ -371,7 +422,7 @@ class DistillTrainConfig:
             teacher_hidden_size=3072,
             max_batch_duration_sec=120.0,
             grad_accum_steps=4,
-            amp_dtype="auto",
+            amp_dtype="fp16",
             resume_from="auto",
             num_workers=2,
             epochs=5,
@@ -394,10 +445,19 @@ class RobustTrainConfig:
     # Paths & execution
     stage2_ckpt: Optional[str] = None
     manifest_path: Optional[str] = None
+    lhotse_cuts_path: Optional[str] = None
+    lhotse_recordings_path: Optional[str] = None
+    lhotse_supervisions_path: Optional[str] = None
+    lhotse_shar_dir: Optional[str] = None
+    tokenizer_path: Optional[str] = None
+    noise_bank_path: Optional[str] = None
+    rir_bank_path: Optional[str] = None
     output_dir: str = "checkpoints/stage3"
     total_steps: Optional[int] = None
     use_amp: bool = True
+    amp_dtype: str = "auto"  # "fp16" ("16-mixed"), "bf16" ("bf16-mixed"), "fp32" ("32-true"), or "auto"
     device: Optional[str] = None
+    strategy: str = "auto"  # Lightning Fabric strategy ("auto", "ddp", etc.)
     smoke_test: bool = False
 
     epochs: int = 1
@@ -406,6 +466,17 @@ class RobustTrainConfig:
     plateau_fraction: float = 0.1  # "after a short initial plateau"
     balance_alpha: float = 0.9
     max_batch_duration_sec: float = 448.0
+    min_duration_sec: float = 0.5
+    max_duration_sec: float = 25.0
+    filter_ctc_invalid: bool = True
+    ctc_max_length_ratio: float = 0.75
+    num_workers: int = 0
+    lhotse_num_buckets: int = 10
+    lhotse_buffer_size: int = 20000
+    lhotse_shuffle_shards: bool = True
+    lhotse_corpus_weights: Optional[str] = None
+    text_mode: str = "lowercase"
+    numbers_to_words: Optional[bool] = None
 
     # Paired clean/distorted loss weight & parameter interpolation
     distorted_loss_weight: float = 0.5  # w = 0.5

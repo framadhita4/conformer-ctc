@@ -1,0 +1,12 @@
+lhotse_shar_dir: data/shar_pnc/gs2,data/shar_pnc/cv,data/shar_pnc/yodas
+max_batch_duration_sec: 180.0
+min_duration_sec: 0.5
+max_duration_sec: 25.0
+lhotse_num_buckets: 10
+lhotse_buffer_size: 20000
+lhotse_shuffle_shards: true
+balance_alpha: 0.8
+lhotse_corpus_weights: null
+text_mode: pnc
+numbers_to_words: true
+

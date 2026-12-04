@@ -1,0 +1,12 @@
+defaults:
+  - /lhotse_prep_schema
+  - lhotse: default_schema
+  - _self_
+
+stage: lhotse_prep
+
+hydra:
+  job:
+    chdir: false
+  run:
+    dir: ${lhotse.output_dir}/.hydra_runs/${now:%Y-%m-%d_%H-%M-%S}

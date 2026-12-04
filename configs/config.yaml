@@ -1,0 +1,3 @@
+defaults:
+  - stage1
+  - _self_

@@ -1,0 +1,4 @@
+manifest_path: data/gs2_id/train.jsonl
+max_batch_duration_sec: 150.0
+min_duration_sec: 0.5
+max_duration_sec: 25.0

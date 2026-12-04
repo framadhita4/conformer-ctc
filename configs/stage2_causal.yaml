@@ -1,0 +1,15 @@
+defaults:
+  - /stage2_schema
+  - model: indonesian_41m_causal
+  - distill: default
+  - base: indonesian_mini
+  - data@distill: default
+  - _self_
+
+stage: stage2
+
+hydra:
+  job:
+    chdir: false
+  run:
+    dir: ${distill.output_dir}/.hydra_runs/${now:%Y-%m-%d_%H-%M-%S}

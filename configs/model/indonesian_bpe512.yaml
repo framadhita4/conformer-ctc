@@ -1,0 +1,3 @@
+defaults:
+  - indonesian_bpe512_schema
+  - _self_

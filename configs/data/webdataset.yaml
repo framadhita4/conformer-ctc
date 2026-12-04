@@ -1,0 +1,4 @@
+shard_urls: data/gs2_id/train_shards/shard-*.tar
+max_batch_duration_sec: 150.0
+min_duration_sec: 0.5
+max_duration_sec: 25.0

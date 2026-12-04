@@ -1,0 +1,3 @@
+defaults:
+  - indonesian_cooldown_schema
+  - _self_

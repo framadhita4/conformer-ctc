@@ -1,0 +1,368 @@
+"""WebDataset tar shard streaming dataset and URL expansion utilities."""
+
+import contextlib
+import glob
+import http.client
+import json
+import lzma
+import os
+import random
+import tarfile
+import time
+import warnings
+import zlib
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+import torch
+from torch.utils.data import IterableDataset, get_worker_info
+
+from turboctc.augmentation.waveform import add_background_noise
+from turboctc.data.collate import collate_ctc_batch
+from turboctc.data.teacher_store import TeacherTopKStore
+from turboctc.preprocessing.audio import AUDIO_EXT_SET, load_audio_bytes_mono
+from turboctc.preprocessing.text import is_ctc_length_valid, normalize_text_for_mode
+
+_STREAM_READ_ERRORS = (
+    tarfile.TarError,
+    EOFError,
+    OSError,
+    http.client.HTTPException,
+    zlib.error,
+    lzma.LZMAError,
+)
+
+
+def resolve_shard_urls(shard_spec: str) -> List[str]:
+    """Expand a shard specification (glob, comma-separated list, or brace pattern) to paths/URLs."""
+    spec = shard_spec.strip()
+    if "," in spec:
+        paths: List[str] = []
+        for part in spec.split(","):
+            paths.extend(resolve_shard_urls(part))
+        return paths
+
+    if "{" in spec and ".." in spec and "}" in spec:
+        prefix, rest = spec.split("{", 1)
+        rng_str, suffix = rest.split("}", 1)
+        start_s, end_s = rng_str.split("..", 1)
+        width = len(start_s)
+        expanded = [f"{prefix}{i:0{width}d}{suffix}" for i in range(int(start_s), int(end_s) + 1)]
+        if "://" in spec:
+            return expanded
+        return [p for p in expanded if os.path.exists(p)]
+
+    if "://" in spec:
+        return [spec]
+    matched = sorted(glob.glob(spec))
+    if matched:
+        return matched
+    return [spec] if os.path.exists(spec) else []
+
+
+@contextlib.contextmanager
+def open_tar_stream(uri: str):
+    """Open a local or HTTP/HTTPS `.tar` stream safely as a context manager."""
+    if "://" in uri:
+        import urllib.request
+
+        resp = urllib.request.urlopen(uri, timeout=60)
+        try:
+            with tarfile.open(fileobj=resp, mode="r|*") as tf:
+                yield tf
+        finally:
+            resp.close()
+    else:
+        with tarfile.open(uri, mode="r|*") as tf:
+            yield tf
+
+
+def _flush_bucketed_batches(
+    pool: List[Tuple[float, Dict[str, object]]],
+    max_batch_duration_sec: float,
+    rng: random.Random,
+) -> Iterator[Dict[str, object]]:
+    pool.sort(key=lambda x: x[0])
+    batches: List[List[Dict[str, object]]] = []
+    cur: List[Dict[str, object]] = []
+    cur_max = 0.0
+    for dur, item in pool:
+        cand_max = max(cur_max, dur)
+        if cur and (len(cur) + 1) * cand_max > max_batch_duration_sec:
+            batches.append(cur)
+            cur = [item]
+            cur_max = dur
+        else:
+            cur.append(item)
+            cur_max = cand_max
+    if cur:
+        batches.append(cur)
+    rng.shuffle(batches)
+    for b in batches:
+        yield collate_ctc_batch(b)
+
+
+def _iter_shuffle_bucketed_batches(
+    sample_iter: Iterator[Tuple[float, Dict[str, object]]],
+    shuffle_buffer_size: int,
+    bucket_pool_size: int,
+    max_batch_duration_sec: float,
+    rng: random.Random,
+    return_raw_items: bool = False,
+) -> Iterator[Any]:
+    shuffle_buf: List[Tuple[float, Dict[str, object]]] = []
+    bucket_pool: List[Tuple[float, Dict[str, object]]] = []
+
+    for sample in sample_iter:
+        shuffle_buf.append(sample)
+        if len(shuffle_buf) < shuffle_buffer_size:
+            continue
+        pop_idx = rng.randrange(len(shuffle_buf))
+        chosen = shuffle_buf.pop(pop_idx)
+        if return_raw_items:
+            yield chosen[1]
+            continue
+        bucket_pool.append(chosen)
+        if len(bucket_pool) >= bucket_pool_size:
+            yield from _flush_bucketed_batches(bucket_pool, max_batch_duration_sec, rng)
+            bucket_pool.clear()
+
+    rng.shuffle(shuffle_buf)
+    if return_raw_items:
+        for _, item in shuffle_buf:
+            yield item
+    else:
+        bucket_pool.extend(shuffle_buf)
+        if bucket_pool:
+            yield from _flush_bucketed_batches(bucket_pool, max_batch_duration_sec, rng)
+
+
+class WebDatasetTarStreamDataset(IterableDataset):
+    """Stream WebDataset `.tar` shards into shuffle-buffered, duration-bucketed CTC batches."""
+
+    def __init__(
+        self,
+        shard_urls: str,
+        sample_rate: int = 16000,
+        max_batch_duration_sec: float = 150.0,
+        min_duration_sec: float = 0.5,
+        max_duration_sec: float = 25.0,
+        filter_ctc_invalid: bool = True,
+        frame_rate_hz: float = 12.5,
+        max_ctc_length_ratio: float = 0.75,
+        tokenizer: Optional[Any] = None,
+        shuffle_buffer_size: int = 1000,
+        bucket_pool_size: int = 512,
+        noise_prob: float = 0.0,
+        noise_snr_range: Tuple[float, float] = (-5.0, 20.0),
+        seed: int = 0,
+        rank: int = 0,
+        world_size: int = 1,
+        infinite: bool = False,
+        return_raw_items: bool = False,
+        teacher_store: Optional[TeacherTopKStore] = None,
+        require_teacher: bool = False,
+        text_mode: str = "lowercase",
+        numbers_to_words: Optional[bool] = None,
+    ) -> None:
+        self.shards = resolve_shard_urls(shard_urls)
+        if not self.shards:
+            raise FileNotFoundError(f"No tar shards matched: {shard_urls}")
+        self.sample_rate = sample_rate
+        self.max_batch_duration_sec = max_batch_duration_sec
+        self.min_duration_sec = min_duration_sec
+        self.max_duration_sec = max_duration_sec
+        self.filter_ctc_invalid = filter_ctc_invalid
+        self.frame_rate_hz = frame_rate_hz
+        self.max_ctc_length_ratio = max_ctc_length_ratio
+        self.tokenizer = tokenizer
+        self.shuffle_buffer_size = max(1, shuffle_buffer_size)
+        self.bucket_pool_size = max(1, bucket_pool_size)
+        self.noise_prob = noise_prob
+        self.noise_snr_range = noise_snr_range
+        self.seed = seed
+        self.rank = rank
+        self.world_size = max(1, world_size)
+        self.infinite = infinite
+        self.return_raw_items = return_raw_items
+        self.teacher_store = teacher_store
+        self.require_teacher = require_teacher
+        self.text_mode = text_mode
+        self.numbers_to_words = numbers_to_words
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
+
+    def state_dict(self) -> Dict[str, int]:
+        return {"epoch": self.epoch, "seed": self.seed}
+
+    def load_state_dict(self, state_dict: Dict[str, int]) -> None:
+        self.epoch = int(state_dict.get("epoch", 0))
+
+    def _iter_shard_samples(self, shard_list: List[str], rng: random.Random) -> Iterator[Tuple[float, Dict[str, object]]]:
+        yielded_total = 0
+        last_error: Optional[Exception] = None
+        last_failed_uri: Optional[str] = None
+
+        for shard_uri in shard_list:
+            is_remote = "://" in shard_uri
+            max_attempts = 3 if is_remote else 1
+
+            for attempt in range(max_attempts):
+                grouped: Dict[str, Dict[str, bytes]] = {}
+                yielded_in_shard = 0
+                try:
+                    with open_tar_stream(shard_uri) as tf:
+                        for member in tf:
+                            if not member.isfile():
+                                continue
+                            fobj = tf.extractfile(member)
+                            if fobj is None:
+                                continue
+                            data = fobj.read()
+                            stem, ext = os.path.splitext(member.name)
+                            ext = ext.lower()
+                            bucket = grouped.setdefault(stem, {})
+                            bucket[ext] = data
+
+                            audio_ext = next((e for e in AUDIO_EXT_SET if e in bucket), None)
+                            meta_ext = ".json" if ".json" in bucket else (".txt" if ".txt" in bucket else None)
+                            if audio_ext is not None and meta_ext is not None:
+                                sample_files = grouped.pop(stem)
+                                try:
+                                    parsed = self._parse_sample(
+                                        sample_files,
+                                        audio_ext,
+                                        meta_ext,
+                                        rng,
+                                        sample_id=os.path.basename(stem),
+                                    )
+                                except Exception as exc:
+                                    warnings.warn(
+                                        f"Skipping corrupt sample '{stem}' in shard '{shard_uri}': {exc}",
+                                        RuntimeWarning,
+                                        stacklevel=2,
+                                    )
+                                    continue
+                                if parsed is not None:
+                                    yielded_in_shard += 1
+                                    yielded_total += 1
+                                    yield parsed
+                    break
+                except _STREAM_READ_ERRORS as exc:
+                    last_error = exc
+                    last_failed_uri = shard_uri
+                    if is_remote and yielded_in_shard == 0 and attempt + 1 < max_attempts:
+                        time.sleep(min(2.0 ** attempt, 5.0))
+                        continue
+                    warnings.warn(
+                        f"Truncated or unreadable tar shard '{shard_uri}' "
+                        f"(yielded {yielded_in_shard} sample(s) before error: {exc}); skipping remainder.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    break
+
+        if yielded_total == 0 and last_error is not None:
+            raise RuntimeError(
+                f"Failed to read any valid samples from {len(shard_list)} shard(s); "
+                f"last error on '{last_failed_uri}': {last_error}"
+            ) from last_error
+
+    def _parse_sample(
+        self,
+        sample_files: Dict[str, bytes],
+        audio_ext: str,
+        meta_ext: str,
+        rng: random.Random,
+        sample_id: Optional[str] = None,
+    ) -> Optional[Tuple[float, Dict[str, object]]]:
+        if meta_ext == ".json":
+            meta = json.loads(sample_files[".json"].decode("utf-8"))
+        else:
+            meta = {"text": sample_files[".txt"].decode("utf-8")}
+
+        utt_id = str(meta.get("id") or sample_id or "")
+        teacher_data: Optional[Dict[str, torch.Tensor]] = None
+        if self.teacher_store is not None and utt_id:
+            teacher_data = self.teacher_store.get(utt_id)
+        if self.require_teacher and teacher_data is None:
+            if "teacher_token_ids" in meta and "teacher_topk_ids" in meta and "teacher_topk_probs" in meta:
+                teacher_data = {
+                    "teacher_tokens": torch.tensor(meta["teacher_token_ids"], dtype=torch.long),
+                    "teacher_topk_ids": torch.tensor(meta["teacher_topk_ids"], dtype=torch.long),
+                    "teacher_topk_probs": torch.tensor(meta["teacher_topk_probs"], dtype=torch.float32),
+                }
+            else:
+                return None
+
+        wav = load_audio_bytes_mono(sample_files[audio_ext], target_sr=self.sample_rate)
+        dur = float(meta.get("duration", wav.shape[0] / float(self.sample_rate)))
+        if dur < self.min_duration_sec or dur > self.max_duration_sec:
+            return None
+
+        text = meta.get("text")
+        if "token_ids" in meta and meta["token_ids"] is not None:
+            token_ids = [int(t) for t in meta["token_ids"]]
+        elif self.tokenizer is not None and text is not None:
+            norm = normalize_text_for_mode(
+                str(text), text_mode=self.text_mode, numbers_to_words=self.numbers_to_words
+            )
+            token_ids = self.tokenizer.encode(norm)
+            text = norm
+        else:
+            return None
+
+        if self.filter_ctc_invalid and not is_ctc_length_valid(
+            dur,
+            token_ids,
+            frame_rate_hz=self.frame_rate_hz,
+            max_length_ratio=self.max_ctc_length_ratio,
+        ):
+            return None
+
+        if self.noise_prob > 0.0 and rng.random() < self.noise_prob:
+            wav = add_background_noise(wav, snr_range=self.noise_snr_range)
+
+        item: Dict[str, object] = {
+            "waveform": wav,
+            "tokens": torch.tensor(token_ids, dtype=torch.long),
+        }
+        if text is not None:
+            item["text"] = str(text)
+        if teacher_data is not None:
+            item.update(teacher_data)
+        return dur, item
+
+    def __iter__(self) -> Iterator[Any]:
+        worker = get_worker_info()
+        worker_id = worker.id if worker is not None else 0
+        num_workers = worker.num_workers if worker is not None else 1
+
+        total_consumers = self.world_size * num_workers
+        consumer_idx = self.rank * num_workers + worker_id
+
+        epoch = self.epoch
+        while True:
+            rng = random.Random(self.seed + epoch * 10007 + consumer_idx)
+            shards = list(self.shards)
+            rng.shuffle(shards)
+            my_shards = shards[consumer_idx::total_consumers]
+            if not my_shards:
+                my_shards = shards[:1]
+
+            yielded_in_epoch = False
+            for batch in _iter_shuffle_bucketed_batches(
+                self._iter_shard_samples(my_shards, rng),
+                shuffle_buffer_size=self.shuffle_buffer_size,
+                bucket_pool_size=self.bucket_pool_size,
+                max_batch_duration_sec=self.max_batch_duration_sec,
+                rng=rng,
+                return_raw_items=self.return_raw_items,
+            ):
+                yielded_in_epoch = True
+                yield batch
+
+            if not self.infinite or not yielded_in_epoch:
+                break
+            epoch += 1

@@ -1,0 +1,3 @@
+defaults:
+  - indonesian_colab_t4_schema
+  - _self_
