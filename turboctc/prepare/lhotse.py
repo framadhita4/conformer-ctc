@@ -1,6 +1,7 @@
 """Lhotse data preparation: GigaSpeech 2 recipe, proxy subsets, Lhotse Shar, and BPE tokenizer training."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import itertools
 import json
@@ -737,12 +738,15 @@ def export_samples_to_lhotse_shar(
     uploader: Optional[HFShardUploader] = None,
     keep_cuts_local: bool = False,
     shard_offset: int = 0,
+    num_workers: int = 1,
+    resume: bool = False,
 ) -> Dict[str, Any]:
     """Stream speech samples, optionally restore P&C & expand numbers, and write Lhotse Shar shards."""
     lhotse, _ = _require_lhotse()
     from lhotse.shar import SharWriter
 
     os.makedirs(output_dir, exist_ok=True)
+    state_path = os.path.join(output_dir, "export_state.json")
     max_sec = max_hours * 3600.0 if max_hours is not None else float("inf")
     stats: Dict[str, Any] = {
         "output_dir": output_dir,
@@ -755,10 +759,63 @@ def export_samples_to_lhotse_shar(
         "dropped_audio": 0,
     }
     kept_sec = 0.0
+    resume_seen = 0
+    effective_shard_offset = int(shard_offset)
+
+    if resume and os.path.exists(state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as sf:
+                saved = json.load(sf)
+            resume_seen = int(saved.get("seen", 0))
+            stats["seen"] = resume_seen
+            stats["kept_cuts"] = int(saved.get("kept_cuts", 0))
+            kept_sec = float(saved.get("kept_sec", 0.0))
+            stats["dropped_duration"] = int(saved.get("dropped_duration", 0))
+            stats["dropped_empty_text"] = int(saved.get("dropped_empty_text", 0))
+            stats["dropped_ctc_length"] = int(saved.get("dropped_ctc_length", 0))
+            stats["dropped_audio"] = int(saved.get("dropped_audio", 0))
+            effective_shard_offset = max(effective_shard_offset, int(saved.get("next_shard_offset", 0)))
+            print(
+                f"[Lhotse Shar Export] Resuming from seen={resume_seen:,}, "
+                f"kept={stats['kept_cuts']:,} ({kept_sec/3600.0:.2f}h), "
+                f"shard_offset={effective_shard_offset}",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[Lhotse Shar Export] Warning: failed to load {state_path}: {exc}", flush=True)
+
+    def _save_state(next_offset: int) -> None:
+        tmp_path = f"{state_path}.tmp"
+        payload = {
+            "seen": stats["seen"],
+            "kept_cuts": stats["kept_cuts"],
+            "kept_sec": kept_sec,
+            "next_shard_offset": next_offset,
+            "dropped_duration": stats["dropped_duration"],
+            "dropped_empty_text": stats["dropped_empty_text"],
+            "dropped_ctc_length": stats["dropped_ctc_length"],
+            "dropped_audio": stats["dropped_audio"],
+        }
+        with open(tmp_path, "w", encoding="utf-8") as sf:
+            json.dump(payload, sf)
+        os.replace(tmp_path, state_path)
+
     batch_buf: List[Tuple[str, Dict[str, Any]]] = []
     stop_requested = False
 
-    def _flush_buffer(writer: SharWriter, tracker: Optional[_SharUploadTracker] = None) -> None:
+    def _encode_one(item: Tuple[str, Dict[str, Any], str]) -> Tuple[str, Dict[str, Any], str, Optional[bytes]]:
+        uid, smp, n_txt = item
+        try:
+            audio_bytes, _ = encode_sample_audio_to_bytes(smp, target_sr=16000)
+            return uid, smp, n_txt, audio_bytes
+        except Exception:
+            return uid, smp, n_txt, None
+
+    def _flush_buffer(
+        writer: SharWriter,
+        tracker: Optional[_SharUploadTracker] = None,
+        pool: Optional[ThreadPoolExecutor] = None,
+    ) -> None:
         nonlocal kept_sec, stop_requested
         if not batch_buf:
             return
@@ -771,15 +828,26 @@ def export_samples_to_lhotse_shar(
             numbers_to_words=numbers_to_words,
             cache_store=pnc_cache,
         )
+        valid_items: List[Tuple[str, Dict[str, Any], str]] = []
         for (utt_id, sample), norm_text in zip(batch_buf, norm_texts):
-            if stop_requested:
-                break
             if not norm_text:
                 stats["dropped_empty_text"] += 1
                 continue
+            valid_items.append((utt_id, sample, norm_text))
 
+        encoded_results = (
+            list(pool.map(_encode_one, valid_items))
+            if pool is not None and len(valid_items) > 1
+            else [_encode_one(it) for it in valid_items]
+        )
+
+        for utt_id, sample, norm_text, audio_bytes in encoded_results:
+            if stop_requested:
+                break
+            if audio_bytes is None:
+                stats["dropped_audio"] += 1
+                continue
             try:
-                audio_bytes, _ = encode_sample_audio_to_bytes(sample, target_sr=16000)
                 rec = lhotse.Recording.from_bytes(audio_bytes, recording_id=utt_id)
             except Exception:
                 stats["dropped_audio"] += 1
@@ -846,42 +914,53 @@ def export_samples_to_lhotse_shar(
         batch_buf.clear()
 
     eff_batch = max(1, int(pnc_batch_size))
-    with SharWriter(
-        output_dir=output_dir,
-        fields={"recording": audio_format},
-        shard_size=shard_size,
-        shard_offset=shard_offset,
-    ) as writer:
-        tracker = _SharUploadTracker(
-            writer=writer,
+    eff_workers = max(1, int(num_workers))
+    pool: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(max_workers=eff_workers) if eff_workers > 1 else None
+    try:
+        with SharWriter(
             output_dir=output_dir,
-            audio_format=audio_format,
-            uploader=uploader,
-            keep_cuts_local=keep_cuts_local,
-            shard_offset=shard_offset,
-        )
-        for idx, sample in enumerate(samples):
-            if stop_requested:
-                break
-            stats["seen"] += 1
-            dur = sample.get("duration")
-            if dur is not None and (float(dur) < min_duration_sec or float(dur) > max_duration_sec):
-                stats["dropped_duration"] += 1
-                continue
-            raw_txt = str(sample.get("text") or "").strip()
-            if not raw_txt:
-                stats["dropped_empty_text"] += 1
-                continue
+            fields={"recording": audio_format},
+            shard_size=shard_size,
+            shard_offset=effective_shard_offset,
+        ) as writer:
+            tracker = _SharUploadTracker(
+                writer=writer,
+                output_dir=output_dir,
+                audio_format=audio_format,
+                uploader=uploader,
+                keep_cuts_local=keep_cuts_local,
+                shard_offset=effective_shard_offset,
+            )
+            for idx, sample in enumerate(samples):
+                if idx < resume_seen:
+                    continue
+                if stop_requested:
+                    break
+                stats["seen"] += 1
+                dur = sample.get("duration")
+                if dur is not None and (float(dur) < min_duration_sec or float(dur) > max_duration_sec):
+                    stats["dropped_duration"] += 1
+                    continue
+                raw_txt = str(sample.get("text") or "").strip()
+                if not raw_txt:
+                    stats["dropped_empty_text"] += 1
+                    continue
 
-            utt_id = str(sample.get("id") or f"{default_dataset}_{idx:08d}").replace("/", "_")
-            batch_buf.append((utt_id, sample))
-            if len(batch_buf) >= eff_batch:
-                _flush_buffer(writer, tracker)
+                utt_id = str(sample.get("id") or f"{default_dataset}_{idx:08d}").replace("/", "_")
+                batch_buf.append((utt_id, sample))
+                if len(batch_buf) >= eff_batch:
+                    _flush_buffer(writer, tracker, pool)
+                    _save_state(effective_shard_offset + len(tracker.cut_names))
 
-        if not stop_requested:
-            _flush_buffer(writer, tracker)
+            if not stop_requested:
+                _flush_buffer(writer, tracker, pool)
+                _save_state(effective_shard_offset + len(tracker.cut_names))
 
-    final_info = tracker.finalize(kept_cuts=stats["kept_cuts"], kept_sec=kept_sec)
+        final_info = tracker.finalize(kept_cuts=stats["kept_cuts"], kept_sec=kept_sec)
+        _save_state(effective_shard_offset + len(tracker.cut_names))
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
     stats["kept_hours"] = round(kept_sec / 3600.0, 4)
     stats.update(final_info)
     return stats
@@ -1248,6 +1327,8 @@ def _parse_args() -> argparse.Namespace:
     p_exp.add_argument("--pnc_dtype", choices=["auto", "fp16", "bf16", "fp32"], default="auto")
     p_exp.add_argument("--tokenizer", type=str, default=None)
     p_exp.add_argument("--filter_ctc_invalid", action="store_true")
+    p_exp.add_argument("--num_workers", type=int, default=1, help="Parallel worker threads for audio decoding/encoding while sharing 1 PNC GPU model")
+    p_exp.add_argument("--resume", action="store_true", help="Resume export-hf-shar from export_state.json in output_dir")
     _add_hf_upload_args(p_exp)
 
     p_pnc = sub.add_parser("restore-pnc", help="Restore punctuation & capitalization in Lhotse CutSet or Shar metadata")
@@ -1345,6 +1426,8 @@ def run_lhotse_prep_from_config(cfg: LhotsePrepConfig) -> Dict[str, Any]:
                 uploader=uploader,
                 keep_cuts_local=cfg.keep_cuts_local,
                 shard_offset=cfg.shard_offset,
+                num_workers=cfg.num_jobs,
+                resume=cfg.resume,
             )
         cuts = load_lhotse_cuts(
             cuts_path=cfg.cuts_path,
@@ -1416,6 +1499,8 @@ def run_lhotse_prep_from_config(cfg: LhotsePrepConfig) -> Dict[str, Any]:
                 uploader=uploader,
                 keep_cuts_local=cfg.keep_cuts_local,
                 shard_offset=cfg.shard_offset,
+                num_workers=cfg.num_jobs,
+                resume=cfg.resume,
             )
         finally:
             if cache_store is not None:
@@ -1547,6 +1632,8 @@ def main() -> None:
                 uploader=uploader,
                 keep_cuts_local=args.keep_cuts_local,
                 shard_offset=args.shard_offset,
+                num_workers=args.num_workers,
+                resume=args.resume,
             )
             print(json.dumps(stats), flush=True)
         else:
@@ -1620,6 +1707,8 @@ def main() -> None:
                 uploader=uploader,
                 keep_cuts_local=args.keep_cuts_local,
                 shard_offset=args.shard_offset,
+                num_workers=args.num_workers,
+                resume=args.resume,
             )
         finally:
             if cache_store is not None:
