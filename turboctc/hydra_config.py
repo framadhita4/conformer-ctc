@@ -83,6 +83,8 @@ class LhotsePrepConfig:
     keep_cuts_local: bool = False
     max_pending_uploads: int = 2
     shard_offset: int = 0
+    num_gpu_workers: int = 1
+    shard_stride: int = 10000
     resume: bool = False
 
 

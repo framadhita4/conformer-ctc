@@ -7,8 +7,10 @@ import itertools
 import json
 import os
 import random
+import subprocess
 import sys
 import tempfile
+import threading
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from turboctc.data.lhotse import (
@@ -1328,6 +1330,8 @@ def _parse_args() -> argparse.Namespace:
     p_exp.add_argument("--tokenizer", type=str, default=None)
     p_exp.add_argument("--filter_ctc_invalid", action="store_true")
     p_exp.add_argument("--num_workers", type=int, default=1, help="Parallel worker threads for audio decoding/encoding while sharing 1 PNC GPU model")
+    p_exp.add_argument("--num_gpu_workers", type=int, default=1, help="Spawn N parallel export processes, each loading its own PNC GPU model on an independent --hf_slice K/N")
+    p_exp.add_argument("--shard_stride", type=int, default=10000, help="Shard offset stride between parallel --num_gpu_workers processes")
     p_exp.add_argument("--resume", action="store_true", help="Resume export-hf-shar from export_state.json in output_dir")
     _add_hf_upload_args(p_exp)
 
@@ -1368,6 +1372,252 @@ def _build_restorer_and_cache(
     )
     cache_store = PncCacheStore(pnc_cache_db) if pnc_cache_db else None
     return restorer, cache_store
+
+
+def _build_parallel_worker_cmd(
+    *,
+    worker_idx: int,
+    num_gpu_workers: int,
+    shard_stride: int,
+    source: str,
+    output_dir: str,
+    split: Optional[str],
+    yodas_config: str,
+    yodas_require_pnc: bool,
+    cv_source: str,
+    cv_dir: Optional[str],
+    cv_tsv: str,
+    cv_hf_repo: str,
+    cv_hf_config: str,
+    cv_min_up_votes: int,
+    cv_max_down_votes: int,
+    min_duration: float,
+    max_duration: float,
+    max_hours: Optional[float],
+    max_samples: Optional[int],
+    audio_format: str,
+    shard_size: Optional[int],
+    text_mode: str,
+    no_numbers_to_words: bool,
+    pnc_model: str,
+    pnc_mode: str,
+    pnc_cache_db: Optional[str],
+    pnc_batch_size: int,
+    pnc_device: Optional[str],
+    pnc_dtype: str,
+    tokenizer: Optional[str],
+    filter_ctc_invalid: bool,
+    num_workers: int,
+    resume: bool,
+    hf_repo: Optional[str],
+    hf_path_prefix: Optional[str],
+    no_delete_after_upload: bool,
+    keep_cuts_local: bool,
+    max_pending_uploads: int,
+    shard_offset: int,
+) -> List[str]:
+    """Build CLI command for a single `export-hf-shar` worker process."""
+    worker_out = os.path.join(output_dir, f"worker_{worker_idx}")
+    worker_offset = int(shard_offset) + worker_idx * int(shard_stride)
+    per_worker_threads = max(1, int(num_workers) // max(1, int(num_gpu_workers)))
+    cmd = [
+        sys.executable,
+        "-m",
+        "turboctc.prepare.lhotse",
+        "export-hf-shar",
+        "--source",
+        source,
+        "--output_dir",
+        worker_out,
+        "--hf_slice",
+        f"{worker_idx}/{num_gpu_workers}",
+        "--shard_offset",
+        str(worker_offset),
+        "--min_duration",
+        str(min_duration),
+        "--max_duration",
+        str(max_duration),
+        "--audio_format",
+        audio_format,
+        "--text_mode",
+        text_mode,
+        "--pnc_model",
+        pnc_model,
+        "--pnc_mode",
+        pnc_mode,
+        "--pnc_batch_size",
+        str(pnc_batch_size),
+        "--pnc_dtype",
+        pnc_dtype,
+        "--num_workers",
+        str(per_worker_threads),
+        "--num_gpu_workers",
+        "1",
+        "--max_pending_uploads",
+        str(max_pending_uploads),
+    ]
+    if split is not None:
+        cmd.extend(["--split", split])
+    if source == "yodas":
+        cmd.extend(["--yodas_config", yodas_config])
+        if yodas_require_pnc:
+            cmd.append("--yodas_require_pnc")
+    elif source == "cv":
+        cmd.extend(
+            [
+                "--cv_source",
+                cv_source,
+                "--cv_tsv",
+                cv_tsv,
+                "--cv_hf_repo",
+                cv_hf_repo,
+                "--cv_hf_config",
+                cv_hf_config,
+                "--cv_min_up_votes",
+                str(cv_min_up_votes),
+                "--cv_max_down_votes",
+                str(cv_max_down_votes),
+            ]
+        )
+        if cv_dir is not None:
+            cmd.extend(["--cv_dir", cv_dir])
+    if shard_size is not None:
+        cmd.extend(["--shard_size", str(shard_size)])
+    if max_hours is not None:
+        cmd.extend(["--max_hours", str(float(max_hours) / num_gpu_workers)])
+    if max_samples is not None:
+        base_n, rem = divmod(int(max_samples), num_gpu_workers)
+        w_samples = base_n + (1 if worker_idx < rem else 0)
+        cmd.extend(["--max_samples", str(w_samples)])
+    if no_numbers_to_words:
+        cmd.append("--no_numbers_to_words")
+    if pnc_cache_db is not None:
+        cmd.extend(["--pnc_cache_db", pnc_cache_db])
+    if pnc_device is not None:
+        cmd.extend(["--pnc_device", pnc_device])
+    if tokenizer is not None:
+        cmd.extend(["--tokenizer", tokenizer])
+    if filter_ctc_invalid:
+        cmd.append("--filter_ctc_invalid")
+    if resume:
+        cmd.append("--resume")
+    if hf_repo is not None:
+        cmd.extend(["--hf_repo", hf_repo])
+    if hf_path_prefix is not None:
+        cmd.extend(["--hf_path_prefix", hf_path_prefix])
+    if no_delete_after_upload:
+        cmd.append("--no_delete_after_upload")
+    if keep_cuts_local:
+        cmd.append("--keep_cuts_local")
+    return cmd
+
+
+def _run_parallel_export_hf_shar(
+    *,
+    num_gpu_workers: int,
+    shard_stride: int,
+    hf_slice: Optional[str],
+    output_dir: str,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """Spawn N parallel `export-hf-shar` processes across `--hf_slice k/N` with disjoint shard offsets."""
+    n_workers = int(num_gpu_workers)
+    if hf_slice is not None:
+        raise ValueError(
+            "--num_gpu_workers > 1 cannot be combined with --hf_slice; slices 0/N..N-1/N are assigned automatically."
+        )
+    if int(shard_stride) < 1:
+        raise ValueError(f"--shard_stride must be >= 1, got {shard_stride}")
+
+    os.makedirs(output_dir, exist_ok=True)
+    print(
+        f"[Lhotse Parallel Export] Launching {n_workers} GPU worker processes "
+        f"(shard_stride={shard_stride}, output_dir={output_dir})...",
+        flush=True,
+    )
+
+    procs: List[subprocess.Popen] = []
+    threads: List[threading.Thread] = []
+    worker_stats: List[Optional[Dict[str, Any]]] = [None] * n_workers
+    print_lock = threading.Lock()
+
+    def _stream_worker(idx: int, proc: subprocess.Popen) -> None:
+        assert proc.stdout is not None
+        last_json: Optional[Dict[str, Any]] = None
+        for line in proc.stdout:
+            stripped = line.rstrip("\n")
+            if stripped.startswith("{") and stripped.endswith("}"):
+                try:
+                    last_json = json.loads(stripped)
+                except Exception:
+                    pass
+            with print_lock:
+                print(f"[GPU Worker {idx}/{n_workers}] {stripped}", flush=True)
+        worker_stats[idx] = last_json
+
+    try:
+        for idx in range(n_workers):
+            cmd = _build_parallel_worker_cmd(
+                worker_idx=idx,
+                num_gpu_workers=n_workers,
+                shard_stride=shard_stride,
+                output_dir=output_dir,
+                **kwargs,
+            )
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            procs.append(proc)
+            t = threading.Thread(target=_stream_worker, args=(idx, proc), daemon=True)
+            t.start()
+            threads.append(t)
+
+        exit_codes = [p.wait() for p in procs]
+        for t in threads:
+            t.join(timeout=5.0)
+    except KeyboardInterrupt:
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+        for p in procs:
+            p.wait()
+        raise
+
+    failed = [(idx, rc) for idx, rc in enumerate(exit_codes) if rc != 0]
+    if failed:
+        raise RuntimeError(f"Parallel export worker(s) failed: {failed}")
+
+    agg: Dict[str, Any] = {
+        "output_dir": output_dir,
+        "num_gpu_workers": n_workers,
+        "seen": 0,
+        "kept_cuts": 0,
+        "kept_hours": 0.0,
+        "dropped_duration": 0,
+        "dropped_empty_text": 0,
+        "dropped_ctc_length": 0,
+        "dropped_audio": 0,
+        "uploaded_files": 0,
+    }
+    for st in worker_stats:
+        if not st:
+            continue
+        for key in (
+            "seen",
+            "kept_cuts",
+            "dropped_duration",
+            "dropped_empty_text",
+            "dropped_ctc_length",
+            "dropped_audio",
+            "uploaded_files",
+        ):
+            agg[key] += int(st.get(key, 0) or 0)
+        agg["kept_hours"] = round(agg["kept_hours"] + float(st.get("kept_hours", 0.0) or 0.0), 4)
+    return agg
 
 
 def run_lhotse_prep_from_config(cfg: LhotsePrepConfig) -> Dict[str, Any]:
@@ -1443,6 +1693,48 @@ def run_lhotse_prep_from_config(cfg: LhotsePrepConfig) -> Dict[str, Any]:
         return {k: len(v) for k, v in out.items()}
 
     if cfg.action == "export-hf-shar":
+        if int(getattr(cfg, "num_gpu_workers", 1)) > 1:
+            return _run_parallel_export_hf_shar(
+                num_gpu_workers=int(cfg.num_gpu_workers),
+                shard_stride=int(getattr(cfg, "shard_stride", 10000)),
+                hf_slice=cfg.hf_slice,
+                source=cfg.source,
+                output_dir=cfg.output_dir,
+                split=cfg.split,
+                yodas_config=cfg.yodas_config,
+                yodas_require_pnc=cfg.yodas_require_pnc,
+                cv_source=cfg.cv_source,
+                cv_dir=cfg.cv_dir,
+                cv_tsv=cfg.cv_tsv,
+                cv_hf_repo=cfg.cv_hf_repo,
+                cv_hf_config=cfg.cv_hf_config,
+                cv_min_up_votes=cfg.cv_min_up_votes,
+                cv_max_down_votes=cfg.cv_max_down_votes,
+                min_duration=cfg.min_duration_sec,
+                max_duration=cfg.max_duration_sec,
+                max_hours=cfg.max_hours,
+                max_samples=cfg.max_samples,
+                audio_format=cfg.audio_format,
+                shard_size=cfg.shard_size,
+                text_mode=cfg.text_mode,
+                no_numbers_to_words=(not num_to_words),
+                pnc_model=cfg.pnc_model,
+                pnc_mode=cfg.pnc_mode,
+                pnc_cache_db=cfg.pnc_cache_db,
+                pnc_batch_size=cfg.pnc_batch_size,
+                pnc_device=cfg.pnc_device,
+                pnc_dtype=cfg.pnc_dtype,
+                tokenizer=cfg.tokenizer_path,
+                filter_ctc_invalid=cfg.filter_ctc_invalid,
+                num_workers=cfg.num_jobs,
+                resume=cfg.resume,
+                hf_repo=cfg.hf_repo,
+                hf_path_prefix=cfg.hf_path_prefix,
+                no_delete_after_upload=(not cfg.delete_after_upload),
+                keep_cuts_local=cfg.keep_cuts_local,
+                max_pending_uploads=cfg.max_pending_uploads,
+                shard_offset=cfg.shard_offset,
+            )
         samples, default_ds = _build_hf_sample_iterator(
             source=cfg.source,
             split=cfg.split,
@@ -1649,6 +1941,50 @@ def main() -> None:
             print(json.dumps({k: len(v) for k, v in out.items()}), flush=True)
     elif args.command == "export-hf-shar":
         num_to_words = not args.no_numbers_to_words
+        if int(args.num_gpu_workers) > 1:
+            stats = _run_parallel_export_hf_shar(
+                num_gpu_workers=int(args.num_gpu_workers),
+                shard_stride=int(args.shard_stride),
+                hf_slice=args.hf_slice,
+                source=args.source,
+                output_dir=args.output_dir,
+                split=args.split,
+                yodas_config=args.yodas_config,
+                yodas_require_pnc=args.yodas_require_pnc,
+                cv_source=args.cv_source,
+                cv_dir=args.cv_dir,
+                cv_tsv=args.cv_tsv,
+                cv_hf_repo=args.cv_hf_repo,
+                cv_hf_config=args.cv_hf_config,
+                cv_min_up_votes=args.cv_min_up_votes,
+                cv_max_down_votes=args.cv_max_down_votes,
+                min_duration=args.min_duration,
+                max_duration=args.max_duration,
+                max_hours=args.max_hours,
+                max_samples=args.max_samples,
+                audio_format=args.audio_format,
+                shard_size=args.shard_size,
+                text_mode=args.text_mode,
+                no_numbers_to_words=args.no_numbers_to_words,
+                pnc_model=args.pnc_model,
+                pnc_mode=args.pnc_mode,
+                pnc_cache_db=args.pnc_cache_db,
+                pnc_batch_size=args.pnc_batch_size,
+                pnc_device=args.pnc_device,
+                pnc_dtype=args.pnc_dtype,
+                tokenizer=args.tokenizer,
+                filter_ctc_invalid=args.filter_ctc_invalid,
+                num_workers=args.num_workers,
+                resume=args.resume,
+                hf_repo=args.hf_repo,
+                hf_path_prefix=args.hf_path_prefix,
+                no_delete_after_upload=args.no_delete_after_upload,
+                keep_cuts_local=args.keep_cuts_local,
+                max_pending_uploads=args.max_pending_uploads,
+                shard_offset=args.shard_offset,
+            )
+            print(json.dumps(stats), flush=True)
+            return
         samples, default_ds = _build_hf_sample_iterator(
             source=args.source,
             split=args.split,

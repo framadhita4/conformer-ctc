@@ -80,11 +80,12 @@ class PncCacheStore:
         parent = os.path.dirname(os.path.abspath(db_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn = sqlite3.connect(db_path, timeout=60.0, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.execute("PRAGMA temp_store=MEMORY;")
         self._conn.execute("PRAGMA cache_size=-64000;")
+        self._conn.execute("PRAGMA busy_timeout=60000;")
         self._conn.execute("""
                 CREATE TABLE IF NOT EXISTS pnc_cache (
                     utt_id TEXT PRIMARY KEY,
@@ -104,13 +105,13 @@ class PncCacheStore:
         chunk_size = 900
         for start in range(0, len(utt_ids), chunk_size):
             batch = list(utt_ids[start : start + chunk_size])
-        placeholders = ",".join("?" for _ in batch)
-        rows = self._conn.execute(
-            f"SELECT utt_id, text FROM pnc_cache WHERE utt_id IN ({placeholders})",
-            batch,
-        ).fetchall()
-        for uid, txt in rows:
-            found[str(uid)] = str(txt)
+            placeholders = ",".join("?" for _ in batch)
+            rows = self._conn.execute(
+                f"SELECT utt_id, text FROM pnc_cache WHERE utt_id IN ({placeholders})",
+                batch,
+            ).fetchall()
+            for uid, txt in rows:
+                found[str(uid)] = str(txt)
         return found
 
     def put_batch(self, rows: Sequence[Tuple[str, str]]) -> None:
@@ -137,17 +138,22 @@ class BatchedPunctuationTruecaser:
         device: Optional[str] = None,
         dtype: str = "auto",
         batch_size: int = 512,
-        max_tokens_per_batch: int = 16384,
+        max_tokens_per_batch: Optional[int] = None,
         chunk_tokens: int = 400,
         overlap_tokens: int = 50,
         numbers_to_words: bool = True,
-        compile_model: bool = True,
+        compile_model: bool = False,
         tokenizer: Optional[Any] = None,
         model: Optional[Any] = None,
     ) -> None:
         self.model_name = model_name
         self.batch_size = max(1, int(batch_size))
-        self.max_tokens_per_batch = max(512, int(max_tokens_per_batch))
+        eff_max_tokens = (
+            max(65536, self.batch_size * 64)
+            if max_tokens_per_batch is None
+            else int(max_tokens_per_batch)
+        )
+        self.max_tokens_per_batch = max(512, eff_max_tokens)
         self.chunk_tokens = max(16, int(chunk_tokens))
         self.overlap_tokens = max(
             0, min(int(overlap_tokens), self.chunk_tokens // 2)
@@ -158,7 +164,7 @@ class BatchedPunctuationTruecaser:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         else:
             self.device = torch.device(device)
-            self.torch_dtype = _resolve_dtype(dtype, self.device)
+        self.torch_dtype = _resolve_dtype(dtype, self.device)
 
         if tokenizer is None or model is None:
             from transformers import AutoModelForTokenClassification, AutoTokenizer
@@ -181,7 +187,7 @@ class BatchedPunctuationTruecaser:
             and hasattr(torch, "compile")
         ):
             try:
-                self.model = torch.compile(self.model, mode="reduce-overhead")
+                self.model = torch.compile(self.model, dynamic=True)
             except Exception:
                 pass
 
@@ -252,19 +258,19 @@ class BatchedPunctuationTruecaser:
         max_len = max(lengths) + 2
 
         pin = self.device.type == "cuda"
-        input_ids = torch.full(
-            (bsz, max_len), self.pad_id, dtype=torch.long, pin_memory=pin
-        )
-        attention_mask = torch.zeros(
-            (bsz, max_len), dtype=torch.long, pin_memory=pin
-        )
-
-        input_ids[:, 0] = self.cls_id
-        for idx, (ids, l) in enumerate(zip(window_token_lists, lengths)):
-            if l > 0:
-                input_ids[idx, 1 : 1 + l] = torch.as_tensor(ids, dtype=torch.long)
-            input_ids[idx, 1 + l] = self.sep_id
-            attention_mask[idx, : l + 2] = 1
+        rows = [
+            [self.cls_id, *ids, self.sep_id, *([self.pad_id] * (max_len - l - 2))]
+            for ids, l in zip(window_token_lists, lengths)
+        ]
+        mask_rows = [
+            [1] * (l + 2) + [0] * (max_len - l - 2)
+            for l in lengths
+        ]
+        input_ids = torch.tensor(rows, dtype=torch.long)
+        attention_mask = torch.tensor(mask_rows, dtype=torch.long)
+        if pin:
+            input_ids = input_ids.pin_memory()
+            attention_mask = attention_mask.pin_memory()
 
         input_ids = input_ids.to(self.device, non_blocking=True)
         attention_mask = attention_mask.to(self.device, non_blocking=True)
