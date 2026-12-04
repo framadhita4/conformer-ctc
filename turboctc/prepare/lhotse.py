@@ -913,7 +913,7 @@ def export_samples_to_lhotse_shar(
 
         batch_buf.clear()
 
-    eff_batch = max(1, int(pnc_batch_size))
+    eff_batch = max(4096, int(pnc_batch_size) * 8)
     eff_workers = max(1, int(num_workers))
     pool: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(max_workers=eff_workers) if eff_workers > 1 else None
     try:
@@ -1048,7 +1048,7 @@ def restore_pnc_for_lhotse_cuts(
     updated_cuts = 0
     skipped_empty = 0
     kept_sec_updated = 0.0
-    eff_batch = max(1, int(pnc_batch_size))
+    eff_batch = max(16384, int(pnc_batch_size) * 32)
 
     def _flush_cut_batch(buf: List[Any], writer) -> None:
         nonlocal updated_cuts, skipped_empty, kept_sec_updated
@@ -1426,8 +1426,6 @@ def run_lhotse_prep_from_config(cfg: LhotsePrepConfig) -> Dict[str, Any]:
                 uploader=uploader,
                 keep_cuts_local=cfg.keep_cuts_local,
                 shard_offset=cfg.shard_offset,
-                num_workers=cfg.num_jobs,
-                resume=cfg.resume,
             )
         cuts = load_lhotse_cuts(
             cuts_path=cfg.cuts_path,
@@ -1632,8 +1630,6 @@ def main() -> None:
                 uploader=uploader,
                 keep_cuts_local=args.keep_cuts_local,
                 shard_offset=args.shard_offset,
-                num_workers=args.num_workers,
-                resume=args.resume,
             )
             print(json.dumps(stats), flush=True)
         else:
