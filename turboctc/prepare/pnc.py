@@ -203,16 +203,44 @@ class BatchedPunctuationTruecaser:
         )
 
     def _resolve_special_id(self, primary: str, fallback: str, default: int) -> int:
-            val = getattr(self.tokenizer, primary, None)
-            if val is None:
-                val = getattr(self.tokenizer, fallback, None)
-            if val is None:
-                cfg = getattr(self.model, "config", None)
-                if cfg is not None:
-                    val = getattr(cfg, primary, None)
-                    if val is None:
-                        val = getattr(cfg, fallback, None)
-            return int(val) if val is not None else default
+        val = getattr(self.tokenizer, primary, None)
+        if val is None:
+            val = getattr(self.tokenizer, fallback, None)
+        if val is None:
+            cfg = getattr(self.model, "config", None)
+            if cfg is not None:
+                val = getattr(cfg, primary, None)
+                if val is None:
+                    val = getattr(cfg, fallback, None)
+        return int(val) if val is not None else default
+
+    def prepare_input_text(self, raw_text: str) -> str:
+        """Strip annotations/old marks, optionally expand numbers, and lowercase for Truecaser."""
+        txt = unicodedata.normalize("NFKC", str(raw_text))
+        txt = _ANNOTATION_RE.sub(" ", txt)
+        if self.numbers_to_words:
+            txt = normalize_indonesian_numbers(txt)
+        txt = _strip_sentence_marks(txt)
+        txt = _MULTI_SPACE_RE.sub(" ", txt).strip()
+        return _lower_keep_len(txt)
+    
+    def _apply_labels(self, clean_text: str, labs: Dict[int, str]) -> str:
+        res: List[str] = []
+        prev = 0
+        text_len = len(clean_text)
+        for end_pos in sorted(labs):
+            if end_pos <= 0 or end_pos > text_len:
+                continue
+            if not (end_pos == text_len or clean_text[end_pos] == " "):
+                continue
+            raw_label = labs[end_pos]
+            mark, case = raw_label.split("|", 1) if "|" in raw_label else (raw_label, "lower")
+            word_start = max(prev, clean_text.rfind(" ", 0, end_pos) + 1)
+            word = clean_text[word_start:end_pos]
+            punct = "" if mark == "0" else (" -" if mark == "-" else mark)
+            res.append(clean_text[prev:word_start] + _apply_case(word, case) + punct)
+            prev = end_pos
+        return "".join(res) + clean_text[prev:]
 
     def _forward_windows(
         self, window_token_lists: Sequence[Sequence[int]]
@@ -330,3 +358,31 @@ class BatchedPunctuationTruecaser:
                 cleaned[orig_idx], per_item_labels[pos]
             )
         return results
+
+        def restore_with_cache(
+            self,
+            items: Sequence[Tuple[str, str]],
+            cache_store: Optional[PncCacheStore] = None,
+        ) -> List[str]:
+            """Restore `(utt_id, text)` items using an optional SQLite cache to resume across interruptions."""
+            if not items:
+                return []
+            if cache_store is None:
+                return self.restore_batch([txt for _, txt in items])
+
+            utt_ids = [uid for uid, _ in items]
+            cached = cache_store.get_many(utt_ids)
+            missing_indices = [
+                idx for idx, uid in enumerate(utt_ids) if uid not in cached
+            ]
+            outputs = [cached.get(uid, "") for uid in utt_ids]
+
+            if missing_indices:
+                missing_texts = [items[idx][1] for idx in missing_indices]
+                restored_missing = self.restore_batch(missing_texts)
+                to_cache: List[Tuple[str, str]] = []
+                for idx, restored_txt in zip(missing_indices, restored_missing):
+                    outputs[idx] = restored_txt
+                    to_cache.append((utt_ids[idx], restored_txt))
+                cache_store.put_batch(to_cache)
+            return outputs
