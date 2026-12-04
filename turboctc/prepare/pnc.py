@@ -202,7 +202,17 @@ class BatchedPunctuationTruecaser:
             "pad_token_id", "eos_token_id", default=0
         )
 
-    # (_resolve_special_id, prepare_input_text, dan _apply_labels tetap sama)
+    def _resolve_special_id(self, primary: str, fallback: str, default: int) -> int:
+            val = getattr(self.tokenizer, primary, None)
+            if val is None:
+                val = getattr(self.tokenizer, fallback, None)
+            if val is None:
+                cfg = getattr(self.model, "config", None)
+                if cfg is not None:
+                    val = getattr(cfg, primary, None)
+                    if val is None:
+                        val = getattr(cfg, fallback, None)
+            return int(val) if val is not None else default
 
     def _forward_windows(
         self, window_token_lists: Sequence[Sequence[int]]
