@@ -454,6 +454,8 @@ def _process_one_shar_batch(
     pool: Optional[ThreadPoolExecutor],
     uploader: Optional[HFShardUploader],
     keep_cuts_local: bool,
+    worker_label: Optional[str] = None,
+    shard_idx: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Process one shard-sized batch of samples into Lhotse Shar files at `task_offset`."""
     stats: Dict[str, Any] = {
@@ -519,6 +521,13 @@ def _process_one_shar_batch(
                     tracker=None,
                     pool=pool,
                 )
+                if worker_label is not None:
+                    print(
+                        f"{worker_label} Shard {shard_idx} progress: "
+                        f"seen={stats['seen']:,}/{len(batch_samples):,}, "
+                        f"kept={stats['kept_cuts']:,} ({kept_sec/3600.0:.2f}h)",
+                        flush=True,
+                    )
 
         if batch_buf:
             kept_sec, _ = _write_sample_batch_to_shar(
@@ -636,6 +645,8 @@ def _parallel_export_worker_main(
                 pool=pool,
                 uploader=uploader,
                 keep_cuts_local=cfg["keep_cuts_local"],
+                worker_label=f"[GPU Worker {worker_idx}/{n_workers}]",
+                shard_idx=int(shard_idx),
             )
             print(
                 f"[GPU Worker {worker_idx}/{n_workers}] Finished shard {shard_idx}: "
@@ -796,6 +807,13 @@ def _run_parallel_export_hf_shar(
                     completed_shards[str(s_idx)] = s_stats
                     _accumulate_shard(s_stats)
                     _save_parallel_state()
+                    print(
+                        f"[Lhotse Parallel Export] Completed shard {s_idx} | "
+                        f"shards_done={len(completed_shards)} | "
+                        f"kept={agg['kept_cuts']:,} ({agg['kept_hours']:.2f}h) | "
+                        f"seen={agg['seen']:,}",
+                        flush=True,
+                    )
                     if max_hours is not None and total_kept_sec >= float(max_hours) * 3600.0:
                         stop_event.set()
                     if max_samples is not None and agg["kept_cuts"] >= int(max_samples):
@@ -836,22 +854,54 @@ def _run_parallel_export_hf_shar(
             procs.append(p)
 
         shard_idx = 0
+        dispatched_shards = 0
+        stream_log_every = min(2000, max(250, batch_chunk_size // 10))
         current_batch: List[Tuple[int, Dict[str, Any]]] = []
+        print("[Lhotse Parallel Export] Opening sample stream...", flush=True)
         for global_idx, sample in enumerate(samples):
             if stop_event.is_set():
                 break
             current_batch.append((global_idx, sample))
+            if len(current_batch) % stream_log_every == 0 and len(current_batch) < batch_chunk_size:
+                print(
+                    f"[Lhotse Parallel Export] Streaming shard {shard_idx}: "
+                    f"{len(current_batch):,}/{batch_chunk_size:,} samples buffered...",
+                    flush=True,
+                )
             if len(current_batch) >= batch_chunk_size:
                 if str(shard_idx) not in completed_shards:
                     if not _put_task((shard_idx, current_batch)):
                         current_batch = []
                         break
+                    dispatched_shards += 1
+                    print(
+                        f"[Lhotse Parallel Export] Dispatched shard {shard_idx} "
+                        f"({len(current_batch):,} samples) to worker queue",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[Lhotse Parallel Export] Skipping already-completed shard {shard_idx}",
+                        flush=True,
+                    )
                 shard_idx += 1
                 current_batch = []
 
         if current_batch and not stop_event.is_set():
             if str(shard_idx) not in completed_shards:
-                _put_task((shard_idx, current_batch))
+                if _put_task((shard_idx, current_batch)):
+                    dispatched_shards += 1
+                    print(
+                        f"[Lhotse Parallel Export] Dispatched final shard {shard_idx} "
+                        f"({len(current_batch):,} samples) to worker queue",
+                        flush=True,
+                    )
+
+        print(
+            f"[Lhotse Parallel Export] Sample stream finished "
+            f"(dispatched={dispatched_shards} shard(s)); waiting for workers to finish...",
+            flush=True,
+        )
 
         for _ in range(n_workers):
             while any(p.is_alive() for p in procs):
