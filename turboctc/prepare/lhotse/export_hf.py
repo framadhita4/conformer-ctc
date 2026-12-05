@@ -1,6 +1,7 @@
 """Streaming Hugging Face dataset export to Lhotse Shar ."""
 
 from concurrent.futures import ThreadPoolExecutor
+import io
 import json
 import multiprocessing as mp
 import os
@@ -38,6 +39,60 @@ from turboctc.preprocessing.text import (
 )
 
 
+def _write_cut_bytes_to_shar(
+    lhotse: Any,
+    writer: Any,
+    *,
+    utt_id: str,
+    dur: float,
+    sup: Any,
+    custom: Dict[str, Any],
+    audio_bytes: bytes,
+    audio_format: str,
+) -> None:
+    """Write pre-encoded 16kHz FLAC bytes directly to Shar tar+cuts without decode/re-encode."""
+    if audio_format == "flac" and "recording" in getattr(writer, "writers", {}):
+        from lhotse.shar.utils import to_shar_placeholder
+        from lhotse.utils import fastcopy
+
+        rec_stub = lhotse.Recording(
+            id=utt_id,
+            sampling_rate=16000,
+            num_samples=max(1, int(round(dur * 16000))),
+            duration=dur,
+            sources=[lhotse.AudioSource(type="memory", channels=[0], source=b"")],
+        )
+        cut = lhotse.MonoCut(
+            id=utt_id,
+            start=0.0,
+            duration=dur,
+            channel=0,
+            recording=rec_stub,
+            supervisions=[sup],
+            custom=custom,
+        )
+        shar_rec = to_shar_placeholder(rec_stub, cut)
+        cut = fastcopy(cut, start=0, recording=shar_rec)
+        rec_meta_bytes = json.dumps(shar_rec.to_dict()).encode("utf-8")
+        tar_w = writer.writers["recording"].tar_writer
+        tar_w.write(f"{utt_id}.{audio_format}", io.BytesIO(audio_bytes))
+        tar_w.write(f"{utt_id}.json", io.BytesIO(rec_meta_bytes), count=False)
+        writer.writers["cuts"].write(cut)
+        return
+
+    rec = lhotse.Recording.from_bytes(audio_bytes, recording_id=utt_id)
+    cut = lhotse.MonoCut(
+        id=utt_id,
+        start=0.0,
+        duration=dur,
+        channel=0,
+        recording=rec,
+        supervisions=[sup],
+        custom=custom,
+    )
+    writer.write(cut)
+
+
 def _write_sample_batch_to_shar(
     *,
     lhotse: Any,
@@ -67,14 +122,16 @@ def _write_sample_batch_to_shar(
     if not batch_buf:
         return kept_sec, False
 
-    def _encode_one(item: Tuple[str, Dict[str, Any], str]) -> Tuple[str, Dict[str, Any], str, Optional[Any]]:
+    def _encode_one(item: Tuple[str, Dict[str, Any], str]) -> Tuple[str, Dict[str, Any], str, Optional[bytes], Optional[float]]:
         uid, smp, n_txt = item
         try:
             audio_bytes, _ = encode_sample_audio_to_bytes(smp, target_sr=16000)
-            rec = lhotse.Recording.from_bytes(audio_bytes, recording_id=uid)
-            return uid, smp, n_txt, rec
+            dur_val = smp.get("duration")
+            if dur_val is None:
+                dur_val = lhotse.Recording.from_bytes(audio_bytes, recording_id=uid).duration
+            return uid, smp, n_txt, audio_bytes, float(dur_val)
         except Exception:
-            return uid, smp, n_txt, None
+            return uid, smp, n_txt, None, None
 
     text_items = [(uid, str(s.get("text") or "")) for uid, s in batch_buf]
     norm_texts = _apply_pnc_to_texts(
@@ -99,14 +156,14 @@ def _write_sample_batch_to_shar(
     )
 
     stop_requested = False
-    for utt_id, sample, norm_text, rec in encoded_results:
+    audio_fmt = next(iter(getattr(writer, "fields", {}).values()), "flac")
+    for utt_id, sample, norm_text, audio_bytes, dur in encoded_results:
         if stop_requested:
             break
-        if rec is None:
+        if audio_bytes is None or dur is None:
             stats["dropped_audio"] += 1
             continue
 
-        dur = float(sample.get("duration") or rec.duration)
         if dur < min_duration_sec or dur > max_duration_sec:
             stats["dropped_duration"] += 1
             continue
@@ -140,16 +197,16 @@ def _write_sample_batch_to_shar(
             "raw_text": str(sample.get("text") or ""),
             "has_pnc": (text_mode == "pnc") and (pnc_mode != "none" or has_pnc_formatting(norm_text)),
         }
-        cut = lhotse.MonoCut(
-            id=utt_id,
-            start=0.0,
-            duration=dur,
-            channel=0,
-            recording=rec,
-            supervisions=[sup],
+        _write_cut_bytes_to_shar(
+            lhotse,
+            writer,
+            utt_id=utt_id,
+            dur=dur,
+            sup=sup,
             custom=custom,
+            audio_bytes=audio_bytes,
+            audio_format=audio_fmt,
         )
-        writer.write(cut)
         stats["kept_cuts"] += 1
         kept_sec += dur
         if tracker is not None:
@@ -806,7 +863,6 @@ def export_gs2_hf_parallel_to_lhotse_shar(
                         if stats["kept_cuts"] == 0 and dur > max_sec:
                             stats["dropped_duration"] += 1
                             continue
-                        rec = lhotse.Recording.from_bytes(audio_bytes, recording_id=utt_id)
                         sup = lhotse.SupervisionSegment(
                             id=utt_id,
                             recording_id=utt_id,
@@ -816,20 +872,21 @@ def export_gs2_hf_parallel_to_lhotse_shar(
                             language="id",
                             text=norm_text,
                         )
-                        cut = lhotse.MonoCut(
-                            id=utt_id,
-                            start=0.0,
-                            duration=dur,
-                            channel=0,
-                            recording=rec,
-                            supervisions=[sup],
-                            custom={
-                                "dataset": dataset_name,
-                                "raw_text": raw_text,
-                                "has_pnc": has_pnc,
-                            },
+                        custom = {
+                            "dataset": dataset_name,
+                            "raw_text": raw_text,
+                            "has_pnc": has_pnc,
+                        }
+                        _write_cut_bytes_to_shar(
+                            lhotse,
+                            writer,
+                            utt_id=utt_id,
+                            dur=dur,
+                            sup=sup,
+                            custom=custom,
+                            audio_bytes=audio_bytes,
+                            audio_format=audio_format,
                         )
-                        writer.write(cut)
                         stats["kept_cuts"] += 1
                         kept_sec += dur
                         tracker.enqueue_closed()
