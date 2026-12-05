@@ -13,9 +13,11 @@ from turboctc.hydra_config import (
     register_hydra_configs,
     to_dataclass,
 )
+from turboctc.prepare.io import resolve_num_workers
 from turboctc.prepare.lhotse.export_hf import (
     _build_hf_sample_iterator,
     _write_sample_batch_to_shar,
+    export_gs2_hf_parallel_to_lhotse_shar,
     export_samples_to_lhotse_shar,
 )
 from turboctc.prepare.lhotse.pnc import (
@@ -181,7 +183,7 @@ def _parse_args() -> argparse.Namespace:
     p_exp.add_argument("--pnc_dtype", choices=["auto", "fp16", "bf16", "fp32"], default="auto")
     p_exp.add_argument("--tokenizer", type=str, default=None)
     p_exp.add_argument("--filter_ctc_invalid", action="store_true")
-    p_exp.add_argument("--num_workers", type=int, default=1, help="Parallel worker threads for audio decoding/encoding while sharing 1 PNC GPU model")
+    p_exp.add_argument("--num_workers", type=int, default=None, help="Parallel worker processes/threads for HF streaming & audio encoding (default: all CPUs)")
     p_exp.add_argument("--resume", action="store_true", help="Resume export-hf-shar from export_state.json in output_dir")
     _add_hf_upload_args(p_exp)
 
@@ -308,6 +310,34 @@ def run_lhotse_prep_from_config(cfg: LhotsePrepConfig) -> Dict[str, Any]:
             delete_after_upload=cfg.delete_after_upload,
             max_pending_uploads=cfg.max_pending_uploads,
         )
+        eff_workers = resolve_num_workers(cfg.num_jobs)
+        if (
+            cfg.source.strip().lower() == "gs2"
+            and cfg.pnc_mode == "none"
+            and eff_workers > 1
+            and cfg.max_samples is None
+        ):
+            par_stats = export_gs2_hf_parallel_to_lhotse_shar(
+                split=(cfg.split or "train"),
+                output_dir=cfg.output_dir,
+                hf_slice_spec=cfg.hf_slice,
+                audio_format=cfg.audio_format,
+                shard_size=cfg.shard_size,
+                max_hours=cfg.max_hours,
+                min_duration_sec=cfg.min_duration_sec,
+                max_duration_sec=cfg.max_duration_sec,
+                text_mode=cfg.text_mode,
+                numbers_to_words=num_to_words,
+                tokenizer_model_path=cfg.tokenizer_path,
+                filter_ctc_invalid=cfg.filter_ctc_invalid,
+                uploader=uploader,
+                keep_cuts_local=cfg.keep_cuts_local,
+                shard_offset=cfg.shard_offset,
+                num_workers=eff_workers,
+                resume=cfg.resume,
+            )
+            if par_stats is not None:
+                return par_stats
         try:
             return export_samples_to_lhotse_shar(
                 samples=samples,
@@ -509,6 +539,38 @@ def main() -> None:
             delete_after_upload=(not args.no_delete_after_upload),
             max_pending_uploads=args.max_pending_uploads,
         )
+        eff_workers = resolve_num_workers(args.num_workers)
+        par_stats: Optional[Dict[str, Any]] = None
+        if (
+            args.source.strip().lower() == "gs2"
+            and args.pnc_mode == "none"
+            and eff_workers > 1
+            and args.max_samples is None
+        ):
+            par_stats = export_gs2_hf_parallel_to_lhotse_shar(
+                split=(args.split or "train"),
+                output_dir=args.output_dir,
+                hf_slice_spec=args.hf_slice,
+                audio_format=args.audio_format,
+                shard_size=args.shard_size,
+                max_hours=args.max_hours,
+                min_duration_sec=args.min_duration,
+                max_duration_sec=args.max_duration,
+                text_mode=args.text_mode,
+                numbers_to_words=num_to_words,
+                tokenizer_model_path=args.tokenizer,
+                filter_ctc_invalid=args.filter_ctc_invalid,
+                uploader=uploader,
+                keep_cuts_local=args.keep_cuts_local,
+                shard_offset=args.shard_offset,
+                num_workers=eff_workers,
+                resume=args.resume,
+            )
+        if par_stats is not None:
+            if cache_store is not None:
+                cache_store.close()
+            print(json.dumps(par_stats), flush=True)
+            return
         try:
             stats = export_samples_to_lhotse_shar(
                 samples=samples,
@@ -531,7 +593,7 @@ def main() -> None:
                 uploader=uploader,
                 keep_cuts_local=args.keep_cuts_local,
                 shard_offset=args.shard_offset,
-                num_workers=args.num_workers,
+                num_workers=eff_workers,
                 resume=args.resume,
             )
         finally:

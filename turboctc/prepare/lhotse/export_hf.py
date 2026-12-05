@@ -2,20 +2,40 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import multiprocessing as mp
 import os
+import pickle
 import queue as queue_mod
+import tempfile
 import threading
+import time
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from turboctc.data.lhotse import _require_lhotse
-from turboctc.prepare.io import HFShardUploader, encode_sample_audio_to_bytes
+from turboctc.prepare.io import (
+    HFShardUploader,
+    TsvLookup,
+    build_sqlite_tsv_index,
+    cast_hf_audio_column,
+    configure_worker_threads,
+    encode_sample_audio_to_bytes,
+    extract_hf_audio,
+    extract_segment_id,
+    parse_tsv_map_file,
+    peek_hf_audio_path,
+    resolve_num_workers,
+)
 from turboctc.prepare.lhotse.pnc import _apply_pnc_to_texts, _build_restorer_and_cache
 from turboctc.prepare.lhotse.shar import (
     _SharUploadTracker,
     _maybe_create_uploader,
 )
 from turboctc.prepare.pnc import BatchedPunctuationTruecaser, PncCacheStore, has_pnc_formatting
-from turboctc.preprocessing.text import IndonesianBPETokenizer, is_ctc_length_valid
+from turboctc.preprocessing.text import (
+    IndonesianBPETokenizer,
+    is_ctc_length_valid,
+    normalize_text_for_mode,
+)
 
 
 def _write_sample_batch_to_shar(
@@ -268,7 +288,7 @@ def export_samples_to_lhotse_shar(
             pool=pool,
         )
 
-    eff_batch = max(4096, int(pnc_batch_size) * 8)
+    eff_batch = 128 if pnc_mode == "none" else max(1024, int(pnc_batch_size) * 8)
     eff_workers = max(1, int(num_workers))
     pool: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(max_workers=eff_workers) if eff_workers > 1 else None
     stop_prefetch = threading.Event()
@@ -425,3 +445,433 @@ def _build_hf_sample_iterator(
             f"yodas_{yodas_config.split(',')[0].strip()}",
         )
     raise ValueError(f"Unsupported source {source!r}; expected 'gs2', 'cv', or 'yodas'.")
+
+
+def _put_queue_or_stop(result_queue: Any, item: Any, stop_event: Any) -> bool:
+    while not stop_event.is_set():
+        try:
+            result_queue.put(item, timeout=0.5)
+            return True
+        except queue_mod.Full:
+            continue
+    return False
+
+
+def _gs2_shar_worker(
+    worker_id: int,
+    ds_shard: Any,
+    split: str,
+    tsv_map: Optional[Dict[str, str]],
+    tsv_sqlite_path: Optional[str],
+    tok_model_path: Optional[str],
+    filter_ctc_invalid: bool,
+    frame_rate_hz: float,
+    max_ctc_length_ratio: float,
+    min_duration_sec: float,
+    max_duration_sec: float,
+    text_mode: str,
+    numbers_to_words: Optional[bool],
+    result_queue: Any,
+    stop_event: Any,
+) -> None:
+    """Stream one GS2 HF shard in a separate process, filter, normalize, and encode 16kHz FLAC."""
+    configure_worker_threads()
+    tokenizer = IndonesianBPETokenizer(tok_model_path) if (filter_ctc_invalid and tok_model_path) else None
+    tsv_lookup: Optional[TsvLookup] = (
+        TsvLookup(tsv_map=tsv_map, sqlite_path=tsv_sqlite_path)
+        if (tsv_map is not None or tsv_sqlite_path is not None)
+        else None
+    )
+
+    drop_counts = {
+        "dropped_duration": 0,
+        "dropped_empty_text": 0,
+        "dropped_ctc_length": 0,
+        "dropped_audio": 0,
+    }
+    pending_drops = 0
+    seen_local = 0
+
+    def _flush_drops() -> bool:
+        nonlocal pending_drops, seen_local
+        if pending_drops <= 0 and seen_local <= 0:
+            return True
+        snapshot = dict(drop_counts)
+        seen_snap = seen_local
+        for k in drop_counts:
+            drop_counts[k] = 0
+        pending_drops = 0
+        seen_local = 0
+        return _put_queue_or_stop(result_queue, ("drops", snapshot, seen_snap), stop_event)
+
+    try:
+        dataset_name = f"gigaspeech2_id_{split}"
+        for i, row in enumerate(ds_shard):
+            if stop_event.is_set():
+                break
+
+            has_audio, raw_path = peek_hf_audio_path(row)
+            if not has_audio:
+                drop_counts["dropped_audio"] += 1
+                pending_drops += 1
+                seen_local += 1
+                continue
+
+            seg_id = extract_segment_id(row, raw_path, f"{split}_w{worker_id}_{i:08d}")
+            text = str(row.get("text") or row.get("sentence") or "")
+            if not text and tsv_lookup is not None:
+                text = tsv_lookup.lookup(seg_id, raw_path)
+                if not text:
+                    seen_local += 1
+                    if seen_local >= 256 and not _flush_drops():
+                        break
+                    continue
+
+            seen_local += 1
+            norm_text = normalize_text_for_mode(
+                text, text_mode=text_mode, numbers_to_words=numbers_to_words
+            )
+            if not norm_text:
+                drop_counts["dropped_empty_text"] += 1
+                pending_drops += 1
+                if pending_drops >= 64 and not _flush_drops():
+                    break
+                continue
+
+            extracted = extract_hf_audio(row)
+            if extracted is None:
+                drop_counts["dropped_audio"] += 1
+                pending_drops += 1
+                if pending_drops >= 64 and not _flush_drops():
+                    break
+                continue
+
+            dur = float(extracted["duration"])
+            if dur < min_duration_sec or dur > max_duration_sec:
+                drop_counts["dropped_duration"] += 1
+                pending_drops += 1
+                if pending_drops >= 64 and not _flush_drops():
+                    break
+                continue
+
+            if tokenizer is not None:
+                tok_ids = tokenizer.encode(norm_text)
+                if not is_ctc_length_valid(
+                    dur, tok_ids, frame_rate_hz=frame_rate_hz, max_length_ratio=max_ctc_length_ratio
+                ):
+                    drop_counts["dropped_ctc_length"] += 1
+                    pending_drops += 1
+                    if pending_drops >= 64 and not _flush_drops():
+                        break
+                    continue
+
+            audio_path = extracted.get("path")
+            utt_id = extract_segment_id(row, audio_path, seg_id).replace("/", "_")
+            sample: Dict[str, Any] = {
+                "id": utt_id,
+                "sample_rate": extracted["sample_rate"],
+                "duration": dur,
+                "text": text,
+                "dataset": dataset_name,
+            }
+            if "audio_array" in extracted:
+                sample["audio_array"] = extracted["audio_array"]
+            else:
+                sample["audio_bytes"] = extracted["audio_bytes"]
+                sample["audio_ext"] = extracted["audio_ext"]
+                sample["channels"] = extracted.get("channels", 1)
+
+            try:
+                audio_bytes, _ = encode_sample_audio_to_bytes(sample, target_sr=16000)
+            except Exception:
+                drop_counts["dropped_audio"] += 1
+                pending_drops += 1
+                if pending_drops >= 64 and not _flush_drops():
+                    break
+                continue
+
+            if not _flush_drops():
+                break
+            has_pnc = (text_mode == "pnc") and has_pnc_formatting(norm_text)
+            payload = (utt_id, norm_text, text, has_pnc, dur, audio_bytes, dataset_name)
+            if not _put_queue_or_stop(result_queue, ("kept", payload), stop_event):
+                break
+
+        if not stop_event.is_set():
+            _flush_drops()
+    except Exception as exc:
+        if not stop_event.is_set():
+            _put_queue_or_stop(result_queue, ("error", f"worker {worker_id}: {exc}"), stop_event)
+    finally:
+        if tsv_lookup is not None:
+            tsv_lookup.close()
+        try:
+            result_queue.put(("done", worker_id), timeout=1.0)
+        except Exception:
+            pass
+
+
+def export_gs2_hf_parallel_to_lhotse_shar(
+    *,
+    split: str = "train",
+    output_dir: str,
+    hf_slice_spec: Optional[str] = None,
+    audio_format: str = "flac",
+    shard_size: Optional[int] = 1000,
+    max_hours: Optional[float] = None,
+    min_duration_sec: float = 0.5,
+    max_duration_sec: float = 25.0,
+    text_mode: str = "pnc",
+    numbers_to_words: Optional[bool] = None,
+    tokenizer_model_path: Optional[str] = None,
+    filter_ctc_invalid: bool = False,
+    frame_rate_hz: float = 12.5,
+    max_ctc_length_ratio: float = 0.75,
+    log_every: int = 500,
+    uploader: Optional[HFShardUploader] = None,
+    keep_cuts_local: bool = False,
+    shard_offset: int = 0,
+    num_workers: Optional[int] = None,
+    resume: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Multi-process sharded HF streaming + FLAC encoding for GS2 (`pnc_mode='none'`).
+
+    Returns `None` if `num_workers <= 1`, `n_shards < 2`, `resume` has prior progress,
+    or the dataset cannot be pickled for `spawn` workers.
+    """
+    workers = resolve_num_workers(num_workers)
+    if workers <= 1:
+        return None
+
+    state_path = os.path.join(output_dir, "export_state.json")
+    if resume and os.path.exists(state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as sf:
+                if int(json.load(sf).get("seen", 0)) > 0:
+                    return None
+        except Exception:
+            pass
+
+    from datasets import load_dataset
+    from lhotse.shar import SharWriter
+    from turboctc.prepare.gigaspeech2 import (
+        _SQLITE_TSV_THRESHOLD_BYTES,
+        _resolve_hf_split_and_tsv,
+        _slice_hf_dataset,
+        parse_hf_slice,
+    )
+
+    lhotse, _ = _require_lhotse()
+    hf_slice = parse_hf_slice(hf_slice_spec)
+    hf_split, tsv_filename = _resolve_hf_split_and_tsv(split)
+    ds = load_dataset("speechcolab/gigaspeech2", "id", split=hf_split, streaming=True)
+    ds = cast_hf_audio_column(ds, decode=False)
+    ds, row_mod, _ = _slice_hf_dataset(ds, hf_slice)
+    if row_mod > 1:
+        return None
+
+    n_shards = int(getattr(ds, "n_shards", 1) or 1)
+    if n_shards < 2 or not hasattr(ds, "shard"):
+        return None
+
+    effective_workers = min(workers, n_shards)
+    sharded_datasets = []
+    for wid in range(effective_workers):
+        try:
+            sharded = ds.shard(num_shards=effective_workers, index=wid, contiguous=False)
+        except TypeError:
+            sharded = ds.shard(num_shards=effective_workers, index=wid)
+        sharded_datasets.append(sharded)
+
+    try:
+        pickle.dumps(sharded_datasets[0])
+    except Exception:
+        return None
+
+    os.makedirs(output_dir, exist_ok=True)
+    tmp_dir: Optional[tempfile.TemporaryDirectory] = None
+    tsv_map: Optional[Dict[str, str]] = None
+    tsv_sqlite_path: Optional[str] = None
+    try:
+        if tsv_filename is not None:
+            try:
+                from huggingface_hub import hf_hub_download
+
+                print(f"[Lhotse Shar Export] Loading HF transcript table `{tsv_filename}`...", flush=True)
+                local_tsv = hf_hub_download(
+                    repo_id="speechcolab/gigaspeech2",
+                    filename=tsv_filename,
+                    repo_type="dataset",
+                )
+                tsv_size = os.path.getsize(local_tsv)
+                if tsv_size >= _SQLITE_TSV_THRESHOLD_BYTES:
+                    tmp_dir = tempfile.TemporaryDirectory(prefix="gs2_tsv_", dir=output_dir)
+                    tsv_sqlite_path = os.path.join(tmp_dir.name, "tsv_index.sqlite")
+                    n_entries = build_sqlite_tsv_index(local_tsv, tsv_sqlite_path)
+                    print(
+                        f"[Lhotse Shar Export] Indexed {n_entries:,} transcripts into shared SQLite cache "
+                        f"for {effective_workers} workers.",
+                        flush=True,
+                    )
+                else:
+                    tsv_map = parse_tsv_map_file(local_tsv)
+                    print(
+                        f"[Lhotse Shar Export] Loaded {len(tsv_map):,} transcripts from `{tsv_filename}`.",
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(
+                    f"[Lhotse Shar Export] Warning: failed to load `{tsv_filename}` ({exc}).",
+                    flush=True,
+                )
+
+        print(
+            f"[Lhotse Shar Export] Parallel GS2 HF streaming across {effective_workers} CPU workers "
+            f"({n_shards} dataset shards, max_hours={max_hours})...",
+            flush=True,
+        )
+
+        max_sec = max_hours * 3600.0 if max_hours is not None else float("inf")
+        stats: Dict[str, Any] = {
+            "output_dir": output_dir,
+            "seen": 0,
+            "kept_cuts": 0,
+            "kept_hours": 0.0,
+            "dropped_duration": 0,
+            "dropped_empty_text": 0,
+            "dropped_ctc_length": 0,
+            "dropped_audio": 0,
+        }
+        kept_sec = 0.0
+        mp_ctx = mp.get_context("spawn")
+        result_queue = mp_ctx.Queue(maxsize=effective_workers * 8)
+        stop_event = mp_ctx.Event()
+        procs: List[mp.Process] = []
+        for wid, ds_shard in enumerate(sharded_datasets):
+            p = mp_ctx.Process(
+                target=_gs2_shar_worker,
+                args=(
+                    wid,
+                    ds_shard,
+                    split,
+                    tsv_map,
+                    tsv_sqlite_path,
+                    tokenizer_model_path,
+                    filter_ctc_invalid,
+                    frame_rate_hz,
+                    max_ctc_length_ratio,
+                    min_duration_sec,
+                    max_duration_sec,
+                    text_mode,
+                    numbers_to_words,
+                    result_queue,
+                    stop_event,
+                ),
+            )
+            p.start()
+            procs.append(p)
+
+        done_workers = 0
+        final_info: Dict[str, Any] = {}
+        try:
+            with SharWriter(
+                output_dir=output_dir,
+                fields={"recording": audio_format},
+                shard_size=shard_size,
+                shard_offset=int(shard_offset),
+            ) as writer:
+                tracker = _SharUploadTracker(
+                    writer=writer,
+                    output_dir=output_dir,
+                    audio_format=audio_format,
+                    uploader=uploader,
+                    keep_cuts_local=keep_cuts_local,
+                    shard_offset=int(shard_offset),
+                )
+                while done_workers < effective_workers:
+                    try:
+                        msg = result_queue.get(timeout=1.0)
+                    except queue_mod.Empty:
+                        if not any(p.is_alive() for p in procs):
+                            break
+                        continue
+
+                    kind = msg[0]
+                    if kind == "kept":
+                        utt_id, norm_text, raw_text, has_pnc, dur, audio_bytes, dataset_name = msg[1]
+                        stats["seen"] += 1
+                        if stats["kept_cuts"] > 0 and kept_sec + dur > max_sec:
+                            stop_event.set()
+                            break
+                        if stats["kept_cuts"] == 0 and dur > max_sec:
+                            stats["dropped_duration"] += 1
+                            continue
+                        rec = lhotse.Recording.from_bytes(audio_bytes, recording_id=utt_id)
+                        sup = lhotse.SupervisionSegment(
+                            id=utt_id,
+                            recording_id=utt_id,
+                            start=0.0,
+                            duration=dur,
+                            channel=0,
+                            language="id",
+                            text=norm_text,
+                        )
+                        cut = lhotse.MonoCut(
+                            id=utt_id,
+                            start=0.0,
+                            duration=dur,
+                            channel=0,
+                            recording=rec,
+                            supervisions=[sup],
+                            custom={
+                                "dataset": dataset_name,
+                                "raw_text": raw_text,
+                                "has_pnc": has_pnc,
+                            },
+                        )
+                        writer.write(cut)
+                        stats["kept_cuts"] += 1
+                        kept_sec += dur
+                        tracker.enqueue_closed()
+                        if log_every > 0 and stats["kept_cuts"] % log_every == 0:
+                            print(
+                                f"[Lhotse Shar Export] kept={stats['kept_cuts']:,} ({kept_sec/3600.0:.2f}h) "
+                                f"seen={stats['seen']:,}",
+                                flush=True,
+                            )
+                    elif kind == "drops":
+                        drop_dict, seen_cnt = msg[1], msg[2]
+                        stats["seen"] += seen_cnt
+                        for dk, cnt in drop_dict.items():
+                            stats[dk] += cnt
+                    elif kind == "done":
+                        done_workers += 1
+                    elif kind == "error":
+                        stop_event.set()
+                        raise RuntimeError(msg[1])
+
+            final_info = tracker.finalize(kept_cuts=stats["kept_cuts"], kept_sec=kept_sec)
+        finally:
+            stop_event.set()
+            deadline = time.monotonic() + 5.0
+            while any(p.is_alive() for p in procs) and time.monotonic() < deadline:
+                while True:
+                    try:
+                        result_queue.get_nowait()
+                    except queue_mod.Empty:
+                        break
+                for p in procs:
+                    p.join(timeout=0.05)
+            for p in procs:
+                if p.is_alive():
+                    p.terminate()
+                    p.join(timeout=2.0)
+            result_queue.close()
+            result_queue.join_thread()
+
+        stats["kept_hours"] = round(kept_sec / 3600.0, 4)
+        stats.update(final_info)
+        return stats
+    finally:
+        if tmp_dir is not None:
+            tmp_dir.cleanup()

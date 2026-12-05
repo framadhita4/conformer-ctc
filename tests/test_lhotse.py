@@ -873,6 +873,49 @@ class TestLhotseIntegration(unittest.TestCase):
                 audio = updated_cuts[0].load_audio()
                 self.assertEqual(audio.shape[0], 1)
 
+    def test_gs2_shar_worker_parallel_encoding_without_pnc(self):
+        import queue
+        import threading
+        from turboctc.prepare.lhotse.export_hf import _gs2_shar_worker
+
+        sr = 16000
+        wav = np.zeros(int(sr * 1.0), dtype=np.float32)
+        rows = [
+            {"id": "seg_0", "text": "selamat pagi 2024", "audio": {"array": wav, "sampling_rate": sr, "path": "a.wav"}},
+            {"id": "seg_short", "text": "pendek", "audio": {"array": np.zeros(1600, dtype=np.float32), "sampling_rate": sr, "path": "b.wav"}},
+            {"id": "seg_empty", "text": "", "audio": {"array": wav, "sampling_rate": sr, "path": "c.wav"}},
+        ]
+        q = queue.Queue()
+        stop_ev = threading.Event()
+        _gs2_shar_worker(
+            worker_id=0,
+            ds_shard=rows,
+            split="train",
+            tsv_map=None,
+            tsv_sqlite_path=None,
+            tok_model_path=None,
+            filter_ctc_invalid=False,
+            frame_rate_hz=12.5,
+            max_ctc_length_ratio=0.75,
+            min_duration_sec=0.5,
+            max_duration_sec=25.0,
+            text_mode="pnc",
+            numbers_to_words=True,
+            result_queue=q,
+            stop_event=stop_ev,
+        )
+        msgs = []
+        while not q.empty():
+            msgs.append(q.get_nowait())
+        kept = [m[1] for m in msgs if m[0] == "kept"]
+        self.assertEqual(len(kept), 1)
+        utt_id, norm_text, raw_text, has_pnc, dur, audio_bytes, dataset_name = kept[0]
+        self.assertEqual(utt_id, "seg_0")
+        self.assertIn("dua ribu dua puluh empat", norm_text)
+        self.assertFalse(has_pnc)
+        self.assertGreater(len(audio_bytes), 100)
+        self.assertEqual(dataset_name, "gigaspeech2_id_train")
+
 
 if __name__ == "__main__":
     unittest.main()
