@@ -1,16 +1,19 @@
 """Streaming Hugging Face dataset export to Lhotse Shar ."""
 
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 import io
 import json
 import multiprocessing as mp
 import os
 import pickle
 import queue as queue_mod
+import tarfile
 import tempfile
 import threading
 import time
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+import zlib
 
 from turboctc.data.lhotse import _require_lhotse
 from turboctc.prepare.io import (
@@ -514,6 +517,51 @@ def _put_queue_or_stop(result_queue: Any, item: Any, stop_event: Any) -> bool:
     return False
 
 
+_RECOVERABLE_STREAM_MSG_SUBSTRINGS = (
+    "unexpected end of data",
+    "incomplete read",
+    "incompleteread",
+    "timed out",
+    "timeout",
+    "connection",
+    "chunkedencoding",
+    "bad gzip",
+    "truncated",
+    "eof",
+)
+
+
+def _is_recoverable_stream_error(exc: Exception) -> bool:
+    """Return True for transient network or archive stream truncation errors."""
+    cur: Optional[BaseException] = exc
+    for _ in range(5):
+        if cur is None:
+            break
+        if isinstance(cur, (tarfile.TarError, EOFError, http.client.HTTPException, zlib.error)):
+            return True
+        if isinstance(cur, OSError) and not isinstance(cur, (FileNotFoundError, PermissionError)):
+            return True
+        msg = str(cur).lower()
+        if any(tok in msg for tok in _RECOVERABLE_STREAM_MSG_SUBSTRINGS):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _split_sub_shards(ds_shard: Any) -> List[Any]:
+    """Split a sharded HF IterableDataset into single-shard iterables for isolated retries."""
+    n_shards = int(getattr(ds_shard, "n_shards", 1) or 1)
+    if n_shards > 1 and hasattr(ds_shard, "shard"):
+        sub_shards: List[Any] = []
+        for s_idx in range(n_shards):
+            try:
+                sub_shards.append(ds_shard.shard(num_shards=n_shards, index=s_idx, contiguous=False))
+            except TypeError:
+                sub_shards.append(ds_shard.shard(num_shards=n_shards, index=s_idx))
+        return sub_shards
+    return [ds_shard]
+
+
 def _gs2_shar_worker(
     worker_id: int,
     ds_shard: Any,
@@ -530,6 +578,8 @@ def _gs2_shar_worker(
     numbers_to_words: Optional[bool],
     result_queue: Any,
     stop_event: Any,
+    max_stream_retries: int = 3,
+    retry_backoff_base_sec: float = 2.0,
 ) -> None:
     """Stream one GS2 HF shard in a separate process, filter, normalize, and encode 16kHz FLAC."""
     configure_worker_threads()
@@ -562,97 +612,137 @@ def _gs2_shar_worker(
         return _put_queue_or_stop(result_queue, ("drops", snapshot, seen_snap), stop_event)
 
     try:
+        sub_shards = _split_sub_shards(ds_shard)
         dataset_name = f"gigaspeech2_id_{split}"
-        for i, row in enumerate(ds_shard):
+        for s_idx, sub_shard in enumerate(sub_shards):
             if stop_event.is_set():
                 break
-
-            has_audio, raw_path = peek_hf_audio_path(row)
-            if not has_audio:
-                drop_counts["dropped_audio"] += 1
-                pending_drops += 1
-                seen_local += 1
-                continue
-
-            seg_id = extract_segment_id(row, raw_path, f"{split}_w{worker_id}_{i:08d}")
-            text = str(row.get("text") or row.get("sentence") or "")
-            if not text and tsv_lookup is not None:
-                text = tsv_lookup.lookup(seg_id, raw_path)
-                if not text:
-                    seen_local += 1
-                    if seen_local >= 256 and not _flush_drops():
-                        break
-                    continue
-
-            seen_local += 1
-            norm_text = normalize_text_for_mode(
-                text, text_mode=text_mode, numbers_to_words=numbers_to_words
-            )
-            if not norm_text:
-                drop_counts["dropped_empty_text"] += 1
-                pending_drops += 1
-                if pending_drops >= 64 and not _flush_drops():
+            skip_until = 0
+            for attempt in range(max_stream_retries + 1):
+                if stop_event.is_set():
                     break
-                continue
+                try:
+                    for i, row in enumerate(sub_shard):
+                        if stop_event.is_set():
+                            break
+                        if i < skip_until:
+                            continue
+                        skip_until = i + 1
 
-            extracted = extract_hf_audio(row)
-            if extracted is None:
-                drop_counts["dropped_audio"] += 1
-                pending_drops += 1
-                if pending_drops >= 64 and not _flush_drops():
+                        has_audio, raw_path = peek_hf_audio_path(row)
+                        if not has_audio:
+                            drop_counts["dropped_audio"] += 1
+                            pending_drops += 1
+                            seen_local += 1
+                            continue
+
+                        fallback_seg_id = (
+                            f"{split}_w{worker_id}_{i:08d}"
+                            if len(sub_shards) == 1
+                            else f"{split}_w{worker_id}_s{s_idx}_{i:08d}"
+                        )
+                        seg_id = extract_segment_id(row, raw_path, fallback_seg_id)
+                        text = str(row.get("text") or row.get("sentence") or "")
+                        if not text and tsv_lookup is not None:
+                            text = tsv_lookup.lookup(seg_id, raw_path)
+                            if not text:
+                                seen_local += 1
+                                if seen_local >= 256 and not _flush_drops():
+                                    break
+                                continue
+
+                        seen_local += 1
+                        norm_text = normalize_text_for_mode(
+                            text, text_mode=text_mode, numbers_to_words=numbers_to_words
+                        )
+                        if not norm_text:
+                            drop_counts["dropped_empty_text"] += 1
+                            pending_drops += 1
+                            if pending_drops >= 64 and not _flush_drops():
+                                break
+                            continue
+
+                        extracted = extract_hf_audio(row)
+                        if extracted is None:
+                            drop_counts["dropped_audio"] += 1
+                            pending_drops += 1
+                            if pending_drops >= 64 and not _flush_drops():
+                                break
+                            continue
+
+                        dur = float(extracted["duration"])
+                        if dur < min_duration_sec or dur > max_duration_sec:
+                            drop_counts["dropped_duration"] += 1
+                            pending_drops += 1
+                            if pending_drops >= 64 and not _flush_drops():
+                                break
+                            continue
+
+                        if tokenizer is not None:
+                            tok_ids = tokenizer.encode(norm_text)
+                            if not is_ctc_length_valid(
+                                dur, tok_ids, frame_rate_hz=frame_rate_hz, max_length_ratio=max_ctc_length_ratio
+                            ):
+                                drop_counts["dropped_ctc_length"] += 1
+                                pending_drops += 1
+                                if pending_drops >= 64 and not _flush_drops():
+                                    break
+                                continue
+
+                        audio_path = extracted.get("path")
+                        utt_id = extract_segment_id(row, audio_path, seg_id).replace("/", "_")
+                        sample: Dict[str, Any] = {
+                            "id": utt_id,
+                            "sample_rate": extracted["sample_rate"],
+                            "duration": dur,
+                            "text": text,
+                            "dataset": dataset_name,
+                        }
+                        if "audio_array" in extracted:
+                            sample["audio_array"] = extracted["audio_array"]
+                        else:
+                            sample["audio_bytes"] = extracted["audio_bytes"]
+                            sample["audio_ext"] = extracted["audio_ext"]
+                            sample["channels"] = extracted.get("channels", 1)
+
+                        try:
+                            audio_bytes, _ = encode_sample_audio_to_bytes(sample, target_sr=16000)
+                        except Exception:
+                            drop_counts["dropped_audio"] += 1
+                            pending_drops += 1
+                            if pending_drops >= 64 and not _flush_drops():
+                                break
+                            continue
+
+                        if not _flush_drops():
+                            break
+                        has_pnc = (text_mode == "pnc") and has_pnc_formatting(norm_text)
+                        payload = (utt_id, norm_text, text, has_pnc, dur, audio_bytes, dataset_name)
+                        if not _put_queue_or_stop(result_queue, ("kept", payload), stop_event):
+                            break
                     break
-                continue
-
-            dur = float(extracted["duration"])
-            if dur < min_duration_sec or dur > max_duration_sec:
-                drop_counts["dropped_duration"] += 1
-                pending_drops += 1
-                if pending_drops >= 64 and not _flush_drops():
+                except Exception as exc:
+                    if stop_event.is_set() or not _is_recoverable_stream_error(exc):
+                        raise
+                    if attempt < max_stream_retries:
+                        backoff = min(retry_backoff_base_sec * (2.0 ** attempt), 8.0)
+                        print(
+                            f"[Lhotse Shar Export] Warning: worker {worker_id} shard "
+                            f"{s_idx + 1}/{len(sub_shards)} stream error ({exc}); "
+                            f"retrying ({attempt + 1}/{max_stream_retries}) in {backoff:.1f}s...",
+                            flush=True,
+                        )
+                        deadline = time.monotonic() + backoff
+                        while not stop_event.is_set() and time.monotonic() < deadline:
+                            time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+                        continue
+                    print(
+                        f"[Lhotse Shar Export] Warning: worker {worker_id} shard "
+                        f"{s_idx + 1}/{len(sub_shards)} failed after {max_stream_retries} retries "
+                        f"({exc}); skipping remainder of shard.",
+                        flush=True,
+                    )
                     break
-                continue
-
-            if tokenizer is not None:
-                tok_ids = tokenizer.encode(norm_text)
-                if not is_ctc_length_valid(
-                    dur, tok_ids, frame_rate_hz=frame_rate_hz, max_length_ratio=max_ctc_length_ratio
-                ):
-                    drop_counts["dropped_ctc_length"] += 1
-                    pending_drops += 1
-                    if pending_drops >= 64 and not _flush_drops():
-                        break
-                    continue
-
-            audio_path = extracted.get("path")
-            utt_id = extract_segment_id(row, audio_path, seg_id).replace("/", "_")
-            sample: Dict[str, Any] = {
-                "id": utt_id,
-                "sample_rate": extracted["sample_rate"],
-                "duration": dur,
-                "text": text,
-                "dataset": dataset_name,
-            }
-            if "audio_array" in extracted:
-                sample["audio_array"] = extracted["audio_array"]
-            else:
-                sample["audio_bytes"] = extracted["audio_bytes"]
-                sample["audio_ext"] = extracted["audio_ext"]
-                sample["channels"] = extracted.get("channels", 1)
-
-            try:
-                audio_bytes, _ = encode_sample_audio_to_bytes(sample, target_sr=16000)
-            except Exception:
-                drop_counts["dropped_audio"] += 1
-                pending_drops += 1
-                if pending_drops >= 64 and not _flush_drops():
-                    break
-                continue
-
-            if not _flush_drops():
-                break
-            has_pnc = (text_mode == "pnc") and has_pnc_formatting(norm_text)
-            payload = (utt_id, norm_text, text, has_pnc, dur, audio_bytes, dataset_name)
-            if not _put_queue_or_stop(result_queue, ("kept", payload), stop_event):
-                break
 
         if not stop_event.is_set():
             _flush_drops()
