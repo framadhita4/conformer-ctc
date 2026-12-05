@@ -12,7 +12,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Optional, Set, Tuple
 import zlib
 
 from turboctc.data.lhotse import _require_lhotse
@@ -401,6 +401,7 @@ def export_samples_to_lhotse_shar(
                 keep_cuts_local=keep_cuts_local,
                 shard_offset=effective_shard_offset,
             )
+            prev_closed_shards = 0
             for idx, sample in enumerate(_iter_prefetched()):
                 if idx < resume_seen:
                     continue
@@ -421,7 +422,9 @@ def export_samples_to_lhotse_shar(
                 batch_buf.append((utt_id, sample))
                 if len(batch_buf) >= eff_batch:
                     _flush_buffer(writer, tracker, pool)
-                    _save_state(effective_shard_offset + len(tracker.cut_names))
+                    if len(tracker.cut_names) > prev_closed_shards:
+                        prev_closed_shards = len(tracker.cut_names)
+                        _save_state(effective_shard_offset + prev_closed_shards)
 
             if not stop_requested:
                 _flush_buffer(writer, tracker, pool)
@@ -580,6 +583,8 @@ def _gs2_shar_worker(
     stop_event: Any,
     max_stream_retries: int = 3,
     retry_backoff_base_sec: float = 2.0,
+    skip_utt_ids: Optional[FrozenSet[str]] = None,
+    completed_sub_shards: Optional[FrozenSet[str]] = None,
 ) -> None:
     """Stream one GS2 HF shard in a separate process, filter, normalize, and encode 16kHz FLAC."""
     configure_worker_threads()
@@ -617,7 +622,11 @@ def _gs2_shar_worker(
         for s_idx, sub_shard in enumerate(sub_shards):
             if stop_event.is_set():
                 break
+            shard_tag = f"{worker_id}:{s_idx}"
+            if completed_sub_shards and shard_tag in completed_sub_shards:
+                continue
             skip_until = 0
+            shard_completed = False
             for attempt in range(max_stream_retries + 1):
                 if stop_event.is_set():
                     break
@@ -642,6 +651,11 @@ def _gs2_shar_worker(
                             else f"{split}_w{worker_id}_s{s_idx}_{i:08d}"
                         )
                         seg_id = extract_segment_id(row, raw_path, fallback_seg_id)
+                        if skip_utt_ids and seg_id.replace("/", "_") in skip_utt_ids:
+                            seen_local += 1
+                            if seen_local >= 256 and not _flush_drops():
+                                break
+                            continue
                         text = str(row.get("text") or row.get("sentence") or "")
                         if not text and tsv_lookup is not None:
                             text = tsv_lookup.lookup(seg_id, raw_path)
@@ -720,6 +734,7 @@ def _gs2_shar_worker(
                         payload = (utt_id, norm_text, text, has_pnc, dur, audio_bytes, dataset_name)
                         if not _put_queue_or_stop(result_queue, ("kept", payload), stop_event):
                             break
+                    shard_completed = not stop_event.is_set()
                     break
                 except Exception as exc:
                     if stop_event.is_set() or not _is_recoverable_stream_error(exc):
@@ -742,6 +757,9 @@ def _gs2_shar_worker(
                         f"({exc}); skipping remainder of shard.",
                         flush=True,
                     )
+                    break
+            if shard_completed and not stop_event.is_set():
+                if not _put_queue_or_stop(result_queue, ("shard_done", shard_tag), stop_event):
                     break
 
         if not stop_event.is_set():
@@ -783,19 +801,24 @@ def export_gs2_hf_parallel_to_lhotse_shar(
 ) -> Optional[Dict[str, Any]]:
     """Multi-process sharded HF streaming + FLAC encoding for GS2 (`pnc_mode='none'`).
 
-    Returns `None` if `num_workers <= 1`, `n_shards < 2`, `resume` has prior progress,
-    or the dataset cannot be pickled for `spawn` workers.
+    Returns `None` if `num_workers <= 1`, `n_shards < 2`, `resume` points to a
+    non-parallel `export_state.json`, or the dataset cannot be pickled for `spawn` workers.
     """
     workers = resolve_num_workers(num_workers)
     if workers <= 1:
         return None
 
     state_path = os.path.join(output_dir, "export_state.json")
+    kept_ids_path = os.path.join(output_dir, "export_kept_ids.txt")
+    saved_state: Optional[Dict[str, Any]] = None
     if resume and os.path.exists(state_path):
         try:
             with open(state_path, "r", encoding="utf-8") as sf:
-                if int(json.load(sf).get("seen", 0)) > 0:
+                loaded_state = json.load(sf)
+            if int(loaded_state.get("seen", 0)) > 0:
+                if loaded_state.get("mode") != "gs2_parallel":
                     return None
+                saved_state = loaded_state
         except Exception:
             pass
 
@@ -890,11 +913,72 @@ def export_gs2_hf_parallel_to_lhotse_shar(
             "dropped_audio": 0,
         }
         kept_sec = 0.0
+        effective_shard_offset = int(shard_offset)
+        completed_shards: Set[str] = set()
+        skip_utt_ids: Set[str] = set()
+
+        if saved_state is not None:
+            stats["seen"] = int(saved_state.get("seen", 0))
+            stats["kept_cuts"] = int(saved_state.get("kept_cuts", 0))
+            kept_sec = float(saved_state.get("kept_sec", 0.0))
+            stats["dropped_duration"] = int(saved_state.get("dropped_duration", 0))
+            stats["dropped_empty_text"] = int(saved_state.get("dropped_empty_text", 0))
+            stats["dropped_ctc_length"] = int(saved_state.get("dropped_ctc_length", 0))
+            stats["dropped_audio"] = int(saved_state.get("dropped_audio", 0))
+            effective_shard_offset = max(effective_shard_offset, int(saved_state.get("next_shard_offset", 0)))
+            if int(saved_state.get("effective_workers", 0)) == effective_workers:
+                completed_shards = set(saved_state.get("completed_shards") or [])
+            if os.path.exists(kept_ids_path):
+                with open(kept_ids_path, "r", encoding="utf-8") as kf:
+                    skip_utt_ids = {line.strip() for line in kf if line.strip()}
+            print(
+                f"[Lhotse Shar Export] Resuming parallel GS2 from seen={stats['seen']:,}, "
+                f"kept={stats['kept_cuts']:,} ({kept_sec/3600.0:.2f}h), "
+                f"shard_offset={effective_shard_offset}, completed_shards={len(completed_shards)}, "
+                f"skip_ids={len(skip_utt_ids):,}",
+                flush=True,
+            )
+
+        closed_kept_cuts = stats["kept_cuts"]
+        closed_kept_sec = kept_sec
+
+        def _append_kept_ids(ids_to_write: List[str]) -> None:
+            if not ids_to_write:
+                return
+            with open(kept_ids_path, "a", encoding="utf-8") as kf:
+                kf.write("\n".join(ids_to_write) + "\n")
+                kf.flush()
+
+        def _save_parallel_state(next_offset: int, saved_kept_cuts: int, saved_kept_sec: float) -> None:
+            tmp_path = f"{state_path}.tmp"
+            payload = {
+                "mode": "gs2_parallel",
+                "effective_workers": effective_workers,
+                "seen": stats["seen"],
+                "kept_cuts": saved_kept_cuts,
+                "kept_sec": saved_kept_sec,
+                "next_shard_offset": next_offset,
+                "dropped_duration": stats["dropped_duration"],
+                "dropped_empty_text": stats["dropped_empty_text"],
+                "dropped_ctc_length": stats["dropped_ctc_length"],
+                "dropped_audio": stats["dropped_audio"],
+                "completed_shards": sorted(completed_shards),
+            }
+            with open(tmp_path, "w", encoding="utf-8") as sf:
+                json.dump(payload, sf)
+            os.replace(tmp_path, state_path)
+
+        frozen_skip_ids = frozenset(skip_utt_ids) if skip_utt_ids else None
         mp_ctx = mp.get_context("spawn")
         result_queue = mp_ctx.Queue(maxsize=effective_workers * 8)
         stop_event = mp_ctx.Event()
         procs: List[mp.Process] = []
         for wid, ds_shard in enumerate(sharded_datasets):
+            worker_completed = (
+                frozenset(s for s in completed_shards if s.startswith(f"{wid}:"))
+                if completed_shards
+                else None
+            )
             p = mp_ctx.Process(
                 target=_gs2_shar_worker,
                 args=(
@@ -913,6 +997,10 @@ def export_gs2_hf_parallel_to_lhotse_shar(
                     numbers_to_words,
                     result_queue,
                     stop_event,
+                    3,
+                    2.0,
+                    frozen_skip_ids,
+                    worker_completed,
                 ),
             )
             p.start()
@@ -920,12 +1008,15 @@ def export_gs2_hf_parallel_to_lhotse_shar(
 
         done_workers = 0
         final_info: Dict[str, Any] = {}
+        pending_shard_ids: List[str] = []
+        pending_shard_durs: List[float] = []
+        prev_closed_shards = 0
         try:
             with SharWriter(
                 output_dir=output_dir,
                 fields={"recording": audio_format},
                 shard_size=shard_size,
-                shard_offset=int(shard_offset),
+                shard_offset=effective_shard_offset,
             ) as writer:
                 tracker = _SharUploadTracker(
                     writer=writer,
@@ -933,7 +1024,7 @@ def export_gs2_hf_parallel_to_lhotse_shar(
                     audio_format=audio_format,
                     uploader=uploader,
                     keep_cuts_local=keep_cuts_local,
-                    shard_offset=int(shard_offset),
+                    shard_offset=effective_shard_offset,
                 )
                 while done_workers < effective_workers:
                     try:
@@ -979,7 +1070,23 @@ def export_gs2_hf_parallel_to_lhotse_shar(
                         )
                         stats["kept_cuts"] += 1
                         kept_sec += dur
+                        pending_shard_ids.append(utt_id)
+                        pending_shard_durs.append(dur)
                         tracker.enqueue_closed()
+                        if len(tracker.cut_names) > prev_closed_shards:
+                            prev_closed_shards = len(tracker.cut_names)
+                            flushed_ids = pending_shard_ids[:-1]
+                            flushed_durs = pending_shard_durs[:-1]
+                            pending_shard_ids = pending_shard_ids[-1:]
+                            pending_shard_durs = pending_shard_durs[-1:]
+                            _append_kept_ids(flushed_ids)
+                            closed_kept_cuts += len(flushed_ids)
+                            closed_kept_sec += sum(flushed_durs)
+                            _save_parallel_state(
+                                effective_shard_offset + prev_closed_shards,
+                                closed_kept_cuts,
+                                closed_kept_sec,
+                            )
                         if log_every > 0 and stats["kept_cuts"] % log_every == 0:
                             print(
                                 f"[Lhotse Shar Export] kept={stats['kept_cuts']:,} ({kept_sec/3600.0:.2f}h) "
@@ -991,6 +1098,8 @@ def export_gs2_hf_parallel_to_lhotse_shar(
                         stats["seen"] += seen_cnt
                         for dk, cnt in drop_dict.items():
                             stats[dk] += cnt
+                    elif kind == "shard_done":
+                        completed_shards.add(str(msg[1]))
                     elif kind == "done":
                         done_workers += 1
                     elif kind == "error":
@@ -998,6 +1107,12 @@ def export_gs2_hf_parallel_to_lhotse_shar(
                         raise RuntimeError(msg[1])
 
             final_info = tracker.finalize(kept_cuts=stats["kept_cuts"], kept_sec=kept_sec)
+            _append_kept_ids(pending_shard_ids)
+            _save_parallel_state(
+                effective_shard_offset + len(tracker.cut_names),
+                stats["kept_cuts"],
+                kept_sec,
+            )
         finally:
             stop_event.set()
             deadline = time.monotonic() + 5.0

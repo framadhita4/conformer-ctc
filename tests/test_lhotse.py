@@ -1026,6 +1026,56 @@ class TestLhotseIntegration(unittest.TestCase):
             msgs2.append(q2.get_nowait())
         self.assertTrue(any(m[0] == "error" and "fatal bug" in m[1] for m in msgs2))
 
+    def test_gs2_shar_worker_resume_skips_completed_shards_and_utt_ids(self):
+        import queue
+        import threading
+        from turboctc.prepare.lhotse.export_hf import _gs2_shar_worker
+
+        sr = 16000
+        wav = np.zeros(int(sr * 1.0), dtype=np.float32)
+
+        class _MultiShard:
+            n_shards = 2
+
+            def __init__(self, shards):
+                self._shards = shards
+
+            def shard(self, num_shards, index, contiguous=False):
+                return self._shards[index]
+
+        row_a = {"id": "seg_a", "text": "selamat pagi", "audio": {"array": wav, "sampling_rate": sr, "path": "a.wav"}}
+        row_b = {"id": "seg_b", "text": "selamat siang", "audio": {"array": wav, "sampling_rate": sr, "path": "b.wav"}}
+        row_c = {"id": "seg_c", "text": "selamat malam", "audio": {"array": wav, "sampling_rate": sr, "path": "c.wav"}}
+
+        ds_shard = _MultiShard([[row_a], [row_b, row_c]])
+        q = queue.Queue()
+        _gs2_shar_worker(
+            worker_id=2,
+            ds_shard=ds_shard,
+            split="train",
+            tsv_map=None,
+            tsv_sqlite_path=None,
+            tok_model_path=None,
+            filter_ctc_invalid=False,
+            frame_rate_hz=12.5,
+            max_ctc_length_ratio=0.75,
+            min_duration_sec=0.5,
+            max_duration_sec=25.0,
+            text_mode="pnc",
+            numbers_to_words=True,
+            result_queue=q,
+            stop_event=threading.Event(),
+            skip_utt_ids=frozenset({"seg_b"}),
+            completed_sub_shards=frozenset({"2:0"}),
+        )
+        msgs = []
+        while not q.empty():
+            msgs.append(q.get_nowait())
+        kept_ids = [m[1][0] for m in msgs if m[0] == "kept"]
+        shard_done = [m[1] for m in msgs if m[0] == "shard_done"]
+        self.assertEqual(kept_ids, ["seg_c"])
+        self.assertEqual(shard_done, ["2:1"])
+
 
 if __name__ == "__main__":
     unittest.main()
