@@ -13,33 +13,30 @@ from turboctc.hydra_config import (
     register_hydra_configs,
     to_dataclass,
 )
-from turboctc.prepare.lhotse_export_hf import (
+from turboctc.prepare.lhotse.export_hf import (
     _build_hf_sample_iterator,
-    _detect_hf_num_slices,
-    _parallel_export_worker_main,
-    _run_parallel_export_hf_shar,
     _write_sample_batch_to_shar,
     export_samples_to_lhotse_shar,
 )
-from turboctc.prepare.lhotse_pnc import (
+from turboctc.prepare.lhotse.pnc import (
     _apply_pnc_to_texts,
     _build_restore_uploader,
     _build_restorer_and_cache,
     restore_pnc_for_lhotse_cuts,
 )
-from turboctc.prepare.lhotse_shar import (
+from turboctc.prepare.lhotse.shar import (
     _SharUploadTracker,
     _maybe_create_uploader,
     _write_shar_index_file,
     convert_tar_shards_to_lhotse_shar,
     export_lhotse_shar,
 )
-from turboctc.prepare.lhotse_subset import (
+from turboctc.prepare.lhotse.subset import (
     convert_manifest_to_lhotse_cuts,
     create_lhotse_proxy_subset,
     prepare_gigaspeech2_lhotse,
 )
-from turboctc.prepare.lhotse_tokenizer import (
+from turboctc.prepare.lhotse.tokenizer import (
     _iter_shar_cut_entries,
     _round_robin_iters,
     export_lhotse_text_corpus,
@@ -185,8 +182,6 @@ def _parse_args() -> argparse.Namespace:
     p_exp.add_argument("--tokenizer", type=str, default=None)
     p_exp.add_argument("--filter_ctc_invalid", action="store_true")
     p_exp.add_argument("--num_workers", type=int, default=1, help="Parallel worker threads for audio decoding/encoding while sharing 1 PNC GPU model")
-    p_exp.add_argument("--num_gpu_workers", type=int, default=1, help="Spawn N persistent GPU worker processes (each loads 1 PNC model) pulling shard-sized batches from a shared queue")
-    p_exp.add_argument("--shard_stride", type=int, default=10000, help="Shard offset stride between parallel --num_gpu_workers processes")
     p_exp.add_argument("--resume", action="store_true", help="Resume export-hf-shar from export_state.json in output_dir")
     _add_hf_upload_args(p_exp)
 
@@ -194,6 +189,7 @@ def _parse_args() -> argparse.Namespace:
     p_pnc.add_argument("--cuts", type=str, default=None)
     p_pnc.add_argument("--shar_dir", type=str, default=None)
     p_pnc.add_argument("--output_manifest", type=str, default=None)
+    p_pnc.add_argument("--output_dir", type=str, default=None, help="Optional local output dir for restored `cuts.*.jsonl*` (useful with `hf://` without re-uploading)")
     p_pnc.add_argument("--pnc_model", type=str, default=DEFAULT_PNC_MODEL)
     p_pnc.add_argument("--pnc_mode", choices=["always", "if_missing"], default="always")
     p_pnc.add_argument("--pnc_cache_db", type=str, default=None)
@@ -280,48 +276,6 @@ def run_lhotse_prep_from_config(cfg: LhotsePrepConfig) -> Dict[str, Any]:
         return {k: len(v) for k, v in out.items()}
 
     if cfg.action == "export-hf-shar":
-        if int(getattr(cfg, "num_gpu_workers", 1)) > 1:
-            return _run_parallel_export_hf_shar(
-                num_gpu_workers=int(cfg.num_gpu_workers),
-                shard_stride=int(getattr(cfg, "shard_stride", 10000)),
-                hf_slice=cfg.hf_slice,
-                source=cfg.source,
-                output_dir=cfg.output_dir,
-                split=cfg.split,
-                yodas_config=cfg.yodas_config,
-                yodas_require_pnc=cfg.yodas_require_pnc,
-                cv_source=cfg.cv_source,
-                cv_dir=cfg.cv_dir,
-                cv_tsv=cfg.cv_tsv,
-                cv_hf_repo=cfg.cv_hf_repo,
-                cv_hf_config=cfg.cv_hf_config,
-                cv_min_up_votes=cfg.cv_min_up_votes,
-                cv_max_down_votes=cfg.cv_max_down_votes,
-                min_duration=cfg.min_duration_sec,
-                max_duration=cfg.max_duration_sec,
-                max_hours=cfg.max_hours,
-                max_samples=cfg.max_samples,
-                audio_format=cfg.audio_format,
-                shard_size=cfg.shard_size,
-                text_mode=cfg.text_mode,
-                no_numbers_to_words=(not num_to_words),
-                pnc_model=cfg.pnc_model,
-                pnc_mode=cfg.pnc_mode,
-                pnc_cache_db=cfg.pnc_cache_db,
-                pnc_batch_size=cfg.pnc_batch_size,
-                pnc_device=cfg.pnc_device,
-                pnc_dtype=cfg.pnc_dtype,
-                tokenizer=cfg.tokenizer_path,
-                filter_ctc_invalid=cfg.filter_ctc_invalid,
-                num_workers=cfg.num_jobs,
-                resume=cfg.resume,
-                hf_repo=cfg.hf_repo,
-                hf_path_prefix=cfg.hf_path_prefix,
-                no_delete_after_upload=(not cfg.delete_after_upload),
-                keep_cuts_local=cfg.keep_cuts_local,
-                max_pending_uploads=cfg.max_pending_uploads,
-                shard_offset=cfg.shard_offset,
-            )
         samples, default_ds = _build_hf_sample_iterator(
             source=cfg.source,
             split=cfg.split,
@@ -384,13 +338,6 @@ def run_lhotse_prep_from_config(cfg: LhotsePrepConfig) -> Dict[str, Any]:
                 cache_store.close()
 
     if cfg.action == "restore-pnc":
-        uploader = _build_restore_uploader(
-            hf_repo=cfg.hf_repo,
-            hf_path_prefix=cfg.hf_path_prefix,
-            shar_dir=cfg.shar_dir,
-            fallback_path=(cfg.output_manifest or cfg.cuts_path),
-            max_pending_uploads=cfg.max_pending_uploads,
-        )
         return restore_pnc_for_lhotse_cuts(
             cuts_path=cfg.cuts_path,
             shar_dir=cfg.shar_dir,
@@ -402,7 +349,9 @@ def run_lhotse_prep_from_config(cfg: LhotsePrepConfig) -> Dict[str, Any]:
             numbers_to_words=num_to_words,
             device=cfg.pnc_device,
             dtype=cfg.pnc_dtype,
-            uploader=uploader,
+            hf_repo=cfg.hf_repo,
+            hf_path_prefix=cfg.hf_path_prefix,
+            max_pending_uploads=cfg.max_pending_uploads,
         )
 
     if cfg.action == "train-tokenizer":
@@ -528,50 +477,6 @@ def main() -> None:
             print(json.dumps({k: len(v) for k, v in out.items()}), flush=True)
     elif args.command == "export-hf-shar":
         num_to_words = not args.no_numbers_to_words
-        if int(args.num_gpu_workers) > 1:
-            stats = _run_parallel_export_hf_shar(
-                num_gpu_workers=int(args.num_gpu_workers),
-                shard_stride=int(args.shard_stride),
-                hf_slice=args.hf_slice,
-                source=args.source,
-                output_dir=args.output_dir,
-                split=args.split,
-                yodas_config=args.yodas_config,
-                yodas_require_pnc=args.yodas_require_pnc,
-                cv_source=args.cv_source,
-                cv_dir=args.cv_dir,
-                cv_tsv=args.cv_tsv,
-                cv_hf_repo=args.cv_hf_repo,
-                cv_hf_config=args.cv_hf_config,
-                cv_min_up_votes=args.cv_min_up_votes,
-                cv_max_down_votes=args.cv_max_down_votes,
-                min_duration=args.min_duration,
-                max_duration=args.max_duration,
-                max_hours=args.max_hours,
-                max_samples=args.max_samples,
-                audio_format=args.audio_format,
-                shard_size=args.shard_size,
-                text_mode=args.text_mode,
-                no_numbers_to_words=args.no_numbers_to_words,
-                pnc_model=args.pnc_model,
-                pnc_mode=args.pnc_mode,
-                pnc_cache_db=args.pnc_cache_db,
-                pnc_batch_size=args.pnc_batch_size,
-                pnc_device=args.pnc_device,
-                pnc_dtype=args.pnc_dtype,
-                tokenizer=args.tokenizer,
-                filter_ctc_invalid=args.filter_ctc_invalid,
-                num_workers=args.num_workers,
-                resume=args.resume,
-                hf_repo=args.hf_repo,
-                hf_path_prefix=args.hf_path_prefix,
-                no_delete_after_upload=args.no_delete_after_upload,
-                keep_cuts_local=args.keep_cuts_local,
-                max_pending_uploads=args.max_pending_uploads,
-                shard_offset=args.shard_offset,
-            )
-            print(json.dumps(stats), flush=True)
-            return
         samples, default_ds = _build_hf_sample_iterator(
             source=args.source,
             split=args.split,
@@ -634,16 +539,11 @@ def main() -> None:
                 cache_store.close()
         print(json.dumps(stats), flush=True)
     elif args.command == "restore-pnc":
-        uploader = _build_restore_uploader(
-            hf_repo=args.hf_repo,
-            hf_path_prefix=args.hf_path_prefix,
-            shar_dir=args.shar_dir,
-            fallback_path=(args.output_manifest or args.cuts),
-        )
         stats = restore_pnc_for_lhotse_cuts(
             cuts_path=args.cuts,
             shar_dir=args.shar_dir,
             output_manifest=args.output_manifest,
+            output_dir=args.output_dir,
             pnc_model=args.pnc_model,
             pnc_mode=args.pnc_mode,
             pnc_cache_db=args.pnc_cache_db,
@@ -651,7 +551,8 @@ def main() -> None:
             numbers_to_words=(not args.no_numbers_to_words),
             device=args.pnc_device,
             dtype=args.pnc_dtype,
-            uploader=uploader,
+            hf_repo=args.hf_repo,
+            hf_path_prefix=args.hf_path_prefix,
         )
         print(json.dumps(stats), flush=True)
     elif args.command == "train-tokenizer":

@@ -139,6 +139,7 @@ def _iter_hf_gigaspeech2_id(
     split: str = "train",
     max_samples: Optional[int] = None,
     hf_slice: Optional[Tuple[int, int]] = None,
+    tsv_lookup: Optional[TsvLookup] = None,
 ) -> Iterator[Dict]:
     try:
         from datasets import load_dataset
@@ -150,11 +151,11 @@ def _iter_hf_gigaspeech2_id(
     hf_split, tsv_filename = _resolve_hf_split_and_tsv(split)
     ds = load_dataset("speechcolab/gigaspeech2", "id", split=hf_split, streaming=True)
     ds = cast_hf_audio_column(ds, decode=False)
+    n_shards = int(getattr(ds, "n_shards", 1) or 1)
     ds, row_mod, row_rem = _slice_hf_dataset(ds, hf_slice)
 
-    tsv_lookup: Optional[TsvLookup] = None
     tsv_load_failed = False
-    if tsv_filename is not None:
+    if tsv_lookup is None and tsv_filename is not None:
         try:
             print(f"[Gate 1] Loading HF transcript table `{tsv_filename}`...", flush=True)
             tsv_map = _load_hf_tsv_map(tsv_filename)
@@ -170,7 +171,12 @@ def _iter_hf_gigaspeech2_id(
     unmatched_tsv = 0
     warned_no_tsv_match = False
 
-    print(f"[Gate 1] Opening HuggingFace stream `speechcolab/gigaspeech2` (id/{hf_split})...", flush=True)
+    slice_info = (
+        f" slice={hf_slice[0]}/{hf_slice[1]} (n_shards={n_shards}, mode={'ds.shard' if row_mod == 1 else f'row%{row_mod}=={row_rem}'})"
+        if hf_slice is not None
+        else ""
+    )
+    print(f"[Gate 1] Opening HuggingFace stream `speechcolab/gigaspeech2` (id/{hf_split}){slice_info}...", flush=True)
     for i, row in enumerate(ds):
         if row_mod > 1 and (i % row_mod) != row_rem:
             continue
@@ -568,7 +574,12 @@ def _try_prepare_hf_parallel(
         ) from exc
 
     hf_split, tsv_filename = _resolve_hf_split_and_tsv(split)
-    print(f"[Gate 1] Opening HuggingFace stream `speechcolab/gigaspeech2` (id/{hf_split})...", flush=True)
+    slice_info = (
+        f" slice={hf_slice[0]}/{hf_slice[1]} (n_shards={n_shards}, mode={'ds.shard' if row_mod == 1 else f'row%{row_mod}=={row_rem}'})"
+        if hf_slice is not None
+        else ""
+    )
+    print(f"[Gate 1] Opening HuggingFace stream `speechcolab/gigaspeech2` (id/{hf_split}){slice_info}...", flush=True)
     ds = load_dataset("speechcolab/gigaspeech2", "id", split=hf_split, streaming=True)
     ds = cast_hf_audio_column(ds, decode=False)
     ds, row_mod, _ = _slice_hf_dataset(ds, hf_slice)

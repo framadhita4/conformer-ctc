@@ -297,6 +297,77 @@ def resolve_hf_shar_fields(uri: str) -> Tuple[Dict[str, List[str]], Optional[Dic
     return {"cuts": cut_sources, "recording": rec_sources}, index_meta
 
 
+def download_hf_shar_cuts_only(
+    uri: str,
+    dest_dir: str,
+) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """Download only `cuts.*.jsonl*` metadata from an `hf://` Shar URI without fetching audio `.tar`s."""
+    try:
+        import huggingface_hub as hf_hub
+    except ImportError as exc:
+        raise ImportError(
+            "`huggingface_hub` is required to download Lhotse Shar cuts from `hf://` URIs."
+        ) from exc
+
+    repo_id, subdir, revision = parse_hf_shar_uri(uri)
+    api = hf_hub.HfApi()
+    try:
+        all_files = list(api.list_repo_files(repo_id=repo_id, repo_type="dataset", revision=revision))
+    except Exception:
+        all_files = []
+
+    scoped_cuts = sorted(
+        rel
+        for rel in all_files
+        if posixpath.dirname(rel) == subdir and _extract_shar_shard_key(rel, "cuts") is not None
+    )
+    scoped_recs = sorted(
+        rel
+        for rel in all_files
+        if posixpath.dirname(rel) == subdir and _extract_shar_shard_key(rel, "recording") is not None
+    )
+
+    if not scoped_cuts:
+        default_idx_rel = posixpath.join(subdir, _HF_SHAR_INDEX_FILENAME) if subdir else _HF_SHAR_INDEX_FILENAME
+        fallback_meta = _try_read_hf_json_file(
+            repo_id=repo_id,
+            rel_path=default_idx_rel,
+            revision=revision,
+            hf_hub_download_fn=hf_hub.hf_hub_download,
+        )
+        if fallback_meta is not None:
+            raw_cuts = fallback_meta.get("cuts") or []
+            raw_recs = fallback_meta.get("recording") or []
+            if isinstance(raw_cuts, list) and raw_cuts:
+                scoped_cuts = [
+                    posixpath.join(subdir, str(name)) if subdir and "/" not in str(name) else str(name)
+                    for name in raw_cuts
+                ]
+            if isinstance(raw_recs, list) and raw_recs:
+                scoped_recs = [
+                    posixpath.join(subdir, str(name)) if subdir and "/" not in str(name) else str(name)
+                    for name in raw_recs
+                ]
+
+    if not scoped_cuts:
+        raise FileNotFoundError(f"No Lhotse Shar `cuts.*.jsonl*` files found at: {uri}")
+
+    os.makedirs(dest_dir, exist_ok=True)
+    manifest_pairs: List[Tuple[str, str]] = []
+    for rel in scoped_cuts:
+        local_cached = hf_hub.hf_hub_download(
+            repo_id=repo_id,
+            filename=rel,
+            repo_type="dataset",
+            revision=revision,
+        )
+        out_path = os.path.join(dest_dir, posixpath.basename(rel))
+        manifest_pairs.append((local_cached, out_path))
+
+    rec_names = [posixpath.basename(r) for r in scoped_recs]
+    return manifest_pairs, rec_names
+
+
 def _resolve_shar_dirs(spec: str) -> List[str]:
     """Expand comma-separated local paths/globs or `hf://` URIs to Lhotse Shar locations."""
     dirs: List[str] = []

@@ -784,6 +784,95 @@ class TestLhotseIntegration(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(remote_root, "gs2", "shar_index.json")))
             self.assertTrue(os.path.isfile(os.path.join(remote_root, "gs2", "cuts.000001.jsonl.gz")))
 
+    def test_two_stage_notebook_audio_and_local_restore_pnc_via_hf(self):
+        class _FakePncRestorer:
+            def restore_with_cache(self, items, cache_store=None):
+                out = []
+                for uid, text in items:
+                    words = text.strip().split()
+                    val = (" ".join([words[0].capitalize()] + words[1:]) + ".") if words else ""
+                    if cache_store is not None:
+                        cache_store.put_batch([(uid, val)])
+                    out.append(val)
+                return out
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sr = 16000
+            wav = np.zeros(int(sr * 0.8), dtype=np.float32)
+            remote_root = os.path.join(tmpdir, "hf_remote")
+            nb_dir = os.path.join(tmpdir, "notebook_gs2")
+            os.makedirs(remote_root, exist_ok=True)
+
+            def _mirror_upload(local_path: str, path_in_repo: str) -> None:
+                dest = os.path.join(remote_root, path_in_repo)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copy2(local_path, dest)
+
+            # Stage 1 (Notebook): process audio + raw text without P&C model, upload to HF, delete local
+            uploader_nb = HFShardUploader(
+                repo_id="user/indo-asr-shar",
+                base_dir=nb_dir,
+                delete_after_upload=True,
+                max_pending=1,
+                path_prefix="gs2",
+                upload_fn=_mirror_upload,
+            )
+            raw_samples = [
+                {"id": f"gs2_{i}", "text": f"selamat pagi indonesia {i + 1}", "audio_array": wav, "sample_rate": sr}
+                for i in range(4)
+            ]
+            exp_stats = export_samples_to_lhotse_shar(
+                samples=raw_samples,
+                output_dir=nb_dir,
+                shard_size=2,
+                text_mode="pnc",
+                pnc_mode="none",
+                numbers_to_words=True,
+                uploader=uploader_nb,
+                log_every=0,
+            )
+            self.assertEqual(exp_stats["kept_cuts"], 4)
+            self.assertFalse(os.path.exists(os.path.join(nb_dir, "cuts.000000.jsonl.gz")))
+
+            fake_hf = self._make_mock_hf_module(remote_root)
+            with mock.patch.dict("sys.modules", {"huggingface_hub": fake_hf}):
+                raw_cuts = list(load_lhotse_cuts(shar_dir="hf://user/indo-asr-shar/gs2"))
+                self.assertEqual(len(raw_cuts), 4)
+                self.assertFalse(raw_cuts[0].custom["has_pnc"])
+
+                # Stage 2 (Local): restore P&C directly from hf:// (downloads cuts only) & re-upload to HF
+                def _make_local_uploader(hf_repo, output_dir, hf_path_prefix=None, delete_after_upload=False, max_pending_uploads=2):
+                    return HFShardUploader(
+                        repo_id=hf_repo,
+                        base_dir=output_dir,
+                        delete_after_upload=delete_after_upload,
+                        max_pending=max_pending_uploads,
+                        path_prefix=hf_path_prefix,
+                        upload_fn=_mirror_upload,
+                    )
+
+                with mock.patch("turboctc.prepare.lhotse.pnc._maybe_create_uploader", side_effect=_make_local_uploader):
+                    rest_stats = restore_pnc_for_lhotse_cuts(
+                        shar_dir="hf://user/indo-asr-shar/gs2",
+                        restorer=_FakePncRestorer(),
+                        pnc_mode="always",
+                        pnc_cache_db=os.path.join(tmpdir, "local_pnc.sqlite"),
+                        pnc_batch_size=2,
+                        numbers_to_words=True,
+                    )
+                self.assertEqual(rest_stats["updated_cuts"], 4)
+                self.assertEqual(rest_stats["manifests_updated"], 2)
+                self.assertGreaterEqual(rest_stats["uploaded_files"], 3)  # 2 cuts + shar_index.json
+
+                updated_cuts = list(load_lhotse_cuts(shar_dir="hf://user/indo-asr-shar/gs2"))
+                self.assertEqual(len(updated_cuts), 4)
+                self.assertTrue(updated_cuts[0].custom["has_pnc"])
+                self.assertTrue(updated_cuts[0].supervisions[0].text.startswith("Selamat "))
+                self.assertTrue(updated_cuts[0].supervisions[0].text.endswith("."))
+                # Audio tar remains intact and decodable
+                audio = updated_cuts[0].load_audio()
+                self.assertEqual(audio.shape[0], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

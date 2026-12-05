@@ -40,7 +40,7 @@ turboctc/
 │   ├── pnc.py                    # Batched Horizon-Labs P&C truecaser + SQLite resume cache
 │   ├── sources.py                # Iterator GigaSpeech 2, Common Voice, & YODAS + interleaved exporter
 │   ├── gigaspeech2.py            # Gate 1: Prepare GigaSpeech 2 ID + train SentencePiece BPE
-│   ├── lhotse.py                 # Lhotse Shar export (GS2/CV/YODAS), restore-pnc, subset, & BPE training
+│   ├── lhotse/                   # Paket Lhotse Shar export (GS2/CV/YODAS), restore-pnc, subset, & BPE training
 │   ├── distill_teacher.py        # Precompute offline LLM teacher top-K logits & frozen lm_head
 │   ├── stage2_dataset.py         # Kurasi & mixing dataset Stage 2 (GS2 + Mozilla Common Voice)
 │   └── stage3_dataset.py         # Bank noise/RIR (MUSAN + SLR28), subset Stage 3, & dev set terdistorsi
@@ -139,15 +139,18 @@ Untuk skala penuh (~5.600 jam GigaSpeech 2 + Common Voice + YODAS), gunakan `--h
 
 ```bash
 # Pastikan sudah login Hugging Face (`hf auth login` / `HF_TOKEN`)
-# 1. Ekspor + streaming upload masing-masing corpus ke subpath terpisah (audio lokal otomatis dihapus setelah terunggah):
-#    - GigaSpeech 2 ID + restorasi P&C (Horizon-Labs/multilingual-punctuation-truecase-small + resume cache):
-python -m turboctc.prepare.lhotse export-hf-shar --source gs2 --split train --output_dir data/shar_pnc/gs2 --hf_repo <USER>/indo-asr-shar --hf_path_prefix gs2 --text_mode pnc --pnc_mode always --pnc_cache_db data/shar_pnc/gs2_pnc.sqlite --pnc_batch_size 128
+# 1. [Notebook / Colab / Kaggle] Proses & streaming upload audio ke HF tanpa model P&C (`--pnc_mode none`):
+#    - GigaSpeech 2 ID (audio + teks mentah):
+python -m turboctc.prepare.lhotse export-hf-shar --source gs2 --split train --output_dir data/shar_pnc/gs2 --hf_repo <USER>/indo-asr-shar --hf_path_prefix gs2 --text_mode pnc --pnc_mode none --num_workers 4 --resume
 #    - Mozilla Common Voice ID (pertahankan P&C asli, ekspansi angka ke kata):
 python -m turboctc.prepare.lhotse export-hf-shar --source cv --split validated --output_dir data/shar_pnc/cv --hf_repo <USER>/indo-asr-shar --hf_path_prefix cv --text_mode pnc --pnc_mode none
-#    - YODAS ID (manual captions id000; restore P&C otomatis bila ada baris tanpa P&C):
-python -m turboctc.prepare.lhotse export-hf-shar --source yodas --yodas_config id000 --output_dir data/shar_pnc/yodas --hf_repo <USER>/indo-asr-shar --hf_path_prefix yodas --text_mode pnc --pnc_mode if_missing --pnc_cache_db data/shar_pnc/yodas_pnc.sqlite
+#    - YODAS ID (manual captions id000, audio + teks mentah dulu):
+python -m turboctc.prepare.lhotse export-hf-shar --source yodas --yodas_config id000 --output_dir data/shar_pnc/yodas --hf_repo <USER>/indo-asr-shar --hf_path_prefix yodas --text_mode pnc --pnc_mode none --num_workers 4 --resume
 
-# (Opsional: tambahkan `--keep_cuts_local` bila ingin menyimpan `cuts.*.jsonl.gz` lokal untuk `restore-pnc` ulang lalu re-upload dengan `--hf_repo <USER>/indo-asr-shar --hf_path_prefix gs2`, atau paralelkan `--hf_slice 0:50% --shard_offset 0` & `--hf_slice 50%:100% --shard_offset 10000`)
+# 2. [Lokal] Jalankan restorasi P&C + normalisasi transkrip langsung dari `hf://` (hanya mengunduh `cuts.*.jsonl.gz`, tanpa mengunduh `.tar` audio, lalu otomatis re-upload ke HF):
+python -m turboctc.prepare.lhotse restore-pnc --shar_dir hf://<USER>/indo-asr-shar/gs2 --pnc_mode always --pnc_cache_db data/shar_pnc/gs2_pnc.sqlite --pnc_batch_size 128
+python -m turboctc.prepare.lhotse restore-pnc --shar_dir hf://<USER>/indo-asr-shar/yodas --pnc_mode if_missing --pnc_cache_db data/shar_pnc/yodas_pnc.sqlite --pnc_batch_size 128
+# (Opsional: tambahkan `--output_dir data/local_cuts/gs2` bila ingin menyimpan `cuts.*.jsonl.gz` lokal tanpa re-upload otomatis, atau `--hf_repo` untuk upload ke repo lain)
 
 # 2. Latih SentencePiece BPE P&C (2048) langsung streaming metadata `cuts.*.jsonl.gz` dari HF (tanpa unduh `.tar`):
 python -m turboctc.prepare.lhotse train-tokenizer --shar_dir "hf://<USER>/indo-asr-shar/gs2,hf://<USER>/indo-asr-shar/cv,hf://<USER>/indo-asr-shar/yodas" --output_prefix data/shar_pnc/spm_id_pnc --vocab_size 2048 --text_mode pnc
