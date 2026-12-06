@@ -519,6 +519,9 @@ class HFShardUploader:
 
     def close(self, extra_files: Sequence[str] = ()) -> None:
         if self.batch_commit:
+            if self._thread is not None and self._thread.is_alive():
+                self._queue.put(None)
+                self._thread.join()
             items: List[Tuple[str, str, bool]] = []
             for local_path, allow_delete in self._pending_batch:
                 if local_path and os.path.exists(local_path):

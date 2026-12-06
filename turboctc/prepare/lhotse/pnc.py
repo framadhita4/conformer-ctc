@@ -98,14 +98,16 @@ def _build_restore_uploader(
         if resolved_sdirs
         else os.path.dirname(os.path.abspath(fallback_path or "."))
     )
-    return _maybe_create_uploader(
+    uploader = _maybe_create_uploader(
         hf_repo=hf_repo,
         output_dir=base_dir,
         hf_path_prefix=hf_path_prefix,
         delete_after_upload=False,
         max_pending_uploads=max_pending_uploads,
-        batch_commit=True,
     )
+    if uploader is not None:
+        uploader.batch_commit = True
+    return uploader
 
 
 def restore_pnc_for_lhotse_cuts(
@@ -200,8 +202,9 @@ def restore_pnc_for_lhotse_cuts(
                         hf_path_prefix=target_prefix,
                         delete_after_upload=False,
                         max_pending_uploads=max_pending_uploads,
-                        batch_commit=True,
                     )
+                    if active_uploader is not None:
+                        active_uploader.batch_commit = True
                 print(f"[Restore P&C] Downloading HF Shar cut manifests from {hf_uri}...", flush=True)
                 manifest_pairs, hf_rec_names = download_hf_shar_cuts_only(hf_uri, work_dir)
                 print(
@@ -242,8 +245,9 @@ def restore_pnc_for_lhotse_cuts(
                         hf_path_prefix=hf_path_prefix,
                         delete_after_upload=False,
                         max_pending_uploads=max_pending_uploads,
-                        batch_commit=True,
                     )
+                    if active_uploader is not None:
+                        active_uploader.batch_commit = True
         else:
             assert cuts_path is not None
             resolved = _resolve_manifest_paths(cuts_path)
@@ -272,8 +276,9 @@ def restore_pnc_for_lhotse_cuts(
                     hf_path_prefix=hf_path_prefix,
                     delete_after_upload=False,
                     max_pending_uploads=max_pending_uploads,
-                    batch_commit=True,
                 )
+                if active_uploader is not None:
+                    active_uploader.batch_commit = True
 
         total_cuts = 0
         updated_cuts = 0
