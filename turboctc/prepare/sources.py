@@ -353,7 +353,7 @@ def iter_yodas_hf(
     slice_idx, num_slices = hf_slice if hf_slice is not None else (0, 1)
 
     for cfg_name in configs:
-        ds = load_dataset(repo_id, cfg_name, split=split, streaming=streaming)
+        ds = load_dataset(repo_id, cfg_name, split=split, streaming=streaming, trust_remote_code=True)
         ds = cast_hf_audio_column(ds, decode=True, sampling_rate=16000)
         for idx, row in enumerate(ds):
             if num_slices > 1 and (idx % num_slices) != slice_idx:
