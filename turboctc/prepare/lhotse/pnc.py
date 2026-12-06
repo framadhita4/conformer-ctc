@@ -3,6 +3,7 @@
 import glob
 import os
 import tempfile
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from turboctc.data.lhotse import (
@@ -129,13 +130,34 @@ def restore_pnc_for_lhotse_cuts(
     if not cuts_path and not shar_dir:
         raise ValueError("Provide either `cuts_path` or `shar_dir`.")
 
-    active_restorer = restorer or BatchedPunctuationTruecaser(
-        model_name=pnc_model,
-        device=device,
-        dtype=dtype,
-        batch_size=pnc_batch_size,
-        numbers_to_words=numbers_to_words,
-    )
+    t_start = time.monotonic()
+    if restorer is None:
+        print(
+            f"[Restore P&C] Loading P&C model `{pnc_model}` "
+            f"(mode={pnc_mode}, device={device or 'auto'}, dtype={dtype}, "
+            f"batch_size={pnc_batch_size}, numbers_to_words={numbers_to_words})...",
+            flush=True,
+        )
+        active_restorer = BatchedPunctuationTruecaser(
+            model_name=pnc_model,
+            device=device,
+            dtype=dtype,
+            batch_size=pnc_batch_size,
+            numbers_to_words=numbers_to_words,
+        )
+        print(
+            f"[Restore P&C] Model ready on {active_restorer.device} ({active_restorer.torch_dtype}).",
+            flush=True,
+        )
+    else:
+        active_restorer = restorer
+        print(
+            f"[Restore P&C] Starting P&C restoration (mode={pnc_mode}, batch_size={pnc_batch_size}, "
+            f"numbers_to_words={numbers_to_words})...",
+            flush=True,
+        )
+    if pnc_cache_db:
+        print(f"[Restore P&C] Using P&C cache DB: {pnc_cache_db}", flush=True)
     cache_store = PncCacheStore(pnc_cache_db) if pnc_cache_db else None
     resolved_sdirs: List[str] = []
     hf_tmp_dir: Optional[tempfile.TemporaryDirectory] = None
@@ -178,7 +200,12 @@ def restore_pnc_for_lhotse_cuts(
                         delete_after_upload=False,
                         max_pending_uploads=max_pending_uploads,
                     )
+                print(f"[Restore P&C] Downloading HF Shar cut manifests from {hf_uri}...", flush=True)
                 manifest_pairs, hf_rec_names = download_hf_shar_cuts_only(hf_uri, work_dir)
+                print(
+                    f"[Restore P&C] Downloaded {len(manifest_pairs)} cut manifest(s) from {hf_uri}.",
+                    flush=True,
+                )
             else:
                 if (active_uploader is not None or hf_repo) and len(resolved_sdirs) > 1:
                     raise ValueError(
@@ -195,7 +222,17 @@ def restore_pnc_for_lhotse_cuts(
                             else p
                         )
                         manifest_pairs.append((p, out_p))
+                print(
+                    f"[Restore P&C] Found {len(manifest_pairs)} local Shar cut manifest(s) "
+                    f"across {len(resolved_sdirs)} director(y/ies).",
+                    flush=True,
+                )
                 if active_uploader is None and hf_repo:
+                    print(
+                        f"[Restore P&C] Target HF repo: {hf_repo}"
+                        + (f" (prefix: {hf_path_prefix})" if hf_path_prefix else ""),
+                        flush=True,
+                    )
                     upload_base = os.path.abspath(output_dir) if output_dir is not None else resolved_sdirs[0]
                     active_uploader = _maybe_create_uploader(
                         hf_repo=hf_repo,
@@ -215,7 +252,16 @@ def restore_pnc_for_lhotse_cuts(
                 manifest_pairs = [(resolved[0], output_manifest)]
             else:
                 manifest_pairs = [(p, p) for p in resolved]
+            print(
+                f"[Restore P&C] Found {len(manifest_pairs)} CutSet manifest(s) matching {cuts_path}.",
+                flush=True,
+            )
             if active_uploader is None and hf_repo:
+                print(
+                    f"[Restore P&C] Target HF repo: {hf_repo}"
+                    + (f" (prefix: {hf_path_prefix})" if hf_path_prefix else ""),
+                    flush=True,
+                )
                 fallback_base = os.path.dirname(os.path.abspath(manifest_pairs[0][1]))
                 active_uploader = _maybe_create_uploader(
                     hf_repo=hf_repo,
@@ -231,7 +277,7 @@ def restore_pnc_for_lhotse_cuts(
         kept_sec_updated = 0.0
         eff_batch = max(16384, int(pnc_batch_size) * 32)
 
-        def _flush_cut_batch(buf: List[Any], writer) -> None:
+        def _flush_cut_batch(buf: List[Any], writer, manifest_label: str) -> None:
             nonlocal updated_cuts, skipped_empty, kept_sec_updated
             if not buf:
                 return
@@ -260,8 +306,17 @@ def restore_pnc_for_lhotse_cuts(
                 updated_cuts += 1
                 kept_sec_updated += float(getattr(cut, "duration", 0.0) or 0.0)
             buf.clear()
+            print(
+                f"[Restore P&C]   {manifest_label}: processed {total_cuts:,} cuts "
+                f"(updated={updated_cuts:,}, skipped_empty={skipped_empty:,}, "
+                f"{kept_sec_updated / 3600.0:.2f}h, {time.monotonic() - t_start:.1f}s)",
+                flush=True,
+            )
 
-        for in_path, out_path in manifest_pairs:
+        for manifest_idx, (in_path, out_path) in enumerate(manifest_pairs, start=1):
+            t_manifest = time.monotonic()
+            manifest_label = f"[{manifest_idx}/{len(manifest_pairs)}] {os.path.basename(in_path)}"
+            print(f"[Restore P&C] {manifest_label} -> {out_path}...", flush=True)
             out_dir = os.path.dirname(os.path.abspath(out_path))
             if out_dir:
                 os.makedirs(out_dir, exist_ok=True)
@@ -276,14 +331,26 @@ def restore_pnc_for_lhotse_cuts(
                     total_cuts += 1
                     cut_buf.append(cut)
                     if len(cut_buf) >= eff_batch:
-                        _flush_cut_batch(cut_buf, writer)
-                _flush_cut_batch(cut_buf, writer)
+                        _flush_cut_batch(cut_buf, writer, manifest_label)
+                _flush_cut_batch(cut_buf, writer, manifest_label)
             os.replace(tmp_path, out_path)
             if active_uploader is not None:
                 active_uploader.enqueue(out_path, allow_delete=False)
+                print(
+                    f"[Restore P&C] {manifest_label} wrote {out_path} "
+                    f"({time.monotonic() - t_manifest:.1f}s); enqueued for HF upload.",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[Restore P&C] {manifest_label} wrote {out_path} "
+                    f"({time.monotonic() - t_manifest:.1f}s).",
+                    flush=True,
+                )
 
         uploaded_files = 0
         if active_uploader is not None:
+            print("[Restore P&C] Finalizing HF upload (waiting for pending uploads)...", flush=True)
             extra: List[str] = []
             if shar_dir is not None and len(resolved_sdirs) == 1:
                 cut_names = [os.path.basename(out_p) for _, out_p in manifest_pairs]
@@ -311,6 +378,15 @@ def restore_pnc_for_lhotse_cuts(
             else:
                 active_uploader.close()
             uploaded_files = len(active_uploader.uploaded_files)
+            print(f"[Restore P&C] Uploaded {uploaded_files} file(s) to HF.", flush=True)
+
+        print(
+            f"[Restore P&C] Done: manifests={len(manifest_pairs)}, total_cuts={total_cuts:,}, "
+            f"updated_cuts={updated_cuts:,}, skipped_empty={skipped_empty:,}, "
+            f"duration={kept_sec_updated / 3600.0:.2f}h, uploaded={uploaded_files}, "
+            f"elapsed={time.monotonic() - t_start:.1f}s",
+            flush=True,
+        )
 
         return {
             "manifests_updated": len(manifest_pairs),

@@ -7,6 +7,7 @@ import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
+from torch.utils.data import DataLoader, Dataset
 
 from turboctc.preprocessing.text import _ANNOTATION_RE, normalize_indonesian_numbers
 
@@ -129,6 +130,88 @@ class PncCacheStore:
             self._conn = None
 
 
+def build_token_budget_batches(
+    lengths: Sequence[int],
+    max_tokens_per_batch: int = 32768,
+    max_batch_size: int = 512,
+) -> List[List[int]]:
+    """Group sequence indices sorted descending by length within a token budget per batch."""
+    sorted_idx = sorted(range(len(lengths)), key=lambda i: lengths[i], reverse=True)
+    batches: List[List[int]] = []
+    current_batch: List[int] = []
+    batch_max_len = 0
+
+    for idx in sorted_idx:
+        seq_len = max(1, int(lengths[idx]))
+        if not current_batch:
+            current_batch = [idx]
+            batch_max_len = seq_len
+        elif (
+            (len(current_batch) + 1) * batch_max_len <= max_tokens_per_batch
+            and len(current_batch) < max_batch_size
+        ):
+            current_batch.append(idx)
+        else:
+            batches.append(current_batch)
+            current_batch = [idx]
+            batch_max_len = seq_len
+
+    if current_batch:
+        batches.append(current_batch)
+    return batches
+
+
+class _WindowDataset(Dataset):
+    """Lightweight indexable dataset of tokenized window IDs for DataLoader prefetching."""
+
+    def __init__(self, window_ids: Sequence[Sequence[int]]) -> None:
+        self.window_ids = window_ids
+
+    def __len__(self) -> int:
+        return len(self.window_ids)
+
+    def __getitem__(self, idx: int) -> Tuple[int, Sequence[int]]:
+        return idx, self.window_ids[idx]
+
+
+class _WindowBatchCollator:
+    """Pad a batch of token ID windows with CLS/SEP and optional Tensor Core alignment."""
+
+    def __init__(
+        self,
+        cls_id: int,
+        sep_id: int,
+        pad_id: int,
+        pad_to_multiple_of: int = 8,
+    ) -> None:
+        self.cls_id = int(cls_id)
+        self.sep_id = int(sep_id)
+        self.pad_id = int(pad_id)
+        self.pad_to_multiple_of = max(1, int(pad_to_multiple_of))
+
+    def __call__(
+        self, batch: Sequence[Tuple[int, Sequence[int]]]
+    ) -> Tuple[List[int], List[int], torch.Tensor, torch.Tensor]:
+        indices = [idx for idx, _ in batch]
+        lengths = [len(ids) for _, ids in batch]
+        max_len = max(lengths) + 2
+        mult = self.pad_to_multiple_of
+        padded_len = ((max_len + mult - 1) // mult) * mult
+
+        bsz = len(batch)
+        input_ids = torch.full((bsz, padded_len), self.pad_id, dtype=torch.long)
+        attention_mask = torch.zeros((bsz, padded_len), dtype=torch.long)
+
+        for row_idx, ((_, ids), seq_len) in enumerate(zip(batch, lengths)):
+            input_ids[row_idx, 0] = self.cls_id
+            if seq_len > 0:
+                input_ids[row_idx, 1 : 1 + seq_len] = torch.as_tensor(ids, dtype=torch.long)
+            input_ids[row_idx, 1 + seq_len] = self.sep_id
+            attention_mask[row_idx, : 2 + seq_len] = 1
+
+        return indices, lengths, input_ids, attention_mask
+
+
 class BatchedPunctuationTruecaser:
     """Batched wrapper for Horizon-Labs token-classification P&C models (e.g. `multilingual-punctuation-truecase-small`)."""
 
@@ -143,6 +226,8 @@ class BatchedPunctuationTruecaser:
         overlap_tokens: int = 50,
         numbers_to_words: bool = True,
         compile_model: bool = False,
+        num_workers: Optional[int] = None,
+        prefetch_factor: int = 2,
         tokenizer: Optional[Any] = None,
         model: Optional[Any] = None,
     ) -> None:
@@ -165,11 +250,16 @@ class BatchedPunctuationTruecaser:
         else:
             self.device = torch.device(device)
         self.torch_dtype = _resolve_dtype(dtype, self.device)
+        if num_workers is None:
+            self.num_workers = min(2, os.cpu_count() or 1) if self.device.type == "cuda" else 0
+        else:
+            self.num_workers = max(0, int(num_workers))
+        self.prefetch_factor = max(1, int(prefetch_factor))
 
         if tokenizer is None or model is None:
             from transformers import AutoModelForTokenClassification, AutoTokenizer
 
-            self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+            self.tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
             model_kwargs: Dict[str, Any] = {}
             if self.device.type == "cuda":
                 model_kwargs["torch_dtype"] = self.torch_dtype
@@ -248,49 +338,6 @@ class BatchedPunctuationTruecaser:
             prev = end_pos
         return "".join(res) + clean_text[prev:]
 
-    def _forward_windows(
-        self, window_token_lists: Sequence[Sequence[int]]
-    ) -> List[List[int]]:
-        if not window_token_lists:
-            return []
-        bsz = len(window_token_lists)
-        lengths = [len(ids) for ids in window_token_lists]
-        max_len = max(lengths) + 2
-
-        pin = self.device.type == "cuda"
-        rows = [
-            [self.cls_id, *ids, self.sep_id, *([self.pad_id] * (max_len - l - 2))]
-            for ids, l in zip(window_token_lists, lengths)
-        ]
-        mask_rows = [
-            [1] * (l + 2) + [0] * (max_len - l - 2)
-            for l in lengths
-        ]
-        input_ids = torch.tensor(rows, dtype=torch.long)
-        attention_mask = torch.tensor(mask_rows, dtype=torch.long)
-        if pin:
-            input_ids = input_ids.pin_memory()
-            attention_mask = attention_mask.pin_memory()
-
-        input_ids = input_ids.to(self.device, non_blocking=True)
-        attention_mask = attention_mask.to(self.device, non_blocking=True)
-
-        use_autocast = self.device.type == "cuda" and self.torch_dtype in (
-            torch.float16,
-            torch.bfloat16,
-        )
-        with torch.inference_mode():
-            with torch.amp.autocast(
-                device_type=self.device.type,
-                dtype=self.torch_dtype,
-                enabled=use_autocast,
-            ):
-                out = self.model(input_ids=input_ids, attention_mask=attention_mask)
-            logits = out.logits if hasattr(out, "logits") else out[0]
-            pred_ids = logits.argmax(dim=-1).tolist()
-
-        return [pred_ids[i][1 : 1 + l] for i, l in enumerate(lengths)]
-
     def restore_batch(self, texts: Sequence[str]) -> List[str]:
         cleaned = [self.prepare_input_text(t) for t in texts]
         non_empty_indices = [i for i, t in enumerate(cleaned) if t]
@@ -328,36 +375,57 @@ class BatchedPunctuationTruecaser:
         if not window_ids:
             return results
 
-        # Urutkan window berdasarkan panjang token agar padding minimal
-        sorted_order = sorted(
-            range(len(window_ids)), key=lambda idx: len(window_ids[idx])
+        # Kelompokkan window descending berdasarkan token-budget per batch (fail-fast OOM + prefetch DataLoader)
+        batches = build_token_budget_batches(
+            [len(w) + 2 for w in window_ids],
+            max_tokens_per_batch=self.max_tokens_per_batch,
+            max_batch_size=self.batch_size,
         )
-        sorted_window_ids = [window_ids[i] for i in sorted_order]
-        sorted_window_meta = [window_meta[i] for i in sorted_order]
+
+        is_cuda = self.device.type == "cuda"
+        eff_workers = self.num_workers if (is_cuda and len(batches) > 1) else 0
+        collator = _WindowBatchCollator(
+            cls_id=self.cls_id,
+            sep_id=self.sep_id,
+            pad_id=self.pad_id,
+            pad_to_multiple_of=8 if is_cuda else 1,
+        )
+        loader = DataLoader(
+            _WindowDataset(window_ids),
+            batch_sampler=batches,
+            num_workers=eff_workers,
+            pin_memory=is_cuda,
+            collate_fn=collator,
+            prefetch_factor=self.prefetch_factor if eff_workers > 0 else None,
+        )
 
         per_item_labels: List[Dict[int, str]] = [{} for _ in non_empty_indices]
-        idx = 0
-        total_windows = len(sorted_window_ids)
+        use_autocast = is_cuda and self.torch_dtype in (
+            torch.float16,
+            torch.bfloat16,
+        )
+        with torch.inference_mode(), torch.amp.autocast(
+            device_type=self.device.type,
+            dtype=self.torch_dtype,
+            enabled=use_autocast,
+        ):
+            for batch_indices, lengths, input_ids, attention_mask in loader:
+                input_ids = input_ids.to(self.device, non_blocking=True)
+                attention_mask = attention_mask.to(self.device, non_blocking=True)
+                out = self.model(input_ids=input_ids, attention_mask=attention_mask)
+                logits = out.logits if hasattr(out, "logits") else out[0]
+                pred_ids = logits.argmax(dim=-1).cpu().tolist()
 
-        while idx < total_windows:
-            curr_max_len = len(sorted_window_ids[idx]) + 2
-            dynamic_bsz = max(
-                1, min(self.batch_size, self.max_tokens_per_batch // curr_max_len)
-            )
-            b_ids = sorted_window_ids[idx : idx + dynamic_bsz]
-            b_meta = sorted_window_meta[idx : idx + dynamic_bsz]
-
-            preds = self._forward_windows(b_ids)
-            for (pos, start_tok, keep_to), pred_seq in zip(b_meta, preds):
-                offs = all_offs[pos]
-                item_labs = per_item_labels[pos]
-                for tok_idx in range(start_tok, keep_to):
-                    s_off, e_off = offs[tok_idx]
-                    if e_off > s_off:
-                        pid = pred_seq[tok_idx - start_tok]
-                        item_labs[e_off] = self.id2label.get(pid, "0|lower")
-
-            idx += dynamic_bsz
+                for win_idx, seq_len, pred_seq in zip(batch_indices, lengths, pred_ids):
+                    pos, start_tok, keep_to = window_meta[win_idx]
+                    offs = all_offs[pos]
+                    item_labs = per_item_labels[pos]
+                    win_preds = pred_seq[1 : 1 + seq_len]
+                    for tok_idx in range(start_tok, keep_to):
+                        s_off, e_off = offs[tok_idx]
+                        if e_off > s_off:
+                            pid = win_preds[tok_idx - start_tok]
+                            item_labs[e_off] = self.id2label.get(pid, "0|lower")
 
         for pos, orig_idx in enumerate(non_empty_indices):
             results[orig_idx] = self._apply_labels(
