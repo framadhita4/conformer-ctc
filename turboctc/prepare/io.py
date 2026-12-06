@@ -9,7 +9,7 @@ import sys
 import tarfile
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from turboctc.preprocessing.audio import array_to_16k_flac, encode_audio_bytes_to_16k_flac
 from turboctc.preprocessing.text import (
@@ -402,14 +402,17 @@ class HFShardUploader:
         max_retries: int = 4,
         upload_fn: Optional[Callable[[str, str], None]] = None,
         path_prefix: Optional[str] = None,
+        batch_commit: bool = False,
     ) -> None:
         self.repo_id = repo_id
         self.base_dir = os.path.abspath(base_dir)
         self.delete_after_upload = delete_after_upload
         self.max_retries = max(1, max_retries)
         self.path_prefix = (path_prefix or "").strip("/")
+        self.batch_commit = bool(batch_commit)
         self._upload_fn = upload_fn or self._default_upload_fn
         self._queue: queue_mod.Queue = queue_mod.Queue(maxsize=max(1, max_pending))
+        self._pending_batch: List[Tuple[str, bool]] = []
         self._error: Optional[BaseException] = None
         self.uploaded_files: List[str] = []
 
@@ -429,8 +432,10 @@ class HFShardUploader:
         else:
             self._api = None
 
-        self._thread = threading.Thread(target=self._worker, name="hf-shard-uploader", daemon=True)
-        self._thread.start()
+        self._thread: Optional[threading.Thread] = None
+        if not self.batch_commit:
+            self._thread = threading.Thread(target=self._worker, name="hf-shard-uploader", daemon=True)
+            self._thread.start()
 
     def _default_upload_fn(self, local_path: str, path_in_repo: str) -> None:
         assert self._api is not None
@@ -480,7 +485,29 @@ class HFShardUploader:
             finally:
                 self._queue.task_done()
 
+    def _commit_batch_with_retry(self, operations: Sequence[Any], commit_message: str) -> None:
+        assert self._api is not None
+        last_exc: Optional[BaseException] = None
+        for attempt in range(self.max_retries):
+            try:
+                self._api.create_commit(
+                    repo_id=self.repo_id,
+                    repo_type="dataset",
+                    operations=list(operations),
+                    commit_message=commit_message,
+                )
+                return
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < self.max_retries:
+                    time.sleep(min(30.0, 2.0 ** (attempt + 1)))
+        assert last_exc is not None
+        raise last_exc
+
     def enqueue(self, local_path: str, allow_delete: bool = True) -> None:
+        if self.batch_commit:
+            self._pending_batch.append((local_path, allow_delete))
+            return
         while True:
             if self._error is not None:
                 raise RuntimeError(f"HF shard upload failed: {self._error}") from self._error
@@ -491,6 +518,49 @@ class HFShardUploader:
                 continue
 
     def close(self, extra_files: Sequence[str] = ()) -> None:
+        if self.batch_commit:
+            items: List[Tuple[str, str, bool]] = []
+            for local_path, allow_delete in self._pending_batch:
+                if local_path and os.path.exists(local_path):
+                    items.append((local_path, self._repo_rel_path(local_path), allow_delete))
+            for fpath in extra_files:
+                if fpath and os.path.exists(fpath):
+                    items.append((fpath, self._repo_rel_path(fpath), False))
+            self._pending_batch.clear()
+
+            if items:
+                if self._api is not None:
+                    from huggingface_hub import CommitOperationAdd
+
+                    operations = [
+                        CommitOperationAdd(path_in_repo=rel_path, path_or_fileobj=local_path)
+                        for local_path, rel_path, _ in items
+                    ]
+                    print(
+                        f"[Gate 1 HF Upload] Creating single commit for {len(operations)} file(s) -> {self.repo_id}...",
+                        flush=True,
+                    )
+                    self._commit_batch_with_retry(
+                        operations,
+                        commit_message=f"Upload {len(operations)} file(s)",
+                    )
+                    for local_path, rel_path, allow_delete in items:
+                        self.uploaded_files.append(rel_path)
+                        if allow_delete and self.delete_after_upload and os.path.exists(local_path):
+                            os.remove(local_path)
+                else:
+                    for local_path, rel_path, allow_delete in items:
+                        self._upload_with_retry(local_path, rel_path)
+                        self.uploaded_files.append(rel_path)
+                        if allow_delete and self.delete_after_upload and os.path.exists(local_path):
+                            os.remove(local_path)
+            if self.uploaded_files:
+                print(
+                    f"[Gate 1 HF Upload] Uploaded {len(self.uploaded_files)} file(s) -> {self.repo_id}",
+                    flush=True,
+                )
+            return
+
         while True:
             if self._error is not None:
                 break
@@ -499,7 +569,8 @@ class HFShardUploader:
                 break
             except queue_mod.Full:
                 continue
-        self._thread.join()
+        if self._thread is not None:
+            self._thread.join()
         if self._error is not None:
             raise RuntimeError(f"HF shard upload failed: {self._error}") from self._error
         for fpath in extra_files:

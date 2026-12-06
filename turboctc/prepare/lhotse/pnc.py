@@ -104,6 +104,7 @@ def _build_restore_uploader(
         hf_path_prefix=hf_path_prefix,
         delete_after_upload=False,
         max_pending_uploads=max_pending_uploads,
+        batch_commit=True,
     )
 
 
@@ -199,6 +200,7 @@ def restore_pnc_for_lhotse_cuts(
                         hf_path_prefix=target_prefix,
                         delete_after_upload=False,
                         max_pending_uploads=max_pending_uploads,
+                        batch_commit=True,
                     )
                 print(f"[Restore P&C] Downloading HF Shar cut manifests from {hf_uri}...", flush=True)
                 manifest_pairs, hf_rec_names = download_hf_shar_cuts_only(hf_uri, work_dir)
@@ -240,6 +242,7 @@ def restore_pnc_for_lhotse_cuts(
                         hf_path_prefix=hf_path_prefix,
                         delete_after_upload=False,
                         max_pending_uploads=max_pending_uploads,
+                        batch_commit=True,
                     )
         else:
             assert cuts_path is not None
@@ -269,6 +272,7 @@ def restore_pnc_for_lhotse_cuts(
                     hf_path_prefix=hf_path_prefix,
                     delete_after_upload=False,
                     max_pending_uploads=max_pending_uploads,
+                    batch_commit=True,
                 )
 
         total_cuts = 0

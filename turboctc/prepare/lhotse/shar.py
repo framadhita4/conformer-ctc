@@ -145,6 +145,7 @@ def _maybe_create_uploader(
     hf_path_prefix: Optional[str] = None,
     delete_after_upload: bool = True,
     max_pending_uploads: int = 2,
+    batch_commit: bool = False,
 ) -> Optional[HFShardUploader]:
     if not hf_repo:
         return None
@@ -154,6 +155,7 @@ def _maybe_create_uploader(
         delete_after_upload=delete_after_upload,
         max_pending=max_pending_uploads,
         path_prefix=hf_path_prefix,
+        batch_commit=batch_commit,
     )
 
 
