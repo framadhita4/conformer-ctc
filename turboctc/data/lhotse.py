@@ -8,7 +8,9 @@ import os
 import posixpath
 import shlex
 import sys
+import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -297,9 +299,34 @@ def resolve_hf_shar_fields(uri: str) -> Tuple[Dict[str, List[str]], Optional[Dic
     return {"cuts": cut_sources, "recording": rec_sources}, index_meta
 
 
+def _list_hf_subdir_files(
+    api: Any,
+    repo_id: str,
+    subdir: str,
+    revision: Optional[str],
+) -> List[str]:
+    """List files in a single HF repo subdirectory, falling back to full repo listing."""
+    if hasattr(api, "list_repo_tree"):
+        try:
+            items = api.list_repo_tree(
+                repo_id=repo_id,
+                path_in_repo=subdir or None,
+                repo_type="dataset",
+                revision=revision,
+            )
+            return [str(getattr(item, "path", item)) for item in items]
+        except Exception:
+            pass
+    try:
+        return list(api.list_repo_files(repo_id=repo_id, repo_type="dataset", revision=revision))
+    except Exception:
+        return []
+
+
 def download_hf_shar_cuts_only(
     uri: str,
     dest_dir: str,
+    max_workers: int = 8,
 ) -> Tuple[List[Tuple[str, str]], List[str]]:
     """Download only `cuts.*.jsonl*` metadata from an `hf://` Shar URI without fetching audio `.tar`s."""
     try:
@@ -311,10 +338,9 @@ def download_hf_shar_cuts_only(
 
     repo_id, subdir, revision = parse_hf_shar_uri(uri)
     api = hf_hub.HfApi()
-    try:
-        all_files = list(api.list_repo_files(repo_id=repo_id, repo_type="dataset", revision=revision))
-    except Exception:
-        all_files = []
+    scope_label = f"{repo_id}/{subdir}" if subdir else repo_id
+    print(f"[HF Shar] Listing files in {scope_label}...", flush=True)
+    all_files = _list_hf_subdir_files(api, repo_id, subdir, revision)
 
     scoped_cuts = sorted(
         rel
@@ -329,6 +355,7 @@ def download_hf_shar_cuts_only(
 
     if not scoped_cuts:
         default_idx_rel = posixpath.join(subdir, _HF_SHAR_INDEX_FILENAME) if subdir else _HF_SHAR_INDEX_FILENAME
+        print(f"[HF Shar] Checking fallback index {default_idx_rel}...", flush=True)
         fallback_meta = _try_read_hf_json_file(
             repo_id=repo_id,
             rel_path=default_idx_rel,
@@ -353,8 +380,16 @@ def download_hf_shar_cuts_only(
         raise FileNotFoundError(f"No Lhotse Shar `cuts.*.jsonl*` files found at: {uri}")
 
     os.makedirs(dest_dir, exist_ok=True)
-    manifest_pairs: List[Tuple[str, str]] = []
-    for rel in scoped_cuts:
+    total = len(scoped_cuts)
+    workers = max(1, min(int(max_workers), total))
+    print(
+        f"[HF Shar] Found {total} cut manifest(s) in {scope_label}; "
+        f"downloading with {workers} worker(s)...",
+        flush=True,
+    )
+
+    def _download_one(idx_and_rel: Tuple[int, str]) -> Tuple[int, str, str]:
+        idx, rel = idx_and_rel
         local_cached = hf_hub.hf_hub_download(
             repo_id=repo_id,
             filename=rel,
@@ -362,8 +397,33 @@ def download_hf_shar_cuts_only(
             revision=revision,
         )
         out_path = os.path.join(dest_dir, posixpath.basename(rel))
-        manifest_pairs.append((local_cached, out_path))
+        return idx, local_cached, out_path
 
+    ordered_pairs: List[Optional[Tuple[str, str]]] = [None] * total
+    if workers == 1:
+        for i, rel in enumerate(scoped_cuts):
+            _, local_cached, out_path = _download_one((i, rel))
+            ordered_pairs[i] = (local_cached, out_path)
+    else:
+        t_dl = time.monotonic()
+        last_log = t_dl
+        done = 0
+        log_step = max(1, total // 10)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_download_one, (i, rel)) for i, rel in enumerate(scoped_cuts)]
+            for fut in as_completed(futures):
+                idx, local_cached, out_path = fut.result()
+                ordered_pairs[idx] = (local_cached, out_path)
+                done += 1
+                now = time.monotonic()
+                if done == total or done % log_step == 0 or (now - last_log) >= 5.0:
+                    print(
+                        f"[HF Shar] Downloaded {done}/{total} cut manifest(s) ({now - t_dl:.1f}s)",
+                        flush=True,
+                    )
+                    last_log = now
+
+    manifest_pairs = [pair for pair in ordered_pairs if pair is not None]
     rec_names = [posixpath.basename(r) for r in scoped_recs]
     return manifest_pairs, rec_names
 
