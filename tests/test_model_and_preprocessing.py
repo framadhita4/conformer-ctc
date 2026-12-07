@@ -174,6 +174,21 @@ class TestModelsAndPreprocessing(unittest.TestCase):
         feats_pert, _ = frontend(wav_pert, wav_lens)
         self.assertTrue(torch.allclose(feats[:, :20, :], feats_pert[:, :20, :], atol=1e-5))
 
+    def test_acoustic_frontend_autocast_fp16_bf16_finite(self):
+        wav = torch.zeros(2, 16000)
+        wav[0, :8000] = 0.2 * torch.randn(8000)
+        wav_lens = torch.tensor([8000, 16000])
+        for causal in (False, True):
+            frontend = AcousticFrontend(
+                n_fft=512, win_length=400, hop_length=160, delta_win_length=3, logmel_floor_db=8.0, causal=causal
+            ).eval()
+            for amp_dtype in (torch.float16, torch.bfloat16):
+                with torch.amp.autocast("cpu", dtype=amp_dtype):
+                    feats, feat_lens = frontend(wav, wav_lens)
+                self.assertEqual(feats.dtype, torch.float32)
+                self.assertTrue(torch.isfinite(feats).all().item())
+                self.assertEqual(feat_lens.shape, (2,))
+
     def test_spec_augment_identical_static_delta_mask(self):
         sa = SpecAugment(freq_mask_skip_prob=0.0)
         sa.train()

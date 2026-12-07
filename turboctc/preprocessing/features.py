@@ -118,87 +118,88 @@ class AcousticFrontend(nn.Module):
         waveform_lengths: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute normalized 80-dim log-Mel and 80-dim delta features at 100 Hz."""
-        wav = waveforms.float()
-        if self.causal:
-            # Left-pad by (n_fft - 1) so frame t depends strictly on wav[0 .. t * hop_length] (zero lookahead).
-            left_pad = max(0, self.n_fft - 1)
-            wav_in = F.pad(wav, (left_pad, 0))
-            stft = torch.stft(
-                wav_in,
-                n_fft=self.n_fft,
-                hop_length=self.hop_length,
-                win_length=self.win_length,
-                window=self.window.to(device=wav.device, dtype=wav.dtype),
-                center=False,
-                return_complex=True,
-            )
-            if waveform_lengths is not None:
-                feat_lengths = torch.where(
-                    waveform_lengths > 0,
-                    torch.div(waveform_lengths - 1, self.hop_length, rounding_mode="floor") + 1,
-                    torch.zeros_like(waveform_lengths),
-                ).clamp(max=stft.shape[-1])
-            else:
-                feat_lengths = torch.full(
-                    (wav.shape[0],), stft.shape[-1], device=wav.device, dtype=torch.long
-                )
-        else:
-            stft = torch.stft(
-                wav,
-                n_fft=self.n_fft,
-                hop_length=self.hop_length,
-                win_length=self.win_length,
-                window=self.window.to(device=wav.device, dtype=wav.dtype),
-                center=True,
-                return_complex=True,
-            )
-            if waveform_lengths is not None:
-                feat_lengths = torch.div(waveform_lengths, self.hop_length, rounding_mode="floor") + 1
-                feat_lengths = feat_lengths.clamp(max=stft.shape[-1])
-            else:
-                feat_lengths = torch.full(
-                    (wav.shape[0],), stft.shape[-1], device=wav.device, dtype=torch.long
-                )
-
-        power_spec = stft.abs().pow(2.0).transpose(1, 2)
-        mel_spec = torch.matmul(power_spec, self.mel_fb.to(device=wav.device, dtype=wav.dtype))
-        log_mel = torch.log10(mel_spec.clamp(min=1e-10))
-
-        max_t = log_mel.shape[1]
-        valid_mask = (
-            torch.arange(max_t, device=wav.device).unsqueeze(0) < feat_lengths.unsqueeze(1)
-        ).unsqueeze(-1)
-
-        if self.logmel_floor_db is not None:
+        with torch.amp.autocast(device_type=waveforms.device.type, enabled=False):
+            wav = waveforms.float()
             if self.causal:
-                running_max = torch.cummax(log_mel, dim=1).values
-                log_mel = torch.maximum(log_mel, running_max - self.logmel_floor_db)
+                # Left-pad by (n_fft - 1) so frame t depends strictly on wav[0 .. t * hop_length] (zero lookahead).
+                left_pad = max(0, self.n_fft - 1)
+                wav_in = F.pad(wav, (left_pad, 0))
+                stft = torch.stft(
+                    wav_in,
+                    n_fft=self.n_fft,
+                    hop_length=self.hop_length,
+                    win_length=self.win_length,
+                    window=self.window.to(device=wav.device, dtype=wav.dtype),
+                    center=False,
+                    return_complex=True,
+                )
+                if waveform_lengths is not None:
+                    feat_lengths = torch.where(
+                        waveform_lengths > 0,
+                        torch.div(waveform_lengths - 1, self.hop_length, rounding_mode="floor") + 1,
+                        torch.zeros_like(waveform_lengths),
+                    ).clamp(max=stft.shape[-1])
+                else:
+                    feat_lengths = torch.full(
+                        (wav.shape[0],), stft.shape[-1], device=wav.device, dtype=torch.long
+                    )
             else:
-                masked_log = log_mel.masked_fill(~valid_mask, -1e9)
-                sample_max = masked_log.amax(dim=(1, 2), keepdim=True)
-                log_mel = torch.maximum(log_mel, sample_max - self.logmel_floor_db)
+                stft = torch.stft(
+                    wav,
+                    n_fft=self.n_fft,
+                    hop_length=self.hop_length,
+                    win_length=self.win_length,
+                    window=self.window.to(device=wav.device, dtype=wav.dtype),
+                    center=True,
+                    return_complex=True,
+                )
+                if waveform_lengths is not None:
+                    feat_lengths = torch.div(waveform_lengths, self.hop_length, rounding_mode="floor") + 1
+                    feat_lengths = feat_lengths.clamp(max=stft.shape[-1])
+                else:
+                    feat_lengths = torch.full(
+                        (wav.shape[0],), stft.shape[-1], device=wav.device, dtype=torch.long
+                    )
 
-        if self.causal:
-            # Strictly causal cumulative CMVN over frames [0..t] (no future frame leakage).
-            valid_f = valid_mask.to(log_mel.dtype)
-            x_masked = log_mel * valid_f
-            counts = torch.cumsum(valid_f, dim=1).clamp(min=1.0)
-            cum_mean = torch.cumsum(x_masked, dim=1) / counts
-            cum_sq = torch.cumsum(x_masked * x_masked, dim=1) / counts
-            cum_var = (cum_sq - cum_mean * cum_mean).clamp(min=0.0)
-            log_mel = (x_masked - cum_mean) / torch.sqrt(cum_var.clamp(min=1e-5))
-            log_mel = log_mel * valid_f
-        else:
-            denom = valid_mask.sum(dim=1, keepdim=True).clamp(min=1)
-            mean = (log_mel * valid_mask).sum(dim=1, keepdim=True) / denom
-            var = (((log_mel - mean) * valid_mask) ** 2).sum(dim=1, keepdim=True) / denom
-            log_mel = (log_mel - mean) / torch.sqrt(var.clamp(min=1e-5))
-            log_mel = log_mel * valid_mask
+            power_spec = stft.abs().pow(2.0).transpose(1, 2)
+            mel_spec = torch.matmul(power_spec, self.mel_fb.to(device=wav.device, dtype=wav.dtype))
+            log_mel = torch.log10(mel_spec.clamp(min=1e-10))
 
-        deltas = compute_deltas(
-            log_mel, win_length=self.delta_win_length, causal=self.causal
-        ) * valid_mask
-        return log_mel, deltas, feat_lengths
+            max_t = log_mel.shape[1]
+            valid_mask = (
+                torch.arange(max_t, device=wav.device).unsqueeze(0) < feat_lengths.unsqueeze(1)
+            ).unsqueeze(-1)
+
+            if self.logmel_floor_db is not None:
+                if self.causal:
+                    running_max = torch.cummax(log_mel, dim=1).values
+                    log_mel = torch.maximum(log_mel, running_max - self.logmel_floor_db)
+                else:
+                    masked_log = log_mel.masked_fill(~valid_mask, -1e9)
+                    sample_max = masked_log.amax(dim=(1, 2), keepdim=True)
+                    log_mel = torch.maximum(log_mel, sample_max - self.logmel_floor_db)
+
+            if self.causal:
+                # Strictly causal cumulative CMVN over frames [0..t] (no future frame leakage).
+                valid_f = valid_mask.to(log_mel.dtype)
+                x_masked = log_mel * valid_f
+                counts = torch.cumsum(valid_f, dim=1).clamp(min=1.0)
+                cum_mean = torch.cumsum(x_masked, dim=1) / counts
+                cum_sq = torch.cumsum(x_masked * x_masked, dim=1) / counts
+                cum_var = (cum_sq - cum_mean * cum_mean).clamp(min=0.0)
+                log_mel = (x_masked - cum_mean) / torch.sqrt(cum_var.clamp(min=1e-5))
+                log_mel = log_mel * valid_f
+            else:
+                denom = valid_mask.sum(dim=1, keepdim=True).clamp(min=1)
+                mean = (log_mel * valid_mask).sum(dim=1, keepdim=True) / denom
+                var = (((log_mel - mean) * valid_mask) ** 2).sum(dim=1, keepdim=True) / denom
+                log_mel = (log_mel - mean) / torch.sqrt(var.clamp(min=1e-5))
+                log_mel = log_mel * valid_mask
+
+            deltas = compute_deltas(
+                log_mel, win_length=self.delta_win_length, causal=self.causal
+            ) * valid_mask
+            return log_mel, deltas, feat_lengths
 
     def forward(
         self,
@@ -206,22 +207,23 @@ class AcousticFrontend(nn.Module):
         waveform_lengths: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Extract features, apply SpecAugment if training, and stack every 2 frames (100Hz -> 50Hz)."""
-        log_mel, deltas, lengths_100hz = self.extract_log_mel_and_delta(waveforms, waveform_lengths)
+        with torch.amp.autocast(device_type=waveforms.device.type, enabled=False):
+            log_mel, deltas, lengths_100hz = self.extract_log_mel_and_delta(waveforms, waveform_lengths)
 
-        if self.spec_augment is not None and self.training:
-            log_mel, deltas = self.spec_augment(log_mel, deltas, lengths_100hz)
+            if self.spec_augment is not None and self.training:
+                log_mel, deltas = self.spec_augment(log_mel, deltas, lengths_100hz)
 
-        feats = torch.cat([log_mel, deltas], dim=-1)
+            feats = torch.cat([log_mel, deltas], dim=-1)
 
-        b, t, d = feats.shape
-        usable_t = (t // self.frame_stack) * self.frame_stack
-        if usable_t == 0:
-            feats = F.pad(feats, (0, 0, 0, self.frame_stack - t))
-            usable_t = self.frame_stack
-        else:
-            feats = feats[:, :usable_t, :]
+            b, t, d = feats.shape
+            usable_t = (t // self.frame_stack) * self.frame_stack
+            if usable_t == 0:
+                feats = F.pad(feats, (0, 0, 0, self.frame_stack - t))
+                usable_t = self.frame_stack
+            else:
+                feats = feats[:, :usable_t, :]
 
-        stacked = feats.reshape(b, usable_t // self.frame_stack, d * self.frame_stack)
-        lengths_50hz = torch.div(lengths_100hz, self.frame_stack, rounding_mode="floor").clamp(min=1)
-        lengths_50hz = lengths_50hz.clamp(max=stacked.shape[1])
-        return stacked, lengths_50hz
+            stacked = feats.reshape(b, usable_t // self.frame_stack, d * self.frame_stack)
+            lengths_50hz = torch.div(lengths_100hz, self.frame_stack, rounding_mode="floor").clamp(min=1)
+            lengths_50hz = lengths_50hz.clamp(max=stacked.shape[1])
+            return stacked, lengths_50hz
