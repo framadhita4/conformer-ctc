@@ -508,5 +508,73 @@ class TestTrainingDistillFinetune(unittest.TestCase):
             ckpt2 = torch.load(os.path.join(s1_dir, "last.pt"), map_location="cpu", weights_only=False)
             self.assertEqual(ckpt2["global_step"], 4)
 
+    def test_checkpoint_skips_uncheckpointable_sampler_state_dict(self):
+        from unittest import mock
+
+        from turboctc.training.checkpoint import extract_sampler_state_dict, save_checkpoint
+        from turboctc.training.runtime import create_fabric
+
+        class _UncheckpointableSampler:
+            constraint = None
+
+            def state_dict(self):
+                raise RuntimeError(
+                    "DynamicBucketingSampler checkpointing requires indexed lazy inputs, e.g. "
+                    "CutSet.from_file(..., indexed=True) or CutSet.from_shar(..., indexed=True)."
+                )
+
+            def load_state_dict(self, state_dict):
+                pass
+
+        sampler = _UncheckpointableSampler()
+        with mock.patch("turboctc.training.checkpoint.log") as mock_log:
+            self.assertIsNone(extract_sampler_state_dict(sampler))
+            self.assertIsNone(extract_sampler_state_dict(sampler))
+            # One-time warning per uncheckpointable sampler instance
+            self.assertEqual(mock_log.call_count, 1)
+
+        model_cfg = TurboCTCConfig(
+            hidden_dim=32,
+            num_layers=4,
+            num_heads=2,
+            head_dim=16,
+            intermediate_layer_idx=1,
+            vocab_size=32,
+            attention_block_size=16,
+        )
+        train_cfg = BaseTrainConfig(output_dir=".", use_amp=False, device="cpu")
+        model = torch.nn.Linear(4, 4)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            raw_ckpt = os.path.join(tmpdir, "raw.pt")
+            save_checkpoint(
+                raw_ckpt,
+                model=model,
+                model_cfg=model_cfg,
+                train_cfg=train_cfg,
+                global_step=5,
+                sampler=sampler,
+                fabric=None,
+            )
+            loaded_raw = torch.load(raw_ckpt, map_location="cpu", weights_only=False)
+            self.assertEqual(loaded_raw["global_step"], 5)
+            self.assertNotIn("sampler_state_dict", loaded_raw)
+
+            fabric = create_fabric(device_arg="cpu", use_amp=False, amp_dtype="fp32", strategy="auto")
+            fab_ckpt = os.path.join(tmpdir, "fab.pt")
+            save_checkpoint(
+                fab_ckpt,
+                model=model,
+                model_cfg=model_cfg,
+                train_cfg=train_cfg,
+                global_step=7,
+                sampler=sampler,
+                fabric=fabric,
+            )
+            loaded_fab = torch.load(fab_ckpt, map_location="cpu", weights_only=False)
+            self.assertEqual(loaded_fab["global_step"], 7)
+            self.assertNotIn("sampler_state_dict", loaded_fab)
+
+
 if __name__ == "__main__":
     unittest.main()

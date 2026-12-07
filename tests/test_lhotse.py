@@ -1076,6 +1076,172 @@ class TestLhotseIntegration(unittest.TestCase):
         self.assertEqual(kept_ids, ["seg_c"])
         self.assertEqual(shard_done, ["2:1"])
 
+    def test_lhotse2_non_indexed_sampler_checkpoint_and_resume(self):
+        from lhotse.dataset import DynamicBucketingSampler
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            audio_dir = os.path.join(tmpdir, "audio")
+            manifest_path = os.path.join(tmpdir, "raw.jsonl")
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                for idx in range(4):
+                    wav_path = os.path.join(audio_dir, f"utt_{idx:02d}.wav")
+                    _write_sine_wav(wav_path, 2.0 + 0.1 * idx)
+                    f.write(
+                        json.dumps(
+                            {
+                                "id": f"utt_{idx:02d}",
+                                "audio_path": wav_path,
+                                "duration": 2.0 + 0.1 * idx,
+                                "text": f"selamat pagi contoh ke {idx}",
+                            }
+                        )
+                        + "\n"
+                    )
+
+            cuts_path = os.path.join(tmpdir, "cuts.jsonl.gz")
+            convert_manifest_to_lhotse_cuts(manifest_path, cuts_path)
+            tok_path = train_tokenizer_from_lhotse(
+                output_prefix=os.path.join(tmpdir, "spm"),
+                vocab_size=32,
+                cuts_path=cuts_path,
+            )
+            model_cfg = TurboCTCConfig(
+                hidden_dim=32,
+                num_layers=4,
+                num_heads=2,
+                head_dim=16,
+                intermediate_layer_idx=1,
+                vocab_size=32,
+                attention_block_size=16,
+            )
+
+            def _raise_lhotse2_error(self):
+                raise RuntimeError(
+                    "DynamicBucketingSampler checkpointing requires indexed lazy inputs, e.g. "
+                    "CutSet.from_file(..., indexed=True) or CutSet.from_shar(..., indexed=True)."
+                )
+
+            with mock.patch.object(DynamicBucketingSampler, "state_dict", _raise_lhotse2_error):
+                s1_out = os.path.join(tmpdir, "s1")
+                s1_ckpt = train_stage1(
+                    model_cfg=model_cfg,
+                    train_cfg=BaseTrainConfig(
+                        lhotse_cuts_path=cuts_path,
+                        tokenizer_path=tok_path,
+                        output_dir=s1_out,
+                        total_steps=2,
+                        warmup_steps=1,
+                        max_batch_duration_sec=180.0,
+                        lhotse_num_buckets=2,
+                        log_every_steps=1,
+                        save_every_steps=1,
+                        use_amp=False,
+                        device="cpu",
+                    ),
+                )
+                ckpt1 = torch.load(os.path.join(s1_out, "last.pt"), map_location="cpu", weights_only=False)
+                self.assertEqual(ckpt1["global_step"], 2)
+                self.assertNotIn("sampler_state_dict", ckpt1)
+
+                # Resuming works cleanly without sampler_state_dict
+                train_stage1(
+                    model_cfg=model_cfg,
+                    train_cfg=BaseTrainConfig(
+                        lhotse_cuts_path=cuts_path,
+                        tokenizer_path=tok_path,
+                        output_dir=s1_out,
+                        total_steps=3,
+                        warmup_steps=1,
+                        max_batch_duration_sec=180.0,
+                        lhotse_num_buckets=2,
+                        log_every_steps=1,
+                        save_every_steps=1,
+                        use_amp=False,
+                        device="cpu",
+                        resume_from="auto",
+                    ),
+                )
+                ckpt2 = torch.load(os.path.join(s1_out, "last.pt"), map_location="cpu", weights_only=False)
+                self.assertEqual(ckpt2["global_step"], 3)
+
+                # Stage 2 checkpointing also skips uncheckpointable sampler cleanly
+                teacher_db = os.path.join(tmpdir, "teacher.sqlite")
+                store = TeacherTopKStore(teacher_db, read_only=False)
+                rows = []
+                for utt_id, _ in iter_utterance_texts_from_lhotse(cuts_path=cuts_path):
+                    t_toks = np.array([2, 3, 4], dtype=np.int32)
+                    topk_ids = np.array([[2, 3], [3, 4], [4, 5]], dtype=np.int32)
+                    topk_probs = np.array([[0.7, 0.3], [0.6, 0.4], [0.8, 0.2]], dtype=np.float16)
+                    rows.append((utt_id, t_toks, topk_ids, topk_probs))
+                store.put_batch(rows)
+                store.close()
+
+                s2_out = os.path.join(tmpdir, "s2")
+                s2_ckpt = train_stage2(
+                    model_cfg=model_cfg,
+                    distill_cfg=DistillTrainConfig(
+                        stage1_ckpt=s1_ckpt,
+                        lhotse_cuts_path=cuts_path,
+                        tokenizer_path=tok_path,
+                        teacher_topk_path=teacher_db,
+                        output_dir=s2_out,
+                        epochs=1,
+                        steps_per_epoch=2,
+                        max_batch_duration_sec=4.5,
+                        lhotse_num_buckets=2,
+                        save_every_steps=1,
+                        decoder_layers=1,
+                        decoder_dim=32,
+                        decoder_heads=2,
+                        encoder_dim=32,
+                        teacher_vocab_size=64,
+                        top_k_tokens=2,
+                        use_amp=False,
+                        device="cpu",
+                    ),
+                )
+                self.assertTrue(os.path.exists(s2_ckpt))
+                s2_last = torch.load(os.path.join(s2_out, "last.pt"), map_location="cpu", weights_only=False)
+                self.assertEqual(s2_last["global_step"], 2)
+                self.assertNotIn("sampler_state_dict", s2_last)
+
+    def test_load_lhotse_cuts_uses_indexed_true_when_index_sidecars_exist(self):
+        import lhotse
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shar_dir = os.path.join(tmpdir, "shar")
+            os.makedirs(shar_dir, exist_ok=True)
+            with open(os.path.join(shar_dir, "cuts.000000.jsonl.idx"), "wb") as fh:
+                fh.write(b"idx")
+
+            calls = []
+
+            def _fake_from_shar(*, indexed=False, **kwargs):
+                calls.append(("shar", indexed, kwargs))
+                return SimpleNamespace(trim_to_supervisions=lambda **kw: None)
+
+            with mock.patch.object(lhotse.CutSet, "from_shar", _fake_from_shar):
+                load_lhotse_cuts(shar_dir=shar_dir)
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(calls[0][1])
+
+            cuts_file = os.path.join(tmpdir, "cuts.jsonl")
+            with open(cuts_file, "w", encoding="utf-8") as fh:
+                fh.write("")
+            with open(f"{cuts_file}.idx", "wb") as fh:
+                fh.write(b"idx")
+
+            file_calls = []
+
+            def _fake_from_file(path, *, indexed=False):
+                file_calls.append((path, indexed))
+                return "indexed_cuts"
+
+            with mock.patch.object(lhotse.CutSet, "from_file", _fake_from_file):
+                res = load_lhotse_cuts(cuts_path=cuts_file)
+            self.assertEqual(res, "indexed_cuts")
+            self.assertEqual(file_calls, [(cuts_file, True)])
+
 
 if __name__ == "__main__":
     unittest.main()

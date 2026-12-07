@@ -35,6 +35,7 @@ from turboctc.distillation.aed_decoder import AuxiliaryAEDDecoder
 from turboctc.distillation.wrapper import GraniteDistillationWrapper
 from turboctc.models import GraniteTurboCTC
 from turboctc.preprocessing.text import IndonesianBPETokenizer
+from turboctc.training.checkpoint import extract_sampler_state_dict
 from turboctc.training.evaluation import build_val_batches, evaluate_validation
 from turboctc.training.logging import init_loggers, log_metrics
 from turboctc.training.optim import (
@@ -245,9 +246,9 @@ def _save_stage2_resume_checkpoint(
     precision_plugin = fabric.strategy.precision
     if hasattr(precision_plugin, "state_dict") and precision_plugin.state_dict():
         state["precision_state_dict"] = precision_plugin
-    if sampler is not None and hasattr(sampler, "state_dict") and hasattr(sampler, "load_state_dict"):
-        if getattr(sampler, "constraint", None) is None:
-            state["sampler_state_dict"] = sampler
+    sampler_state = extract_sampler_state_dict(sampler, is_main=fabric.is_global_zero)
+    if sampler_state is not None:
+        state["sampler_state_dict"] = sampler_state
     fabric.save(path, state)
 
 

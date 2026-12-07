@@ -2,7 +2,7 @@
 
 import importlib
 
-from turboctc.training.checkpoint import atomic_torch_save, save_checkpoint
+from turboctc.training.checkpoint import atomic_torch_save, extract_sampler_state_dict, save_checkpoint
 from turboctc.training.evaluation import (
     build_val_batches,
     decode_ids,
@@ -58,6 +58,7 @@ __all__ = [
     "decode_ids",
     "enable_line_buffering",
     "evaluate_validation",
+    "extract_sampler_state_dict",
     "extract_texts_from_batch",
     "format_duration",
     "init_loggers",

@@ -1,13 +1,40 @@
 """Atomic checkpoint serialization utilities (Lightning Fabric + fallback)."""
 
 import os
+import weakref
 from typing import Any, Dict, Optional
 
 import lightning.fabric as lf
 import torch
 
 from turboctc.config import BaseTrainConfig, TurboCTCConfig
-from turboctc.training.runtime import unwrap_module
+from turboctc.training.runtime import log, unwrap_module
+
+_UNCHECKPOINTABLE_SAMPLERS: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+
+def extract_sampler_state_dict(
+    sampler: Optional[Any],
+    is_main: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Return `sampler.state_dict()` when supported, or None if the sampler cannot be checkpointed."""
+    if sampler is None or not hasattr(sampler, "state_dict") or not hasattr(sampler, "load_state_dict"):
+        return None
+    if getattr(sampler, "constraint", None) is not None:
+        return None
+    try:
+        return sampler.state_dict()
+    except (RuntimeError, NotImplementedError, AssertionError, ValueError) as exc:
+        if is_main and sampler not in _UNCHECKPOINTABLE_SAMPLERS:
+            try:
+                _UNCHECKPOINTABLE_SAMPLERS.add(sampler)
+            except TypeError:
+                pass
+            log(
+                f"[Checkpoint WARNING] Skipping sampler state_dict ({exc}); "
+                f"model/optimizer checkpoint will still be saved."
+            )
+        return None
 
 
 def atomic_torch_save(payload: Dict[str, Any], path: str) -> None:
@@ -51,9 +78,9 @@ def save_checkpoint(
         precision_plugin = fabric.strategy.precision
         if hasattr(precision_plugin, "state_dict") and precision_plugin.state_dict():
             state["precision_state_dict"] = precision_plugin
-        if sampler is not None and hasattr(sampler, "state_dict") and hasattr(sampler, "load_state_dict"):
-            if getattr(sampler, "constraint", None) is None:
-                state["sampler_state_dict"] = sampler
+        sampler_state = extract_sampler_state_dict(sampler, is_main=fabric.is_global_zero)
+        if sampler_state is not None:
+            state["sampler_state_dict"] = sampler_state
         fabric.save(path, state)
         return
 
@@ -72,7 +99,7 @@ def save_checkpoint(
         payload["scheduler_state_dict"] = scheduler.state_dict()
     if scaler is not None:
         payload["scaler_state_dict"] = scaler.state_dict()
-    if sampler is not None and hasattr(sampler, "state_dict") and hasattr(sampler, "load_state_dict"):
-        if getattr(sampler, "constraint", None) is None:
-            payload["sampler_state_dict"] = sampler.state_dict()
+    sampler_state = extract_sampler_state_dict(sampler, is_main=True)
+    if sampler_state is not None:
+        payload["sampler_state_dict"] = sampler_state
     atomic_torch_save(payload, path)

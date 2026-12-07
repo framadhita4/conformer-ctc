@@ -2,6 +2,7 @@
 
 import glob
 import gzip
+import inspect
 import json
 import math
 import os
@@ -553,8 +554,32 @@ def _extract_cut_utt_id(cut: Any) -> str:
     return ""
 
 
+def _supports_indexed_kwarg(fn: Callable[..., Any]) -> bool:
+    try:
+        return "indexed" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _has_local_cutset_index(path: str) -> bool:
+    return any(os.path.exists(f"{path}{suffix}") for suffix in (".idx", ".gzidx"))
+
+
+def _has_local_shar_index(shar_dir: str) -> bool:
+    return bool(
+        glob.glob(os.path.join(shar_dir, "*.idx"))
+        or glob.glob(os.path.join(shar_dir, "*.gzidx"))
+        or glob.glob(os.path.join(shar_dir, "*.idxpack"))
+    )
+
+
 def _load_cutset_lazy_single(path: str):
     lhotse, _ = _require_lhotse()
+    if _supports_indexed_kwarg(lhotse.CutSet.from_file) and _has_local_cutset_index(path):
+        try:
+            return lhotse.CutSet.from_file(path, indexed=True)
+        except Exception:
+            pass
     return lhotse.CutSet.from_jsonl_lazy(path)
 
 
@@ -606,14 +631,20 @@ def load_lhotse_cuts(
                         seed=seed,
                         slice_length=slice_length,
                     )
-                return CutSet.from_shar(
-                    in_dir=location,
-                    split_for_dataloading=split_for_dataloading,
-                    shuffle_shards=shuffle_shards,
-                    stateful_shuffle=stateful_shuffle,
-                    seed=seed,
-                    slice_length=slice_length,
-                )
+                shar_kwargs: Dict[str, Any] = {
+                    "in_dir": location,
+                    "split_for_dataloading": split_for_dataloading,
+                    "shuffle_shards": shuffle_shards,
+                    "stateful_shuffle": stateful_shuffle,
+                    "seed": seed,
+                    "slice_length": slice_length,
+                }
+                if _supports_indexed_kwarg(CutSet.from_shar) and _has_local_shar_index(location):
+                    try:
+                        return CutSet.from_shar(indexed=True, **shar_kwargs)
+                    except Exception:
+                        pass
+                return CutSet.from_shar(**shar_kwargs)
 
             if len(shar_dirs) == 1:
                 cuts = _open_single_shar(shar_dirs[0])
