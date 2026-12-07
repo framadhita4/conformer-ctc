@@ -47,18 +47,31 @@ def create_mel_filterbank(
     return fb * enorm.unsqueeze(0)
 
 
-def compute_deltas(spec: torch.Tensor, win_length: int = 5) -> torch.Tensor:
+def compute_deltas(
+    spec: torch.Tensor,
+    win_length: int = 3,
+    causal: bool = False,
+) -> torch.Tensor:
     """Compute first-order delta features along the time dimension for (B, T, F) tensors."""
     assert win_length >= 3 and win_length % 2 == 1
-    n = (win_length - 1) // 2
-    denom = 2.0 * sum(i * i for i in range(1, n + 1))
-
     x = spec.transpose(1, 2)
-    padded = F.pad(x, (n, n), mode="replicate")
-    kernel_weights = (
-        torch.arange(-n, n + 1, device=spec.device, dtype=spec.dtype) / denom
-    ).view(1, 1, win_length)
     feat_dim = x.shape[1]
+
+    if causal:
+        # Causal OLS slope over the past `win_length` frames [t-(W-1), ..., t] (zero future lookahead).
+        mu = (win_length - 1) / 2.0
+        centered = torch.arange(win_length, device=spec.device, dtype=spec.dtype) - mu
+        denom = float((centered * centered).sum().item())
+        kernel_weights = (centered / denom).view(1, 1, win_length)
+        padded = F.pad(x, (win_length - 1, 0), mode="replicate")
+    else:
+        n = (win_length - 1) // 2
+        denom = 2.0 * sum(i * i for i in range(1, n + 1))
+        kernel_weights = (
+            torch.arange(-n, n + 1, device=spec.device, dtype=spec.dtype) / denom
+        ).view(1, 1, win_length)
+        padded = F.pad(x, (n, n), mode="replicate")
+
     kernel = kernel_weights.expand(feat_dim, 1, win_length)
     deltas = F.conv1d(padded, kernel, groups=feat_dim)
     return deltas.transpose(1, 2)
@@ -71,11 +84,14 @@ class AcousticFrontend(nn.Module):
         self,
         sample_rate: int = 16000,
         n_mels: int = 80,
-        n_fft: int = 400,
+        n_fft: int = 512,
         win_length: int = 400,
         hop_length: int = 160,
         frame_stack: int = 2,
         spec_augment: Optional[SpecAugment] = None,
+        delta_win_length: int = 3,
+        logmel_floor_db: Optional[float] = 8.0,
+        causal: bool = False,
     ) -> None:
         super().__init__()
         self.sample_rate = sample_rate
@@ -85,6 +101,9 @@ class AcousticFrontend(nn.Module):
         self.hop_length = hop_length
         self.frame_stack = frame_stack
         self.spec_augment = spec_augment
+        self.delta_win_length = delta_win_length
+        self.logmel_floor_db = logmel_floor_db
+        self.causal = causal
 
         self.register_buffer("window", torch.hann_window(win_length), persistent=False)
         self.register_buffer(
@@ -98,41 +117,87 @@ class AcousticFrontend(nn.Module):
         waveforms: torch.Tensor,
         waveform_lengths: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute utterance-normalized 80-dim log-Mel and 80-dim delta features at 100 Hz."""
+        """Compute normalized 80-dim log-Mel and 80-dim delta features at 100 Hz."""
         wav = waveforms.float()
-        stft = torch.stft(
-            wav,
-            n_fft=self.n_fft,
-            hop_length=self.hop_length,
-            win_length=self.win_length,
-            window=self.window.to(device=wav.device, dtype=wav.dtype),
-            center=True,
-            return_complex=True,
-        )
+        if self.causal:
+            # Left-pad by (n_fft - 1) so frame t depends strictly on wav[0 .. t * hop_length] (zero lookahead).
+            left_pad = max(0, self.n_fft - 1)
+            wav_in = F.pad(wav, (left_pad, 0))
+            stft = torch.stft(
+                wav_in,
+                n_fft=self.n_fft,
+                hop_length=self.hop_length,
+                win_length=self.win_length,
+                window=self.window.to(device=wav.device, dtype=wav.dtype),
+                center=False,
+                return_complex=True,
+            )
+            if waveform_lengths is not None:
+                feat_lengths = torch.where(
+                    waveform_lengths > 0,
+                    torch.div(waveform_lengths - 1, self.hop_length, rounding_mode="floor") + 1,
+                    torch.zeros_like(waveform_lengths),
+                ).clamp(max=stft.shape[-1])
+            else:
+                feat_lengths = torch.full(
+                    (wav.shape[0],), stft.shape[-1], device=wav.device, dtype=torch.long
+                )
+        else:
+            stft = torch.stft(
+                wav,
+                n_fft=self.n_fft,
+                hop_length=self.hop_length,
+                win_length=self.win_length,
+                window=self.window.to(device=wav.device, dtype=wav.dtype),
+                center=True,
+                return_complex=True,
+            )
+            if waveform_lengths is not None:
+                feat_lengths = torch.div(waveform_lengths, self.hop_length, rounding_mode="floor") + 1
+                feat_lengths = feat_lengths.clamp(max=stft.shape[-1])
+            else:
+                feat_lengths = torch.full(
+                    (wav.shape[0],), stft.shape[-1], device=wav.device, dtype=torch.long
+                )
+
         power_spec = stft.abs().pow(2.0).transpose(1, 2)
         mel_spec = torch.matmul(power_spec, self.mel_fb.to(device=wav.device, dtype=wav.dtype))
-        log_mel = torch.log(mel_spec.clamp(min=1e-6))
-
-        if waveform_lengths is not None:
-            feat_lengths = torch.div(waveform_lengths, self.hop_length, rounding_mode="floor") + 1
-            feat_lengths = feat_lengths.clamp(max=log_mel.shape[1])
-        else:
-            feat_lengths = torch.full(
-                (wav.shape[0],), log_mel.shape[1], device=wav.device, dtype=torch.long
-            )
+        log_mel = torch.log10(mel_spec.clamp(min=1e-10))
 
         max_t = log_mel.shape[1]
         valid_mask = (
             torch.arange(max_t, device=wav.device).unsqueeze(0) < feat_lengths.unsqueeze(1)
         ).unsqueeze(-1)
 
-        denom = valid_mask.sum(dim=1, keepdim=True).clamp(min=1)
-        mean = (log_mel * valid_mask).sum(dim=1, keepdim=True) / denom
-        var = (((log_mel - mean) * valid_mask) ** 2).sum(dim=1, keepdim=True) / denom
-        log_mel = (log_mel - mean) / torch.sqrt(var.clamp(min=1e-5))
-        log_mel = log_mel * valid_mask
+        if self.logmel_floor_db is not None:
+            if self.causal:
+                running_max = torch.cummax(log_mel, dim=1).values
+                log_mel = torch.maximum(log_mel, running_max - self.logmel_floor_db)
+            else:
+                masked_log = log_mel.masked_fill(~valid_mask, -1e9)
+                sample_max = masked_log.amax(dim=(1, 2), keepdim=True)
+                log_mel = torch.maximum(log_mel, sample_max - self.logmel_floor_db)
 
-        deltas = compute_deltas(log_mel) * valid_mask
+        if self.causal:
+            # Strictly causal cumulative CMVN over frames [0..t] (no future frame leakage).
+            valid_f = valid_mask.to(log_mel.dtype)
+            x_masked = log_mel * valid_f
+            counts = torch.cumsum(valid_f, dim=1).clamp(min=1.0)
+            cum_mean = torch.cumsum(x_masked, dim=1) / counts
+            cum_sq = torch.cumsum(x_masked * x_masked, dim=1) / counts
+            cum_var = (cum_sq - cum_mean * cum_mean).clamp(min=0.0)
+            log_mel = (x_masked - cum_mean) / torch.sqrt(cum_var.clamp(min=1e-5))
+            log_mel = log_mel * valid_f
+        else:
+            denom = valid_mask.sum(dim=1, keepdim=True).clamp(min=1)
+            mean = (log_mel * valid_mask).sum(dim=1, keepdim=True) / denom
+            var = (((log_mel - mean) * valid_mask) ** 2).sum(dim=1, keepdim=True) / denom
+            log_mel = (log_mel - mean) / torch.sqrt(var.clamp(min=1e-5))
+            log_mel = log_mel * valid_mask
+
+        deltas = compute_deltas(
+            log_mel, win_length=self.delta_win_length, causal=self.causal
+        ) * valid_mask
         return log_mel, deltas, feat_lengths
 
     def forward(

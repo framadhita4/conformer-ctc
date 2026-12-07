@@ -104,9 +104,11 @@ Sumber: [config.py](file:///home/framadhita/Documents/Projects/personal/conforme
 | :------------------------------ | :---------------- | :------- | :----------------------------------------------------------------------- |
 | `model.sample_rate`             | `int`             | `16000`  | Sample rate audio target (Hz).                                           |
 | `model.n_mels`                  | `int`             | `80`     | Jumlah kanal filterbank log-Mel.                                         |
-| `model.n_fft`                   | `int`             | `400`    | Ukuran FFT untuk STFT.                                                   |
+| `model.n_fft`                   | `int`             | `512`    | Ukuran FFT untuk STFT (`GraniteSpeech5FeatureExtractor`).                |
 | `model.win_length`              | `int`             | `400`    | Panjang window STFT (25 ms @ 16 kHz).                                    |
 | `model.hop_length`              | `int`             | `160`    | Hop size STFT (10 ms -> 100 Hz).                                         |
+| `model.delta_win_length`        | `int`             | `3`      | Panjang window finite-difference delta features.                         |
+| `model.logmel_floor_db`         | `Optional[float]` | `8.0`    | Ambang floor dynamic range log-Mel (log10 units / 80 dB).                |
 | `model.frame_stack`             | `int`             | `2`      | Stacking frame (100 Hz -> 50 Hz).                                        |
 | `model.input_dim`               | `int`             | `320`    | Dimensi fitur input encoder `(80 log-Mel + 80 delta) * 2`.               |
 | `model.num_layers`              | `int`             | `16`     | Jumlah blok Conformer.                                                   |
@@ -115,13 +117,14 @@ Sumber: [config.py](file:///home/framadhita/Documents/Projects/personal/conforme
 | `model.head_dim`                | `int`             | `128`    | Dimensi per attention head.                                              |
 | `model.ff_mult`                 | `int`             | `4`      | Faktor ekspansi feed-forward module.                                     |
 | `model.conv_kernel_size`        | `int`             | `7`      | Ukuran kernel depthwise convolution Conformer.                           |
-| `model.conv_expansion_factor`   | `int`             | `2`      | Faktor ekspansi pointwise conv.                                          |
+| `model.conv_expansion_factor`   | `int`             | `2`      | Faktor ekspansi pointwise conv (setelah GLU).                            |
 | `model.attention_block_size`    | `int`             | `128`    | Ukuran chunk/blok untuk chunked block self-attention (mode non-causal).                   |
+| `model.max_position_embeddings` | `int`             | `512`    | Jarak maks tabel Shaw relative position embedding (`2*512+1 = 1025`).                     |
 | `model.subsampling_layers`      | `Tuple[int, ...]` | `(0, 1)` | Indeks layer Conformer dengan stride=2 (50 Hz -> 12.5 Hz).                                |
 | `model.causal`                  | `bool`            | `False`  | Aktifkan mode chunk-wise hybrid causal streaming (causal depthwise conv + causal KV chunk).|
 | `model.causal_chunk_size`       | `int`             | `8`      | Ukuran chunk pasca-subsampling pada mode causal (frame @ 12.5 Hz; `8` = 640 ms).          |
-| `model.causal_left_context_chunks` | `Optional[int]` | `None`  | Batas jumlah chunk lampau yang diakses di KV cache (`None` = seluruh riwayat chunk).      |
-| `model.causal_max_rel_pos`      | `Optional[int]`   | `None`   | Batas jarak Shaw relative position embedding di mode causal (`None` = auto).              |
+| `model.causal_left_context_chunks` | `Optional[int]` | `15`    | Batas jumlah chunk lampau di KV cache (`15` -> total 128 frame = 10.24s; `None` = unlimited). |
+| `model.causal_max_rel_pos`      | `Optional[int]`   | `512`    | Batas jarak Shaw relative position embedding di mode causal (`None` = `max_position_embeddings`). |
 | `model.intermediate_layer_idx`  | `int`             | `7`      | Indeks layer tengah (0-indexed) untuk self-conditioned intermediate CTC. |
 | `model.vocab_size`              | `int`             | `16384`  | Ukuran kosakata BPE (termasuk `<blank>`).                                |
 | `model.blank_id`                | `int`             | `0`      | Token ID untuk CTC `<blank>`.                                            |
@@ -191,17 +194,24 @@ Sumber: [config.py](file:///home/framadhita/Documents/Projects/personal/conforme
 
 | Key                                  | Tipe                        | Default         | Deskripsi                                                        |
 | :----------------------------------- | :-------------------------- | :-------------- | :--------------------------------------------------------------- |
-| `train.initial_lr`                   | `float`                     | `5e-5`          | Learning rate awal sebelum warmup.                               |
-| `train.max_lr`                       | `float`                     | `5e-4`          | Learning rate puncak.                                            |
-| `train.final_lr`                     | `float`                     | `1.5e-7`        | Learning rate akhir annealing.                                   |
-| `train.warmup_steps`                 | `int`                       | `177000`        | Jumlah step warmup.                                              |
-| `train.anneal_steps`                 | `int`                       | `1710000`       | Jumlah step annealing setelah warmup.                            |
-| `train.warmup_strategy`              | `str`                       | `"onecycle"`    | Strategi jadwal LR: `"onecycle"` atau `"linear"`.                |
-| `train.anneal_strategy`              | `str`                       | `"linear"`      | Kurva annealing: `"linear"` atau `"cos"`.                        |
-| `train.weight_decay`                 | `float`                     | `0.01`          | Weight decay AdamW (parameter non-bias/non-norm).                |
-| `train.grad_clip_norm`               | `float`                     | `10.0`          | Batas gradient norm clipping.                                    |
-| `train.adamw_betas`                  | `Tuple[float, float]`       | `(0.9, 0.95)`   | Koefisien `(beta1, beta2)` AdamW.                                |
-| `train.adamw_eps`                    | `float`                     | `1e-8`          | Epsilon AdamW.                                                   |
+| `train.optimizer`                    | `str`                       | `"muonp"`           | Optimizer: `"muonp"` (PolarExpress + hybrid AdamW) atau `"adamw"`. |
+| `train.initial_lr`                   | `float`                     | `5e-5`              | Learning rate awal sebelum warmup.                               |
+| `train.max_lr`                       | `float`                     | `5e-4`              | Learning rate puncak.                                            |
+| `train.final_lr`                     | `float`                     | `1.5e-7`            | Learning rate akhir annealing.                                   |
+| `train.warmup_steps`                 | `int`                       | `177000`            | Jumlah step warmup.                                              |
+| `train.anneal_steps`                 | `int`                       | `1710000`           | Jumlah step annealing setelah warmup.                            |
+| `train.warmup_strategy`              | `str`                       | `"onecycle"`        | Strategi jadwal LR: `"onecycle"` atau `"linear"`.                |
+| `train.anneal_strategy`              | `str`                       | `"linear"`          | Kurva annealing: `"linear"` atau `"cos"`.                        |
+| `train.weight_decay`                 | `float`                     | `0.01`              | Weight decay (parameter non-bias/non-norm).                      |
+| `train.grad_clip_norm`               | `float`                     | `10.0`              | Batas gradient norm clipping.                                    |
+| `train.adamw_betas`                  | `Tuple[float, float]`       | `(0.9, 0.95)`       | Koefisien `(beta1, beta2)` AdamW.                                |
+| `train.adamw_eps`                    | `float`                     | `1e-8`              | Epsilon AdamW.                                                   |
+| `train.muon_lr`                      | `Optional[float]`           | `None`              | Override LR khusus grup MuonP (`None` = ikuti `max_lr`).         |
+| `train.muon_momentum`                | `float`                     | `0.95`              | Momentum MuonP.                                                  |
+| `train.muon_nesterov`                | `bool`                      | `True`              | Gunakan Nesterov momentum pada MuonP.                            |
+| `train.muon_polar_express_steps`     | `int`                       | `5`                 | Jumlah iterasi polinomial PolarExpress.                          |
+| `train.muon_adjust_lr`               | `str`                       | `"match_rms_adamw"` | Skala LR matriks MuonP (`"match_rms_adamw"`, `"original"`, `"none"`). |
+| `train.muon_weight_decay`            | `Optional[float]`           | `None`              | Override weight decay grup MuonP (`None` = ikuti `weight_decay`). |
 | `train.spec_augment_enabled`         | `bool`                      | `True`          | Aktifkan SpecAugment.                                            |
 | `train.spec_augment_warmup_steps`    | `int`                       | `0`             | Tunda SpecAugment sampai optimizer step ke-N.                    |
 | `train.freq_mask_max`                | `int`                       | `15`            | Lebar maksimum frequency mask (F).                               |
@@ -260,6 +270,7 @@ Field khusus Stage 2:
 | `distill.teacher_vocab_size`  | `int`                 | `100352`                            | Ukuran vocab teacher LLM.                                           |
 | `distill.teacher_hidden_size` | `Optional[int]`       | `None`                              | Dimensi input `lm_head` teacher (mis. `3072` untuk 3B).             |
 | `distill.top_k_tokens`        | `int`                 | `10`                                | Jumlah top-K probabilitas teacher untuk KL loss.                    |
+| `distill.optimizer`           | `str`                 | `"muonp"`                           | Optimizer: `"muonp"` atau `"adamw"` (opsi `muon_*` sama dengan `train`). |
 | `distill.epochs`              | `int`                 | `5`                                 | Jumlah epoch distilasi.                                             |
 | `distill.encoder_max_lr`      | `float`               | `1e-6`                              | Max LR untuk parameter encoder.                                     |
 | `distill.decoder_max_lr`      | `float`               | `1e-3`                              | Max LR untuk parameter AED decoder.                                 |
@@ -319,7 +330,8 @@ Sumber: [config.py](file:///home/framadhita/Documents/Projects/personal/conforme
 | `robust.reverb_prob`              | `float`               | `0.50`                      | Probabilitas konvolusi RIR reverberation.                                     |
 | `robust.bandwidth_prob`           | `float`               | `0.30`                      | Probabilitas distorsi band-limiting.                                          |
 | `robust.codec_prob`               | `float`               | `0.15`                      | Probabilitas distorsi codec/kuantisasi.                                       |
-| `robust.weight_decay`             | `float`               | `0.01`                      | Weight decay AdamW.                                                           |
+| `robust.optimizer`                | `str`                 | `"muonp"`                   | Optimizer: `"muonp"` atau `"adamw"` (opsi `muon_*` sama dengan `train`).      |
+| `robust.weight_decay`             | `float`               | `0.01`                      | Weight decay.                                                                 |
 | `robust.grad_clip_norm`           | `float`               | `10.0`                      | Batas gradient clipping.                                                      |
 | `robust.adamw_betas`              | `Tuple[float, float]` | `(0.9, 0.95)`               | Koefisien beta AdamW.                                                         |
 | `robust.adamw_eps`                | `float`               | `1e-8`                      | Epsilon AdamW.                                                                |

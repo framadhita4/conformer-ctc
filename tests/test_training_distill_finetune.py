@@ -22,11 +22,14 @@ from turboctc.distillation import (
 from turboctc.finetuning import interpolate_state_dicts, train_stage3
 from turboctc.models import GraniteTurboCTC
 from turboctc.training import (
+    MuonP,
     build_optimizer_and_scheduler,
     create_fabric,
     init_loggers,
     log_metrics,
     partition_parameters_for_adamw,
+    partition_parameters_for_muonp,
+    polar_express,
     resolve_fabric_precision,
     stage1_base,
     train_stage1,
@@ -47,8 +50,46 @@ class TestTrainingDistillFinetune(unittest.TestCase):
             sum(1 for p in model.parameters() if p.requires_grad),
         )
 
+        # Default optimizer: MuonP (PolarExpress + hybrid AdamW)
+        muon_groups = partition_parameters_for_muonp(model)
+        self.assertGreater(len(muon_groups["muon"]), 0)
+        self.assertGreater(len(muon_groups["adamw_decay"]), 0)
+        self.assertGreater(len(muon_groups["adamw_no_decay"]), 0)
+        self.assertEqual(
+            len(muon_groups["muon"]) + len(muon_groups["adamw_decay"]) + len(muon_groups["adamw_no_decay"]),
+            sum(1 for p in model.parameters() if p.requires_grad),
+        )
+        # Heads, embeddings, and 3D depthwise conv must stay in AdamW, not MuonP
+        muon_ids = {id(p) for p in muon_groups["muon"]}
+        self.assertNotIn(id(model.encoder.input_linear.weight), muon_ids)
+        self.assertNotIn(id(model.encoder.out.weight), muon_ids)
+        self.assertNotIn(id(model.encoder.out_mid.weight), muon_ids)
+        self.assertNotIn(id(model.encoder.layers[0].self_attn.rel_pos_emb.weight), muon_ids)
+        self.assertNotIn(id(model.encoder.layers[0].conv.depthwise_conv.weight), muon_ids)
+        self.assertIn(id(model.encoder.layers[0].feed_forward1.linear1.weight), muon_ids)
+        self.assertIn(id(model.encoder.layers[0].conv.pointwise_lin1.weight), muon_ids)
+
+        # PolarExpress orthogonalization check: singular values close to 1
+        g = torch.randn(16, 8)
+        orth = polar_express(g, steps=8)
+        self.assertEqual(orth.shape, g.shape)
+        svals = torch.linalg.svdvals(orth)
+        self.assertTrue(torch.allclose(svals, torch.ones_like(svals), atol=1e-2))
+
+        muon_opt, muon_sched = build_optimizer_and_scheduler(
+            model, warmup_steps=2, anneal_steps=4, optimizer_type="muonp"
+        )
+        self.assertIsInstance(muon_opt, MuonP)
+        feats = torch.randn(2, 16, 320)
+        loss = model(feats)["logits"].pow(2).mean()
+        loss.backward()
+        muon_opt.step()
+        muon_sched.step()
+        muon_opt.zero_grad(set_to_none=True)
+
+        # Fallback AdamW option
         optimizer, scheduler = build_optimizer_and_scheduler(
-            model, warmup_steps=2, anneal_steps=4
+            model, warmup_steps=2, anneal_steps=4, optimizer_type="adamw"
         )
         self.assertIsInstance(optimizer, AdamW)
         optimizer.step()

@@ -4,5 +4,5 @@ defaults:
 
 causal: true
 causal_chunk_size: 8
-causal_left_context_chunks: null
-causal_max_rel_pos: null
+causal_left_context_chunks: 15
+causal_max_rel_pos: 512

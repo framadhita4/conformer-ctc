@@ -146,11 +146,33 @@ class TestModelsAndPreprocessing(unittest.TestCase):
         self.assertIsInstance(conv.norm, nn.BatchNorm1d)
         self.assertIsInstance(conv.pointwise_lin1, nn.Linear)
         self.assertIsInstance(conv.pointwise_lin2, nn.Linear)
+        self.assertEqual(conv.pointwise_lin1.out_features, 128)
+        self.assertEqual(conv.depthwise_conv.in_channels, 64)
+        self.assertEqual(conv.norm.num_features, 64)
+        self.assertEqual(conv.pointwise_lin2.in_features, 64)
+        self.assertEqual(conv.pointwise_lin2.out_features, 32)
         x = torch.randn(2, 15, 32)
         lengths = torch.tensor([15, 10])
         out, new_lengths = conv(x, lengths=lengths)
         self.assertEqual(out.shape, (2, 8, 32))
         self.assertEqual(new_lengths.tolist(), [8, 5])
+
+    def test_causal_acoustic_frontend_strict_causality(self):
+        torch.manual_seed(5)
+        frontend = AcousticFrontend(
+            n_fft=512, win_length=400, hop_length=160, delta_win_length=3, logmel_floor_db=8.0, causal=True
+        ).eval()
+        wav = torch.randn(1, 16000)
+        wav_lens = torch.tensor([16000])
+        feats, feat_lens = frontend(wav, wav_lens)
+        self.assertEqual(feats.shape, (1, 50, 320))
+        self.assertEqual(int(feat_lens.item()), 50)
+
+        # Perturbing waveform after sample 6400 (frame 40 @ 100Hz = 20 @ 50Hz) cannot affect frames < 20
+        wav_pert = wav.clone()
+        wav_pert[:, 6400:] += 10.0
+        feats_pert, _ = frontend(wav_pert, wav_lens)
+        self.assertTrue(torch.allclose(feats[:, :20, :], feats_pert[:, :20, :], atol=1e-5))
 
     def test_spec_augment_identical_static_delta_mask(self):
         sa = SpecAugment(freq_mask_skip_prob=0.0)
@@ -170,9 +192,10 @@ class TestModelsAndPreprocessing(unittest.TestCase):
         self.assertEqual(cfg.ff_mult, 2)
         self.assertEqual(cfg.intermediate_layer_idx, 4)
         model = GraniteTurboCTC(cfg)
+        self.assertEqual(model.encoder.layers[0].self_attn.rel_pos_emb.weight.shape, (1025, 64))
         n_params = sum(p.numel() for p in model.parameters())
-        self.assertGreater(n_params, 35_000_000)
-        self.assertLess(n_params, 48_000_000)
+        self.assertGreater(n_params, 45_000_000)
+        self.assertLess(n_params, 55_000_000)
 
         cfg_base = TurboCTCConfig.indonesian_100m(causal=True)
         self.assertEqual(cfg_base.num_layers, 16)
@@ -180,10 +203,12 @@ class TestModelsAndPreprocessing(unittest.TestCase):
         self.assertEqual(cfg_base.ff_mult, 4)
         self.assertEqual(cfg_base.intermediate_layer_idx, 7)
         self.assertTrue(cfg_base.causal)
+        self.assertEqual(cfg_base.causal_left_context_chunks, 15)
+        self.assertEqual(cfg_base.causal_max_rel_pos, 512)
         model_base = GraniteTurboCTC(cfg_base)
         n_params_base = sum(p.numel() for p in model_base.parameters())
-        self.assertGreater(n_params_base, 95_000_000)
-        self.assertLess(n_params_base, 105_000_000)
+        self.assertGreater(n_params_base, 105_000_000)
+        self.assertLess(n_params_base, 120_000_000)
 
         norm = normalize_indonesian_text("Halo [MUSIC] Dunia! <UNK> Apa-kabar?")
         self.assertEqual(norm, "halo dunia apa kabar")

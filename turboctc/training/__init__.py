@@ -12,9 +12,14 @@ from turboctc.training.evaluation import (
 from turboctc.training.logging import init_loggers, log_metrics
 from turboctc.training.metrics import compute_blank_ratio, compute_cer_wer_breakdown, ctc_greedy_collapse
 from turboctc.training.optim import (
+    MuonP,
+    build_muonp_or_adamw_param_groups,
+    build_optimizer,
     build_optimizer_and_scheduler,
     build_plateau_linear_scheduler,
     partition_parameters_for_adamw,
+    partition_parameters_for_muonp,
+    polar_express,
 )
 from turboctc.training.runtime import (
     build_frontend,
@@ -38,8 +43,11 @@ def __getattr__(name: str):
 
 
 __all__ = [
+    "MuonP",
     "atomic_torch_save",
     "build_frontend",
+    "build_muonp_or_adamw_param_groups",
+    "build_optimizer",
     "build_optimizer_and_scheduler",
     "build_plateau_linear_scheduler",
     "build_val_batches",
@@ -57,6 +65,8 @@ __all__ = [
     "log",
     "log_metrics",
     "partition_parameters_for_adamw",
+    "partition_parameters_for_muonp",
+    "polar_express",
     "resolve_fabric_precision",
     "resolve_resume_path",
     "save_checkpoint",

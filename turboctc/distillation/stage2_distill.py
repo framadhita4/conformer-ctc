@@ -38,8 +38,9 @@ from turboctc.preprocessing.text import IndonesianBPETokenizer
 from turboctc.training.evaluation import build_val_batches, evaluate_validation
 from turboctc.training.logging import init_loggers, log_metrics
 from turboctc.training.optim import (
+    MuonP,
+    build_muonp_or_adamw_param_groups,
     build_plateau_linear_scheduler,
-    partition_parameters_for_adamw,
 )
 from turboctc.training.runtime import (
     build_frontend,
@@ -407,32 +408,59 @@ def train_stage2(
         )
         total_steps = max(1, distill_cfg.epochs * steps_per_epoch)
 
-        enc_groups = partition_parameters_for_adamw(raw_wrapper.encoder)
-        dec_groups = partition_parameters_for_adamw(raw_wrapper.aed_decoder)
-
-        adamw_param_groups = []
-        enc_lr_group_idx: Optional[int] = None
-        dec_lr_group_idx: Optional[int] = None
-        for key, wd in [("decay", distill_cfg.weight_decay), ("no_decay", 0.0)]:
-            if enc_groups[key]:
-                if enc_lr_group_idx is None:
-                    enc_lr_group_idx = len(adamw_param_groups)
-                adamw_param_groups.append(
-                    {"params": enc_groups[key], "lr": distill_cfg.encoder_max_lr, "weight_decay": wd}
-                )
-            if dec_groups[key]:
-                if dec_lr_group_idx is None:
-                    dec_lr_group_idx = len(adamw_param_groups)
-                adamw_param_groups.append(
-                    {"params": dec_groups[key], "lr": distill_cfg.decoder_max_lr, "weight_decay": wd}
-                )
-
-        optimizer = AdamW(
-            adamw_param_groups,
-            lr=distill_cfg.decoder_max_lr,
-            betas=distill_cfg.adamw_betas,
-            eps=distill_cfg.adamw_eps,
+        opt_key = distill_cfg.optimizer.lower()
+        enc_groups = build_muonp_or_adamw_param_groups(
+            raw_wrapper.encoder,
+            optimizer_type=opt_key,
+            lr=distill_cfg.encoder_max_lr,
+            weight_decay=distill_cfg.weight_decay,
+            muon_lr=None,
+            muon_weight_decay=distill_cfg.muon_weight_decay,
+            muon_momentum=distill_cfg.muon_momentum,
+            muon_nesterov=distill_cfg.muon_nesterov,
+            muon_polar_express_steps=distill_cfg.muon_polar_express_steps,
+            muon_adjust_lr=distill_cfg.muon_adjust_lr,
+            adamw_betas=distill_cfg.adamw_betas,
+            adamw_eps=distill_cfg.adamw_eps,
         )
+        dec_groups = build_muonp_or_adamw_param_groups(
+            raw_wrapper.aed_decoder,
+            optimizer_type=opt_key,
+            lr=distill_cfg.decoder_max_lr,
+            weight_decay=distill_cfg.weight_decay,
+            muon_lr=distill_cfg.muon_lr,
+            muon_weight_decay=distill_cfg.muon_weight_decay,
+            muon_momentum=distill_cfg.muon_momentum,
+            muon_nesterov=distill_cfg.muon_nesterov,
+            muon_polar_express_steps=distill_cfg.muon_polar_express_steps,
+            muon_adjust_lr=distill_cfg.muon_adjust_lr,
+            adamw_betas=distill_cfg.adamw_betas,
+            adamw_eps=distill_cfg.adamw_eps,
+        )
+
+        param_groups = enc_groups + dec_groups
+        enc_lr_group_idx: Optional[int] = 0 if enc_groups else None
+        dec_lr_group_idx: Optional[int] = len(enc_groups) if dec_groups else None
+
+        if opt_key == "adamw":
+            optimizer: Any = AdamW(
+                param_groups,
+                lr=distill_cfg.decoder_max_lr,
+                betas=distill_cfg.adamw_betas,
+                eps=distill_cfg.adamw_eps,
+            )
+        else:
+            optimizer = MuonP(
+                param_groups,
+                lr=distill_cfg.decoder_max_lr,
+                weight_decay=distill_cfg.weight_decay,
+                momentum=distill_cfg.muon_momentum,
+                nesterov=distill_cfg.muon_nesterov,
+                polar_express_steps=distill_cfg.muon_polar_express_steps,
+                adjust_lr_fn=distill_cfg.muon_adjust_lr,
+                betas=distill_cfg.adamw_betas,
+                eps=distill_cfg.adamw_eps,
+            )
         scheduler = build_plateau_linear_scheduler(
             optimizer,
             initial_lr=1.0,
@@ -985,6 +1013,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--grad_accum", type=int, default=None)
     parser.add_argument("--encoder_max_lr", type=float, default=None)
     parser.add_argument("--decoder_max_lr", type=float, default=None)
+    parser.add_argument("--optimizer", choices=["muonp", "adamw"], default=None)
     parser.add_argument("--decoder_dim", type=int, default=None)
     parser.add_argument("--teacher_vocab_size", type=int, default=None)
     parser.add_argument("--teacher_hidden_size", type=int, default=None)
@@ -1084,6 +1113,8 @@ def main() -> None:
         distill_cfg.encoder_max_lr = args.encoder_max_lr
     if args.decoder_max_lr is not None:
         distill_cfg.decoder_max_lr = args.decoder_max_lr
+    if args.optimizer is not None:
+        distill_cfg.optimizer = args.optimizer
     if args.decoder_dim is not None:
         distill_cfg.decoder_dim = args.decoder_dim
     if args.teacher_vocab_size is not None:

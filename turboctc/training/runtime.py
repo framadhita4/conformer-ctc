@@ -164,5 +164,8 @@ def build_frontend(
         hop_length=model_cfg.hop_length,
         frame_stack=model_cfg.frame_stack,
         spec_augment=spec_aug,
+        delta_win_length=model_cfg.delta_win_length,
+        logmel_floor_db=model_cfg.logmel_floor_db,
+        causal=model_cfg.causal,
     ).to(device)
     return frontend, spec_aug

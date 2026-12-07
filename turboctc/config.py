@@ -8,12 +8,14 @@ from typing import Optional, Tuple
 class TurboCTCConfig:
     """Architecture configuration for Granite 5.0 TurboCTC (~470M parameters)."""
 
-    # Acoustic front-end (Section 2 & Table 1)
+    # Acoustic front-end (Section 2 & Table 1 / GraniteSpeech5FeatureExtractor)
     sample_rate: int = 16000
     n_mels: int = 80
-    n_fft: int = 400
+    n_fft: int = 512
     win_length: int = 400  # 25 ms at 16 kHz
     hop_length: int = 160  # 10 ms -> 100 Hz
+    delta_win_length: int = 3
+    logmel_floor_db: Optional[float] = 8.0
     frame_stack: int = 2   # 100 Hz -> 50 Hz; (80 logmels + 80 deltas) * 2 = 320
     input_dim: int = 320
 
@@ -26,13 +28,14 @@ class TurboCTCConfig:
     conv_kernel_size: int = 7
     conv_expansion_factor: int = 2
     attention_block_size: int = 128
+    max_position_embeddings: int = 512
     subsampling_layers: Tuple[int, ...] = (0, 1)  # First two Conformer blocks (stride=2 -> 12.5 Hz)
 
     # Chunk-wise hybrid causal streaming (causal depthwise conv + chunk-wise causal attention)
     causal: bool = False
     causal_chunk_size: int = 8  # Post-subsampling chunk size in frames (8 @ 12.5 Hz = 640 ms)
-    causal_left_context_chunks: Optional[int] = None  # None = attend to all cached past chunks
-    causal_max_rel_pos: Optional[int] = None
+    causal_left_context_chunks: Optional[int] = 15  # (1 + 15) * 8 = 128 frames = 10.24 s; None = unlimited
+    causal_max_rel_pos: Optional[int] = 512
 
     # Self-conditioning & CTC head (Section 2)
     intermediate_layer_idx: int = 7  # 0-indexed 8th layer (middle layer)
@@ -47,6 +50,16 @@ class TurboCTCConfig:
     output_dropout: float = 0.25
 
     def __post_init__(self) -> None:
+        if self.n_fft < self.win_length:
+            raise ValueError(f"n_fft ({self.n_fft}) must be >= win_length ({self.win_length})")
+        if self.delta_win_length < 3 or self.delta_win_length % 2 == 0:
+            raise ValueError(
+                f"delta_win_length must be an odd integer >= 3, got {self.delta_win_length}"
+            )
+        if self.max_position_embeddings < 1:
+            raise ValueError(
+                f"max_position_embeddings must be >= 1, got {self.max_position_embeddings}"
+            )
         if self.causal_chunk_size < 1:
             raise ValueError(f"causal_chunk_size must be >= 1, got {self.causal_chunk_size}")
         if self.causal_left_context_chunks is not None and self.causal_left_context_chunks < 0:
@@ -73,7 +86,8 @@ class TurboCTCConfig:
         dropout: float = 0.1,
         causal: bool = False,
         causal_chunk_size: int = 8,
-        causal_left_context_chunks: Optional[int] = None,
+        causal_left_context_chunks: Optional[int] = 15,
+        causal_max_rel_pos: Optional[int] = 512,
     ) -> "TurboCTCConfig":
         """Shared builder for CPU-friendly Indonesian Conformer-CTC presets (D=512, 8x64)."""
         return cls(
@@ -85,10 +99,12 @@ class TurboCTCConfig:
             conv_kernel_size=7,
             conv_expansion_factor=2,
             attention_block_size=128,
+            max_position_embeddings=512,
             subsampling_layers=(0, 1),
             causal=causal,
             causal_chunk_size=causal_chunk_size,
             causal_left_context_chunks=causal_left_context_chunks,
+            causal_max_rel_pos=causal_max_rel_pos,
             intermediate_layer_idx=intermediate_layer_idx,
             vocab_size=vocab_size,
             blank_id=0,
@@ -106,9 +122,10 @@ class TurboCTCConfig:
         dropout: float = 0.1,
         causal: bool = False,
         causal_chunk_size: int = 8,
-        causal_left_context_chunks: Optional[int] = None,
+        causal_left_context_chunks: Optional[int] = 15,
+        causal_max_rel_pos: Optional[int] = 512,
     ) -> "TurboCTCConfig":
-        """~42M param small Indonesian Conformer-CTC config (10L, D=512, 8x64, ff_mult=2)."""
+        """Small Indonesian Conformer-CTC config (10L, D=512, 8x64, ff_mult=2; ~50M with 2x conv)."""
         return cls._indonesian_preset(
             num_layers=10,
             ff_mult=2,
@@ -118,6 +135,7 @@ class TurboCTCConfig:
             causal=causal,
             causal_chunk_size=causal_chunk_size,
             causal_left_context_chunks=causal_left_context_chunks,
+            causal_max_rel_pos=causal_max_rel_pos,
         )
 
     @classmethod
@@ -127,9 +145,10 @@ class TurboCTCConfig:
         dropout: float = 0.1,
         causal: bool = False,
         causal_chunk_size: int = 8,
-        causal_left_context_chunks: Optional[int] = None,
+        causal_left_context_chunks: Optional[int] = 15,
+        causal_max_rel_pos: Optional[int] = 512,
     ) -> "TurboCTCConfig":
-        """~100M param base Indonesian Conformer-CTC config (16L, D=512, 8x64, ff_mult=4)."""
+        """Base Indonesian Conformer-CTC config (16L, D=512, 8x64, ff_mult=4; ~112M with 2x conv)."""
         return cls._indonesian_preset(
             num_layers=16,
             ff_mult=4,
@@ -139,6 +158,7 @@ class TurboCTCConfig:
             causal=causal,
             causal_chunk_size=causal_chunk_size,
             causal_left_context_chunks=causal_left_context_chunks,
+            causal_max_rel_pos=causal_max_rel_pos,
         )
 
 
@@ -192,7 +212,8 @@ class BaseTrainConfig:
     overfit_steps: int = 300
     overfit_batch_size: int = 16
 
-    # Optimizer & OneCycleLR schedule (AdamW)
+    # Optimizer & LR schedule (MuonP with PolarExpress + hybrid AdamW)
+    optimizer: str = "muonp"  # "muonp" or "adamw"
     initial_lr: float = 5e-5
     max_lr: float = 5e-4
     final_lr: float = 1.5e-7
@@ -204,6 +225,12 @@ class BaseTrainConfig:
     grad_clip_norm: float = 10.0
     adamw_betas: Tuple[float, float] = (0.9, 0.95)
     adamw_eps: float = 1e-8
+    muon_lr: Optional[float] = None
+    muon_momentum: float = 0.95
+    muon_nesterov: bool = True
+    muon_polar_express_steps: int = 5
+    muon_adjust_lr: str = "match_rms_adamw"
+    muon_weight_decay: Optional[float] = None
 
     # SpecAugment (Section 3.1)
     spec_augment_enabled: bool = True
@@ -430,7 +457,8 @@ class DistillTrainConfig:
     teacher_hidden_size: Optional[int] = None  # e.g. 3072 for Granite 3B, 4096 for 8B
     top_k_tokens: int = 10
 
-    # Optimization (AdamW)
+    # Optimization (MuonP + hybrid AdamW)
+    optimizer: str = "muonp"  # "muonp" or "adamw"
     epochs: int = 5
     encoder_max_lr: float = 1e-6
     decoder_max_lr: float = 1e-3
@@ -441,6 +469,12 @@ class DistillTrainConfig:
     grad_clip_norm: float = 10.0
     adamw_betas: Tuple[float, float] = (0.9, 0.95)
     adamw_eps: float = 1e-8
+    muon_lr: Optional[float] = None
+    muon_momentum: float = 0.95
+    muon_nesterov: bool = True
+    muon_polar_express_steps: int = 5
+    muon_adjust_lr: str = "match_rms_adamw"
+    muon_weight_decay: Optional[float] = None
 
     # Monitoring, evaluation, & checkpointing
     log_every_steps: int = 50
@@ -536,8 +570,15 @@ class RobustTrainConfig:
     bandwidth_prob: float = 0.30
     codec_prob: float = 0.15
 
-    # Retained optimizer settings from base training (AdamW)
+    # Retained optimizer settings from base training (MuonP + hybrid AdamW)
+    optimizer: str = "muonp"  # "muonp" or "adamw"
     weight_decay: float = 0.01
     grad_clip_norm: float = 10.0
     adamw_betas: Tuple[float, float] = (0.9, 0.95)
     adamw_eps: float = 1e-8
+    muon_lr: Optional[float] = None
+    muon_momentum: float = 0.95
+    muon_nesterov: bool = True
+    muon_polar_express_steps: int = 5
+    muon_adjust_lr: str = "match_rms_adamw"
+    muon_weight_decay: Optional[float] = None

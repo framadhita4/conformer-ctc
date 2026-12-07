@@ -110,9 +110,12 @@ class TestHydraConfig(unittest.TestCase):
             self.assertEqual(m.ff_mult, expected_ff)
             self.assertEqual(m.intermediate_layer_idx, expected_inter)
             self.assertEqual(m.vocab_size, 2560)
+            self.assertEqual(m.max_position_embeddings, 512)
             self.assertEqual(m.causal, expected_causal)
             if expected_causal:
                 self.assertEqual(m.causal_chunk_size, 8)
+                self.assertEqual(m.causal_left_context_chunks, 15)
+                self.assertEqual(m.causal_max_rel_pos, 512)
 
         cfg2 = compose_hydra_config(
             "stage2",

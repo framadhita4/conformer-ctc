@@ -67,19 +67,19 @@ class ConformerConvModule(nn.Module):
         self.left_padding = (kernel_size - 1) if causal else (kernel_size - 1) // 2
         conv_padding = 0 if causal else (kernel_size - 1) // 2
 
-        self.pointwise_lin1 = nn.Linear(hidden_dim, inner_dim)
+        self.pointwise_lin1 = nn.Linear(hidden_dim, inner_dim * 2)
         self.glu = nn.GLU(dim=-1)
         self.depthwise_conv = nn.Conv1d(
-            in_channels=hidden_dim,
-            out_channels=hidden_dim,
+            in_channels=inner_dim,
+            out_channels=inner_dim,
             kernel_size=kernel_size,
             stride=stride,
             padding=conv_padding,
-            groups=hidden_dim,
+            groups=inner_dim,
         )
-        self.norm = nn.BatchNorm1d(hidden_dim)
+        self.norm = nn.BatchNorm1d(inner_dim)
         self.act = Swish()
-        self.pointwise_lin2 = nn.Linear(hidden_dim, hidden_dim)
+        self.pointwise_lin2 = nn.Linear(inner_dim, hidden_dim)
         self.dropout = nn.Dropout(dropout)
 
     def init_cache(
@@ -136,7 +136,7 @@ class ConformerConvModule(nn.Module):
         buf = torch.cat([cache, x_t], dim=2) if self.left_padding > 0 else x_t
         if buf.shape[2] < self.kernel_size:
             out = torch.zeros(
-                (batch_size, 0, self.depthwise_conv.out_channels),
+                (batch_size, 0, self.pointwise_lin2.out_features),
                 device=x.device,
                 dtype=x.dtype,
             )
@@ -200,13 +200,14 @@ class ConformerBlock(nn.Module):
         else:
             block_size = cfg.attention_block_size
 
-        max_pos_emb: Optional[int] = None
         if cfg.causal:
             max_pos_emb = (
                 cfg.causal_max_rel_pos
                 if cfg.causal_max_rel_pos is not None
-                else max(block_size - 1, cfg.attention_block_size - 1)
+                else cfg.max_position_embeddings
             )
+        else:
+            max_pos_emb = cfg.max_position_embeddings
 
         self.norm_feed_forward1 = nn.LayerNorm(cfg.hidden_dim)
         self.feed_forward1 = ConformerFeedForward(

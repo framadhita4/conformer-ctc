@@ -45,7 +45,7 @@ turboctc/
 │   ├── stage2_dataset.py         # Kurasi & mixing dataset Stage 2 (GS2 + Mozilla Common Voice)
 │   └── stage3_dataset.py         # Bank noise/RIR (MUSAN + SLR28), subset Stage 3, & dev set terdistorsi
 ├── training/                     # Engine training bersama & Stage 1 Base Training
-│   ├── optim.py                  # AdamW parameter partitioning & LR schedulers
+│   ├── optim.py                  # MuonP (PolarExpress + hybrid AdamW) & LR schedulers
 │   ├── metrics.py                # CER/WER breakdown (Sub/Del/Ins), greedy collapse, blank ratio
 │   ├── runtime.py                # Setup Lightning Fabric, resolusi presisi, frontend builder, console logging
 │   ├── logging.py                # JSONL, TensorBoard, dan Comet ML logging
@@ -81,7 +81,7 @@ Format setiap baris `manifest.jsonl`:
 ```
 
 ```bash
-# Stage 1: Base model training (16-layer 470M, AdamW + OneCycleLR)
+# Stage 1: Base model training (16-layer ~470M, MuonP + OneCycleLR)
 python -m turboctc.training.stage1_base
 
 # Gate 1 (CPU): Prepare & filter GigaSpeech 2 Indonesian + train SentencePiece BPE (blank_id=0)

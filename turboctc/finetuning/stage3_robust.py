@@ -6,7 +6,6 @@ from typing import Optional
 
 import lightning.fabric as lf
 import torch
-from torch.optim import AdamW
 from torch.utils.data import DataLoader
 
 from turboctc.augmentation.waveform import RobustDistortionPipeline
@@ -25,8 +24,8 @@ from turboctc.models import GraniteTurboCTC
 from turboctc.preprocessing.audio import load_audio_bank
 from turboctc.preprocessing.text import IndonesianBPETokenizer
 from turboctc.training.optim import (
+    build_optimizer,
     build_plateau_linear_scheduler,
-    partition_parameters_for_adamw,
 )
 from turboctc.training.runtime import (
     build_frontend,
@@ -172,17 +171,19 @@ def train_stage3(
             )
             steps_target = robust_cfg.epochs * len(sampler)
 
-        groups = partition_parameters_for_adamw(raw_model)
-        adamw_groups = []
-        if groups["decay"]:
-            adamw_groups.append({"params": groups["decay"], "weight_decay": robust_cfg.weight_decay})
-        if groups["no_decay"]:
-            adamw_groups.append({"params": groups["no_decay"], "weight_decay": 0.0})
-        optimizer = AdamW(
-            adamw_groups,
+        optimizer = build_optimizer(
+            raw_model,
+            optimizer_type=robust_cfg.optimizer,
             lr=robust_cfg.initial_lr,
-            betas=robust_cfg.adamw_betas,
-            eps=robust_cfg.adamw_eps,
+            weight_decay=robust_cfg.weight_decay,
+            adamw_betas=robust_cfg.adamw_betas,
+            adamw_eps=robust_cfg.adamw_eps,
+            muon_lr=robust_cfg.muon_lr,
+            muon_momentum=robust_cfg.muon_momentum,
+            muon_nesterov=robust_cfg.muon_nesterov,
+            muon_polar_express_steps=robust_cfg.muon_polar_express_steps,
+            muon_adjust_lr=robust_cfg.muon_adjust_lr,
+            muon_weight_decay=robust_cfg.muon_weight_decay,
         )
 
         scheduler = build_plateau_linear_scheduler(

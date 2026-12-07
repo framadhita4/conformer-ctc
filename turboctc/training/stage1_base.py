@@ -368,6 +368,13 @@ def train_stage1(
             adamw_eps=train_cfg.adamw_eps,
             anneal_strategy=train_cfg.anneal_strategy,
             warmup_strategy=train_cfg.warmup_strategy,
+            optimizer_type=train_cfg.optimizer,
+            muon_lr=train_cfg.muon_lr,
+            muon_momentum=train_cfg.muon_momentum,
+            muon_nesterov=train_cfg.muon_nesterov,
+            muon_polar_express_steps=train_cfg.muon_polar_express_steps,
+            muon_adjust_lr=train_cfg.muon_adjust_lr,
+            muon_weight_decay=train_cfg.muon_weight_decay,
         )
 
         model, optimizer = fabric.setup(raw_model, optimizer)
@@ -855,6 +862,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--grad_clip_norm", type=float, default=None)
     parser.add_argument("--initial_lr", type=float, default=None)
     parser.add_argument("--max_lr", type=float, default=None)
+    parser.add_argument("--optimizer", choices=["muonp", "adamw"], default=None)
     parser.add_argument("--spec_augment_warmup_steps", type=int, default=None)
     parser.add_argument("--no_spec_augment", action="store_true")
     parser.add_argument("--abort_on_blank_collapse_step", type=int, default=None)
@@ -955,6 +963,8 @@ def main() -> None:
         train_cfg.initial_lr = args.initial_lr
     if args.max_lr is not None:
         train_cfg.max_lr = args.max_lr
+    if args.optimizer is not None:
+        train_cfg.optimizer = args.optimizer
     if args.spec_augment_warmup_steps is not None:
         train_cfg.spec_augment_warmup_steps = args.spec_augment_warmup_steps
     if args.no_spec_augment:
