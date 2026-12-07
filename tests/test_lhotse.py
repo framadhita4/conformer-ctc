@@ -1461,7 +1461,16 @@ class TestLhotseIntegration(unittest.TestCase):
                     language="id",
                     text=f"halo dunia {i}",
                 )
-                cuts_list.append(rec.to_cut().with_supervisions([sup]))
+                cuts_list.append(
+                    lhotse.MonoCut(
+                        id=f"utt_{i}",
+                        start=0.0,
+                        duration=rec.duration,
+                        channel=0,
+                        recording=rec,
+                        supervisions=[sup],
+                    )
+                )
 
             shar_dir = os.path.join(tmpdir, "shar")
             export_lhotse_shar(
@@ -1520,7 +1529,16 @@ class TestLhotseIntegration(unittest.TestCase):
                     language="id",
                     text=f"uji stream tar {i}",
                 )
-                cuts_list.append(rec.to_cut().with_supervisions([sup]))
+                cuts_list.append(
+                    lhotse.MonoCut(
+                        id=f"utt_{i}",
+                        start=0.0,
+                        duration=rec.duration,
+                        channel=0,
+                        recording=rec,
+                        supervisions=[sup],
+                    )
+                )
 
             shar_dir = os.path.join(tmpdir, "shar")
             export_lhotse_shar(
@@ -1607,6 +1625,23 @@ class TestLhotseIntegration(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_lhotse_module_cli_emits_no_runpy_runtime_warning(self):
+        import subprocess
+        import sys
+
+        proc = subprocess.run(
+            [sys.executable, "-W", "error::RuntimeWarning", "-m", "turboctc.data.lhotse", "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=f"stderr={proc.stderr!r} stdout={proc.stdout!r}",
+        )
+        self.assertIn("--stream-hf-url", proc.stdout)
 
 
 if __name__ == "__main__":
