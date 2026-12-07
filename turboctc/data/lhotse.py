@@ -17,11 +17,12 @@ import shutil
 import ssl
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait as futures_wait
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 try:
@@ -603,6 +604,55 @@ def _load_cutset_lazy_single(path: str):
     return lhotse.CutSet.from_jsonl_lazy(path)
 
 
+def _open_single_hf_shar_source(
+    location: str,
+    *,
+    split_for_dataloading: bool,
+    shuffle_shards: bool,
+    stateful_shuffle: bool,
+    seed: Union[int, str],
+    slice_length: Optional[int],
+    cuts_only: bool,
+):
+    """Open an `hf://` Lhotse Shar location with background next-shard prefetching when enabled."""
+    lhotse, _ = _require_lhotse()
+    CutSet = lhotse.CutSet
+    resolved_fields, _ = resolve_hf_shar_fields(location)
+    if cuts_only:
+        return CutSet.from_shar(
+            fields={"cuts": resolved_fields["cuts"]},
+            split_for_dataloading=split_for_dataloading,
+            shuffle_shards=shuffle_shards,
+            stateful_shuffle=stateful_shuffle,
+            seed=seed,
+            slice_length=slice_length,
+        )
+    if (
+        not split_for_dataloading
+        and slice_length is None
+        and len(resolved_fields["cuts"]) > 1
+        and _get_hf_shar_prefetch_ahead() > 0
+    ):
+        return CutSet(
+            _PrefetchingHFSharCutSet(
+                cut_sources=resolved_fields["cuts"],
+                rec_sources=resolved_fields["recording"],
+                shuffle_shards=shuffle_shards,
+                stateful_shuffle=stateful_shuffle,
+                seed=seed,
+                slice_length=slice_length,
+            )
+        )
+    return CutSet.from_shar(
+        fields=resolved_fields,
+        split_for_dataloading=split_for_dataloading,
+        shuffle_shards=shuffle_shards,
+        stateful_shuffle=stateful_shuffle,
+        seed=seed,
+        slice_length=slice_length,
+    )
+
+
 def load_lhotse_cuts(
     cuts_path: Optional[str] = None,
     recordings_path: Optional[str] = None,
@@ -648,19 +698,14 @@ def load_lhotse_cuts(
 
             def _open_single_shar(location: str):
                 if is_hf_shar_uri(location):
-                    resolved_fields, _ = resolve_hf_shar_fields(location)
-                    effective_fields = (
-                        {"cuts": resolved_fields["cuts"]}
-                        if cuts_only
-                        else resolved_fields
-                    )
-                    return CutSet.from_shar(
-                        fields=effective_fields,
+                    return _open_single_hf_shar_source(
+                        location,
                         split_for_dataloading=split_for_dataloading,
                         shuffle_shards=shuffle_shards,
                         stateful_shuffle=stateful_shuffle,
                         seed=seed,
                         slice_length=slice_length,
+                        cuts_only=cuts_only,
                     )
                 if cuts_only:
                     local_cuts = sorted(glob.glob(os.path.join(location, "cuts*.jsonl*")))
@@ -1191,6 +1236,9 @@ def build_lhotse_dataloader(
 
 _RETRYABLE_HTTP_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
 _HF_STREAM_CHUNK_BYTES = 262144
+_DEFAULT_HF_SHAR_CACHE_MAX_GB = 9.0
+_DEFAULT_HF_SHAR_MIN_FREE_GB = 2.0
+_DEFAULT_HF_SHAR_PREFETCH_AHEAD = 2
 
 
 class _CrossHostSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -1291,6 +1339,7 @@ class _ResumableHTTPStream(io.RawIOBase):
         backoff_base_sec: float = 1.5,
         opener_fn: Optional[Callable[[str, Dict[str, str], int, float], Any]] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        stop_event: Optional[threading.Event] = None,
     ) -> None:
         super().__init__()
         self.url = url
@@ -1301,6 +1350,7 @@ class _ResumableHTTPStream(io.RawIOBase):
         self.backoff_base_sec = float(backoff_base_sec)
         self._opener_fn = opener_fn or _open_hf_url
         self._sleep_fn = sleep_fn
+        self._stop_event = stop_event
         self._resp: Any = None
         self.total_size: Optional[int] = None
         self._eof = False
@@ -1327,6 +1377,8 @@ class _ResumableHTTPStream(io.RawIOBase):
 
     def _open_from_offset(self, initial: bool = False) -> None:
         for attempt in range(self.max_retries + 1):
+            if self._stop_event is not None and self._stop_event.is_set():
+                raise InterruptedError("HF stream aborted by stop_event")
             try:
                 resp = self._opener_fn(self.url, self.headers, self.offset, self.timeout)
                 status = getattr(resp, "status", None) or getattr(resp, "code", 200)
@@ -1449,6 +1501,78 @@ def _sanitize_cache_basename(url: str) -> str:
     return safe[:120] or "shard.bin"
 
 
+def _get_hf_cache_path(cache_dir: str, url: str) -> str:
+    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:20]
+    return os.path.join(cache_dir, f"{digest}_{_sanitize_cache_basename(url)}")
+
+
+def _get_hf_shar_cache_settings() -> Tuple[bool, str, int, int, float, int]:
+    """Read HF Shar cache & HTTP stream settings from environment variables."""
+    timeout = float(os.environ.get("TURBOCTC_HF_STREAM_TIMEOUT", "120"))
+    max_retries = int(os.environ.get("TURBOCTC_HF_STREAM_MAX_RETRIES", "12"))
+    use_cache = os.environ.get("TURBOCTC_HF_SHAR_CACHE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    cache_dir = os.environ.get("TURBOCTC_HF_SHAR_CACHE_DIR") or os.path.join(
+        tempfile.gettempdir(), "turboctc_hf_shar_cache"
+    )
+    max_cache_bytes = int(
+        float(os.environ.get("TURBOCTC_HF_SHAR_CACHE_MAX_GB", str(_DEFAULT_HF_SHAR_CACHE_MAX_GB)))
+        * (1024 ** 3)
+    )
+    min_free_bytes = int(
+        float(os.environ.get("TURBOCTC_HF_SHAR_MIN_FREE_GB", str(_DEFAULT_HF_SHAR_MIN_FREE_GB)))
+        * (1024 ** 3)
+    )
+    return use_cache, cache_dir, max_cache_bytes, min_free_bytes, timeout, max_retries
+
+
+def _get_hf_shar_prefetch_ahead() -> int:
+    raw = os.environ.get("TURBOCTC_HF_SHAR_PREFETCH", str(_DEFAULT_HF_SHAR_PREFETCH_AHEAD))
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return _DEFAULT_HF_SHAR_PREFETCH_AHEAD
+
+
+def _parse_hf_pipe_source(source: str) -> Optional[Tuple[str, Optional[str], Optional[str], str]]:
+    """Extract `(url, hf_repo, hf_file, hf_revision)` from a `pipe:... --stream-hf-url ...` source."""
+    if not isinstance(source, str) or not source.startswith("pipe:"):
+        return None
+    try:
+        tokens = shlex.split(source[len("pipe:") :])
+    except ValueError:
+        return None
+
+    url: Optional[str] = None
+    hf_repo: Optional[str] = None
+    hf_file: Optional[str] = None
+    hf_revision = "main"
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--stream-hf-url" and i + 1 < len(tokens):
+            url = tokens[i + 1]
+            i += 2
+        elif tok == "--hf-repo" and i + 1 < len(tokens):
+            hf_repo = tokens[i + 1]
+            i += 2
+        elif tok == "--hf-file" and i + 1 < len(tokens):
+            hf_file = tokens[i + 1]
+            i += 2
+        elif tok == "--hf-revision" and i + 1 < len(tokens):
+            hf_revision = tokens[i + 1] or "main"
+            i += 2
+        else:
+            i += 1
+    if not url:
+        return None
+    return url, hf_repo, hf_file, hf_revision
+
+
 def _evict_hf_cache(
     cache_dir: str,
     *,
@@ -1456,10 +1580,10 @@ def _evict_hf_cache(
     min_free_bytes: int,
     needed_bytes: int,
     keep_paths: Set[str],
-) -> None:
+) -> int:
     """Evict least-recently-used completed HF Shar cache files to honor size & free-disk budgets."""
     if not os.path.isdir(cache_dir):
-        return
+        return 0
 
     completed: List[Tuple[float, int, str]] = []
     stale_parts: List[Tuple[float, int, str]] = []
@@ -1492,7 +1616,7 @@ def _evict_hf_cache(
         if (total_cached + needed_bytes <= max_cache_bytes) and (
             free_now >= min_free_bytes + needed_bytes
         ):
-            return
+            return total_cached
         try:
             os.unlink(fpath)
             total_cached = max(0, total_cached - fsize)
@@ -1509,7 +1633,7 @@ def _evict_hf_cache(
         if (total_cached + needed_bytes <= max_cache_bytes) and (
             free_now >= min_free_bytes + needed_bytes
         ):
-            return
+            return total_cached
         lock_for_part = fpath[: -len(".part")] + ".lock"
         if fcntl is not None:
             try:
@@ -1526,6 +1650,7 @@ def _evict_hf_cache(
                 total_cached = max(0, total_cached - fsize)
             except OSError:
                 pass
+    return total_cached
 
 
 def _should_use_hf_hub_fast_download() -> bool:
@@ -1562,6 +1687,7 @@ def _try_hf_hub_download_to_cache(
     max_cache_bytes: int,
     min_free_bytes: int,
     keep_paths: Set[str],
+    skip_if_cache_full: bool = False,
 ) -> bool:
     """Download via `hf_hub_download` (`xet_get`/`hf_transfer`) into `cached_path`, returning True on success."""
     if not _should_use_hf_hub_fast_download():
@@ -1592,13 +1718,15 @@ def _try_hf_hub_download_to_cache(
         if expected_size is not None and expected_size > max_cache_bytes:
             return False
         needed = expected_size if expected_size is not None else min(max_cache_bytes, int(1.8 * (1024 ** 3)))
-        _evict_hf_cache(
+        remaining_cached = _evict_hf_cache(
             cache_dir,
             max_cache_bytes=max_cache_bytes,
             min_free_bytes=min_free_bytes,
             needed_bytes=needed,
             keep_paths=keep_paths | {staging_dir},
         )
+        if skip_if_cache_full and (remaining_cached + needed > max_cache_bytes):
+            return False
         try:
             free_bytes = shutil.disk_usage(cache_dir).free
         except OSError:
@@ -1653,13 +1781,18 @@ def _download_or_open_cached_hf_url(
     hf_repo: Optional[str] = None,
     hf_file: Optional[str] = None,
     hf_revision: str = "main",
+    extra_keep_paths: Optional[Set[str]] = None,
+    stop_event: Optional[threading.Event] = None,
+    skip_if_cache_full: bool = False,
 ) -> Optional[Any]:
     """Download `url` with `hf_xet` or `Range` resume into a file-locked rolling cache and return an open binary handle, or `None` if disk budget is insufficient."""
+    if stop_event is not None and stop_event.is_set():
+        return None
     os.makedirs(cache_dir, exist_ok=True)
-    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:20]
-    cached_path = os.path.join(cache_dir, f"{digest}_{_sanitize_cache_basename(url)}")
+    cached_path = _get_hf_cache_path(cache_dir, url)
     part_path = f"{cached_path}.part"
     lock_path = f"{cached_path}.lock"
+    keep_paths = {part_path, cached_path} | (extra_keep_paths or set())
 
     # Fast lock-free check when another rank/worker already completed this shard.
     if os.path.exists(cached_path):
@@ -1673,6 +1806,9 @@ def _download_or_open_cached_hf_url(
     try:
         if fcntl is not None:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+
+        if stop_event is not None and stop_event.is_set():
+            return None
 
         if os.path.exists(cached_path):
             try:
@@ -1690,11 +1826,16 @@ def _download_or_open_cached_hf_url(
                 cached_path=cached_path,
                 max_cache_bytes=max_cache_bytes,
                 min_free_bytes=min_free_bytes,
-                keep_paths={part_path, cached_path},
+                keep_paths=keep_paths,
+                skip_if_cache_full=skip_if_cache_full,
             ):
                 return open(cached_path, "rb")
 
+        if stop_event is not None and stop_event.is_set():
+            return None
+
         existing_bytes = os.path.getsize(part_path) if os.path.exists(part_path) else 0
+        sleep_fn = (lambda d: stop_event.wait(d)) if stop_event is not None else time.sleep
         stream = _ResumableHTTPStream(
             url=url,
             headers=headers,
@@ -1702,19 +1843,23 @@ def _download_or_open_cached_hf_url(
             timeout=timeout,
             max_retries=max_retries,
             opener_fn=opener_fn,
+            sleep_fn=sleep_fn,
+            stop_event=stop_event,
         )
         try:
             total_size = stream.total_size
             needed = max(0, (total_size - existing_bytes) if total_size is not None else 0)
             if total_size is not None and total_size > max_cache_bytes:
                 return None
-            _evict_hf_cache(
+            remaining_cached = _evict_hf_cache(
                 cache_dir,
                 max_cache_bytes=max_cache_bytes,
                 min_free_bytes=min_free_bytes,
                 needed_bytes=needed,
-                keep_paths={part_path, cached_path},
+                keep_paths=keep_paths,
             )
+            if skip_if_cache_full and (remaining_cached + needed > max_cache_bytes):
+                return None
             try:
                 free_bytes = shutil.disk_usage(cache_dir).free
             except OSError:
@@ -1724,14 +1869,20 @@ def _download_or_open_cached_hf_url(
 
             # If stream offset was reset (e.g. 416 recovery), rewrite part_path from byte 0.
             mode = "ab" if (existing_bytes > 0 and stream.offset == existing_bytes) else "wb"
+            aborted = False
             with open(part_path, mode) as out_f:
                 while True:
+                    if stop_event is not None and stop_event.is_set():
+                        aborted = True
+                        break
                     chunk = stream.read(_HF_STREAM_CHUNK_BYTES)
                     if not chunk:
                         break
                     out_f.write(chunk)
                 out_f.flush()
                 os.fsync(out_f.fileno())
+            if aborted or (stop_event is not None and stop_event.is_set()):
+                return None
         finally:
             stream.close()
 
@@ -1750,6 +1901,194 @@ def _download_or_open_cached_hf_url(
         lock_fh.close()
 
 
+def _prefetch_hf_shard_to_cache(
+    cut_source: str,
+    rec_source: str,
+    *,
+    cache_dir: str,
+    max_cache_bytes: int,
+    min_free_bytes: int,
+    timeout: float,
+    max_retries: int,
+    keep_paths_fn: Callable[[], Set[str]],
+    stop_event: threading.Event,
+) -> None:
+    """Download a `(cuts, recording)` shard pair into the rolling cache in the background."""
+    if stop_event.is_set():
+        return
+    headers = _get_hf_auth_headers()
+    for src in (cut_source, rec_source):
+        if stop_event.is_set():
+            return
+        parsed = _parse_hf_pipe_source(src)
+        if parsed is None:
+            continue
+        url, hf_repo, hf_file, hf_revision = parsed
+        try:
+            fh = _download_or_open_cached_hf_url(
+                url,
+                headers,
+                cache_dir=cache_dir,
+                max_cache_bytes=max_cache_bytes,
+                min_free_bytes=min_free_bytes,
+                timeout=timeout,
+                max_retries=max_retries,
+                hf_repo=hf_repo,
+                hf_file=hf_file,
+                hf_revision=hf_revision,
+                extra_keep_paths=keep_paths_fn(),
+                stop_event=stop_event,
+                skip_if_cache_full=True,
+            )
+            if fh is not None:
+                fh.close()
+        except Exception as exc:
+            if not stop_event.is_set():
+                print(
+                    f"[HF Shar] Background prefetch skipped for {hf_file or url} ({exc!r}); "
+                    f"foreground stream will retry if needed.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+
+class _PrefetchingHFSharCutSet:
+    """Re-iterable lazy CutSet over HF Shar shards with deterministic shuffling and background next-shard prefetching."""
+
+    def __init__(
+        self,
+        cut_sources: Sequence[str],
+        rec_sources: Sequence[str],
+        *,
+        shuffle_shards: bool = False,
+        stateful_shuffle: bool = True,
+        seed: Union[int, str] = 42,
+        slice_length: Optional[int] = None,
+        prefetch_ahead: Optional[int] = None,
+    ) -> None:
+        self.cut_sources = list(cut_sources)
+        self.rec_sources = list(rec_sources)
+        self.shuffle_shards = shuffle_shards
+        self.stateful_shuffle = stateful_shuffle
+        self.seed = seed
+        self.slice_length = slice_length
+        self.prefetch_ahead = prefetch_ahead
+        self._explicit_epoch: Optional[int] = None
+        self._iter_count = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self._explicit_epoch = int(epoch)
+
+    def _shard_order(self, epoch_key: int) -> List[int]:
+        indices = list(range(len(self.cut_sources)))
+        if self.shuffle_shards:
+            rng = random.Random(f"{self.seed}:{epoch_key}")
+            rng.shuffle(indices)
+        return indices
+
+    def __iter__(self):
+        lhotse, _ = _require_lhotse()
+        if self._explicit_epoch is not None:
+            epoch_key = self._explicit_epoch
+            self._explicit_epoch = None
+        elif self.stateful_shuffle:
+            epoch_key = self._iter_count
+        else:
+            epoch_key = 0
+        self._iter_count += 1
+
+        order = self._shard_order(epoch_key)
+        use_cache, cache_dir, max_cache_bytes, min_free_bytes, timeout, max_retries = (
+            _get_hf_shar_cache_settings()
+        )
+        ahead = (
+            _get_hf_shar_prefetch_ahead()
+            if self.prefetch_ahead is None
+            else max(0, int(self.prefetch_ahead))
+        )
+        eff_ahead = ahead if (use_cache and len(order) > 1) else 0
+
+        stop_event = threading.Event()
+        window_lock = threading.Lock()
+        active_keep_paths: Set[str] = set()
+        pending: Dict[int, Any] = {}
+        executor: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(
+                max_workers=min(eff_ahead, 4),
+                thread_name_prefix="hf-shar-prefetch",
+            )
+            if eff_ahead > 0
+            else None
+        )
+
+        def _get_keep_paths() -> Set[str]:
+            with window_lock:
+                return set(active_keep_paths)
+
+        def _update_window_keep_paths(start_pos: int) -> None:
+            keep: Set[str] = set()
+            end_pos = min(len(order), start_pos + eff_ahead + 1)
+            for p in range(start_pos, end_pos):
+                s_idx = order[p]
+                for src in (self.cut_sources[s_idx], self.rec_sources[s_idx]):
+                    parsed = _parse_hf_pipe_source(src)
+                    if parsed is not None:
+                        keep.add(_get_hf_cache_path(cache_dir, parsed[0]))
+            with window_lock:
+                active_keep_paths.clear()
+                active_keep_paths.update(keep)
+
+        def _schedule_ahead(cur_pos: int) -> None:
+            if executor is None:
+                return
+            _update_window_keep_paths(cur_pos)
+            end_pos = min(len(order), cur_pos + eff_ahead + 1)
+            for next_pos in range(cur_pos + 1, end_pos):
+                if next_pos in pending:
+                    continue
+                s_idx = order[next_pos]
+                pending[next_pos] = executor.submit(
+                    _prefetch_hf_shard_to_cache,
+                    self.cut_sources[s_idx],
+                    self.rec_sources[s_idx],
+                    cache_dir=cache_dir,
+                    max_cache_bytes=max_cache_bytes,
+                    min_free_bytes=min_free_bytes,
+                    timeout=timeout,
+                    max_retries=max_retries,
+                    keep_paths_fn=_get_keep_paths,
+                    stop_event=stop_event,
+                )
+
+        try:
+            for pos, shard_idx in enumerate(order):
+                _schedule_ahead(pos)
+                shard_cuts = lhotse.CutSet.from_shar(
+                    fields={
+                        "cuts": [self.cut_sources[shard_idx]],
+                        "recording": [self.rec_sources[shard_idx]],
+                    },
+                    split_for_dataloading=False,
+                    shuffle_shards=False,
+                    stateful_shuffle=False,
+                    seed=self.seed,
+                    slice_length=self.slice_length,
+                )
+                for cut in shard_cuts:
+                    yield cut
+                pending.pop(pos, None)
+        finally:
+            stop_event.set()
+            in_flight = []
+            for fut in pending.values():
+                if not fut.cancel():
+                    in_flight.append(fut)
+            if in_flight:
+                futures_wait(in_flight, timeout=2.0)
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
+
+
 def _stream_hf_url_to_stdout(
     url: str,
     *,
@@ -1761,26 +2100,12 @@ def _stream_hf_url_to_stdout(
     """Stream a Hugging Face Hub URL to stdout with `hf_xet`/`Range` resume and bounded shard caching."""
     headers = _get_hf_auth_headers()
     is_gzip = url.split("?", 1)[0].endswith(".gz")
-    timeout = float(os.environ.get("TURBOCTC_HF_STREAM_TIMEOUT", "120"))
-    max_retries = int(os.environ.get("TURBOCTC_HF_STREAM_MAX_RETRIES", "12"))
-    use_cache = os.environ.get("TURBOCTC_HF_SHAR_CACHE", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
+    use_cache, cache_dir, max_cache_bytes, min_free_bytes, timeout, max_retries = (
+        _get_hf_shar_cache_settings()
     )
 
     cached_fh = None
     if use_cache:
-        cache_dir = os.environ.get("TURBOCTC_HF_SHAR_CACHE_DIR") or os.path.join(
-            tempfile.gettempdir(), "turboctc_hf_shar_cache"
-        )
-        max_cache_bytes = int(
-            float(os.environ.get("TURBOCTC_HF_SHAR_CACHE_MAX_GB", "4.5")) * (1024 ** 3)
-        )
-        min_free_bytes = int(
-            float(os.environ.get("TURBOCTC_HF_SHAR_MIN_FREE_GB", "2.0")) * (1024 ** 3)
-        )
         try:
             cached_fh = _download_or_open_cached_hf_url(
                 url,

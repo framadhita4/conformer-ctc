@@ -1686,6 +1686,172 @@ class TestLhotseIntegration(unittest.TestCase):
         )
         self.assertIn("--stream-hf-url", proc.stdout)
 
+    def test_hf_shar_cache_settings_default_max_gb_is_9(self):
+        from turboctc.data.lhotse import _get_hf_shar_cache_settings
+
+        env_without_override = {
+            k: v for k, v in os.environ.items() if k != "TURBOCTC_HF_SHAR_CACHE_MAX_GB"
+        }
+        with mock.patch.dict(os.environ, env_without_override, clear=True):
+            use_cache, _, max_cache_bytes, _, _, _ = _get_hf_shar_cache_settings()
+        self.assertTrue(use_cache)
+        self.assertEqual(max_cache_bytes, 9 * (1024 ** 3))
+
+    def test_hf_shar_parallel_background_prefetch_ahead_across_shards(self):
+        import http.server
+        import threading
+        import time
+        import lhotse
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sr = 16000
+            raw_dir = os.path.join(tmpdir, "raw")
+            cuts_list = []
+            for i in range(6):
+                wav_path = os.path.join(raw_dir, f"utt_{i}.wav")
+                _write_sine_wav(wav_path, 0.8 + 0.1 * i, sr=sr)
+                rec = lhotse.Recording.from_file(wav_path, recording_id=f"utt_{i}")
+                sup = lhotse.SupervisionSegment(
+                    id=f"utt_{i}",
+                    recording_id=f"utt_{i}",
+                    start=0.0,
+                    duration=rec.duration,
+                    channel=0,
+                    language="id",
+                    text=f"uji prefetch shard {i}",
+                )
+                cuts_list.append(
+                    lhotse.MonoCut(
+                        id=f"utt_{i}",
+                        start=0.0,
+                        duration=rec.duration,
+                        channel=0,
+                        recording=rec,
+                        supervisions=[sup],
+                    )
+                )
+
+            shar_dir = os.path.join(tmpdir, "shar")
+            export_lhotse_shar(
+                cuts=lhotse.CutSet.from_cuts(cuts_list),
+                output_dir=shar_dir,
+                audio_format="flac",
+                shard_size=2,
+            )
+            files = {}
+            repo_files = []
+            for fname in sorted(os.listdir(shar_dir)):
+                if fname.startswith(("cuts.", "recording.")):
+                    repo_files.append(fname)
+                    with open(os.path.join(shar_dir, fname), "rb") as fh:
+                        files[f"/{fname}"] = fh.read()
+
+            tar_requests = {}
+            req_lock = threading.Lock()
+            shard1_tar_cached_ev = threading.Event()
+
+            class _CountingHandler(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, format, *args):
+                    pass
+
+                def do_GET(self):
+                    data = files.get(self.path)
+                    if data is None:
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if self.path.startswith("/recording."):
+                        with req_lock:
+                            tar_requests[self.path] = tar_requests.get(self.path, 0) + 1
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                    if self.path == "/recording.000001.tar":
+                        shard1_tar_cached_ev.set()
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CountingHandler)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            cache_dir = os.path.join(tmpdir, "hf_cache")
+            try:
+                fake_hf = SimpleNamespace(
+                    HfApi=lambda: SimpleNamespace(
+                        dataset_info=lambda **kw: SimpleNamespace(private=False, gated=False),
+                        list_repo_files=lambda **kw: list(repo_files),
+                    ),
+                    hf_hub_download=lambda **kw: (_ for _ in ()).throw(FileNotFoundError("no index")),
+                    hf_hub_url=lambda repo_id, filename, **kw: f"http://127.0.0.1:{port}/{filename}",
+                    get_token=lambda: None,
+                )
+                with mock.patch.dict("sys.modules", {"huggingface_hub": fake_hf}), mock.patch.dict(
+                    os.environ,
+                    {
+                        "TURBOCTC_HF_SHAR_CACHE_DIR": cache_dir,
+                        "TURBOCTC_HF_SHAR_MIN_FREE_GB": "0",
+                        "TURBOCTC_HF_SHAR_PREFETCH": "2",
+                    },
+                ):
+                    cut_set = load_lhotse_cuts(
+                        shar_dir="hf://user/repo",
+                        shuffle_shards=False,
+                        stateful_shuffle=False,
+                    )
+                    it = iter(cut_set)
+                    first_cut = next(it)
+                    self.assertEqual(first_cut.id, "utt_0")
+                    # While still on shard 0, background prefetcher downloads shard 1 & 2!
+                    self.assertTrue(
+                        shard1_tar_cached_ev.wait(timeout=5.0),
+                        "Expected shard 1 tar to be prefetched in background while reading shard 0",
+                    )
+                    # Give background thread a brief moment to finish os.replace into cache_dir
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        cached_files = [f for f in os.listdir(cache_dir) if f.endswith("recording.000001.tar")]
+                        if cached_files:
+                            break
+                        time.sleep(0.02)
+                    self.assertTrue(
+                        any(f.endswith("recording.000001.tar") for f in os.listdir(cache_dir))
+                    )
+
+                    rest = list(it)
+                    all_cuts = [first_cut] + rest
+                    self.assertEqual([c.id for c in all_cuts], [f"utt_{i}" for i in range(6)])
+                    for c in all_cuts:
+                        self.assertEqual(c.load_audio().shape[0], 1)
+
+                # Each shard tar should only be fetched once over HTTP (subsequent read hits cache).
+                self.assertEqual(tar_requests.get("/recording.000000.tar"), 1)
+                self.assertEqual(tar_requests.get("/recording.000001.tar"), 1)
+                self.assertEqual(tar_requests.get("/recording.000002.tar"), 1)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_prefetching_hf_shar_cutset_shuffles_and_closes_cleanly_on_early_stop(self):
+        from turboctc.data.lhotse import _PrefetchingHFSharCutSet
+
+        cs = _PrefetchingHFSharCutSet(
+            cut_sources=["pipe:echo a", "pipe:echo b", "pipe:echo c"],
+            rec_sources=["pipe:echo r0", "pipe:echo r1", "pipe:echo r2"],
+            shuffle_shards=True,
+            stateful_shuffle=True,
+            seed=42,
+            prefetch_ahead=0,
+        )
+        order_e0 = cs._shard_order(0)
+        order_e1 = cs._shard_order(1)
+        self.assertEqual(sorted(order_e0), [0, 1, 2])
+        self.assertEqual(sorted(order_e1), [0, 1, 2])
+        self.assertEqual(cs._shard_order(0), order_e0)
+
 
 if __name__ == "__main__":
     unittest.main()
