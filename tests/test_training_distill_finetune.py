@@ -575,6 +575,145 @@ class TestTrainingDistillFinetune(unittest.TestCase):
             self.assertEqual(loaded_fab["global_step"], 7)
             self.assertNotIn("sampler_state_dict", loaded_fab)
 
+    def test_fabric_load_weights_only_safe_globals_across_stages(self):
+        import pickle
+        from unittest import mock
+
+        import lightning.fabric.plugins.io.torch_io as torch_io
+        from lightning.fabric.utilities.cloud_io import _load as orig_pl_load
+
+        from turboctc.distillation.stage2_distill import train_stage2
+        from turboctc.finetuning.stage3_robust import train_stage3
+        from turboctc.training.runtime import create_fabric
+
+        def _weights_only_pl_load(path_or_url, map_location=None, weights_only=True):
+            return orig_pl_load(path_or_url, map_location=map_location, weights_only=True)
+
+        model_cfg = TurboCTCConfig(
+            hidden_dim=32,
+            num_layers=4,
+            num_heads=2,
+            head_dim=16,
+            intermediate_layer_idx=1,
+            vocab_size=64,
+            attention_block_size=16,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s1_dir = os.path.join(tmpdir, "s1")
+            train_stage1(
+                model_cfg=model_cfg,
+                train_cfg=BaseTrainConfig(
+                    output_dir=s1_dir,
+                    total_steps=2,
+                    warmup_steps=1,
+                    max_batch_duration_sec=10.0,
+                    use_amp=False,
+                    device="cpu",
+                    smoke_test=True,
+                    save_every_steps=1,
+                ),
+            )
+            s1_last = os.path.join(s1_dir, "last.pt")
+
+            with mock.patch.object(torch_io, "pl_load", side_effect=_weights_only_pl_load):
+                # Bare fabric.load fails under weights_only=True due to pickled TurboCTCConfig
+                bare_fabric = create_fabric(device_arg="cpu", use_amp=False, amp_dtype="fp32", strategy="auto")
+                with self.assertRaises(pickle.UnpicklingError):
+                    bare_fabric.load(s1_last)
+
+                # Stage 1 resume and cooldown succeed via load_checkpoint safe_globals
+                s1_ckpt = train_stage1(
+                    model_cfg=model_cfg,
+                    train_cfg=BaseTrainConfig(
+                        output_dir=s1_dir,
+                        total_steps=3,
+                        warmup_steps=1,
+                        max_batch_duration_sec=10.0,
+                        use_amp=False,
+                        device="cpu",
+                        smoke_test=True,
+                        save_every_steps=1,
+                        resume_from="auto",
+                    ),
+                )
+                train_stage1(
+                    model_cfg=model_cfg,
+                    train_cfg=BaseTrainConfig.indonesian_cooldown(
+                        output_dir=os.path.join(tmpdir, "s1_cooldown"),
+                        total_steps=1,
+                        warmup_steps=1,
+                        anneal_steps=1,
+                        max_batch_duration_sec=10.0,
+                        use_amp=False,
+                        device="cpu",
+                        smoke_test=True,
+                        num_workers=0,
+                        resume_from=s1_last,
+                    ),
+                )
+
+                # Stage 2 initial load from Stage 1 + Stage 2 resume succeed
+                s2_dir = os.path.join(tmpdir, "s2")
+                train_stage2(
+                    model_cfg=model_cfg,
+                    distill_cfg=DistillTrainConfig(
+                        stage1_ckpt=s1_ckpt,
+                        output_dir=s2_dir,
+                        epochs=1,
+                        steps_per_epoch=2,
+                        max_batch_duration_sec=10.0,
+                        decoder_layers=1,
+                        decoder_dim=32,
+                        decoder_heads=2,
+                        encoder_dim=32,
+                        teacher_vocab_size=64,
+                        top_k_tokens=2,
+                        use_amp=False,
+                        device="cpu",
+                        smoke_test=True,
+                        save_every_steps=1,
+                    ),
+                    base_cfg=BaseTrainConfig(use_amp=False, device="cpu"),
+                )
+                s2_ckpt = train_stage2(
+                    model_cfg=model_cfg,
+                    distill_cfg=DistillTrainConfig(
+                        stage1_ckpt=s1_ckpt,
+                        output_dir=s2_dir,
+                        epochs=2,
+                        steps_per_epoch=2,
+                        max_batch_duration_sec=10.0,
+                        decoder_layers=1,
+                        decoder_dim=32,
+                        decoder_heads=2,
+                        encoder_dim=32,
+                        teacher_vocab_size=64,
+                        top_k_tokens=2,
+                        use_amp=False,
+                        device="cpu",
+                        smoke_test=True,
+                        save_every_steps=1,
+                        resume_from="auto",
+                    ),
+                    base_cfg=BaseTrainConfig(use_amp=False, device="cpu"),
+                )
+
+                # Stage 3 initial load from Stage 2 succeeds
+                s3_ckpt = train_stage3(
+                    model_cfg=model_cfg,
+                    robust_cfg=RobustTrainConfig(
+                        stage2_ckpt=s2_ckpt,
+                        output_dir=os.path.join(tmpdir, "s3"),
+                        total_steps=2,
+                        max_batch_duration_sec=10.0,
+                        use_amp=False,
+                        device="cpu",
+                        smoke_test=True,
+                    ),
+                    base_cfg=BaseTrainConfig(use_amp=False, device="cpu"),
+                )
+                self.assertTrue(os.path.exists(s3_ckpt))
+
 
 if __name__ == "__main__":
     unittest.main()

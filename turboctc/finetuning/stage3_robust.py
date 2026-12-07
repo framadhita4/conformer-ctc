@@ -23,6 +23,7 @@ from turboctc.finetuning.interpolation import interpolate_state_dicts
 from turboctc.models import GraniteTurboCTC
 from turboctc.preprocessing.audio import load_audio_bank
 from turboctc.preprocessing.text import IndonesianBPETokenizer
+from turboctc.training.checkpoint import load_checkpoint
 from turboctc.training.optim import (
     build_optimizer,
     build_plateau_linear_scheduler,
@@ -67,7 +68,7 @@ def train_stage3(
         fabric.barrier()
 
         if robust_cfg.stage2_ckpt is not None and os.path.exists(robust_cfg.stage2_ckpt):
-            ckpt = fabric.load(robust_cfg.stage2_ckpt)
+            ckpt = load_checkpoint(fabric, robust_cfg.stage2_ckpt)
             model_cfg = copy.deepcopy(ckpt.get("model_config", model_cfg))
             raw_model = GraniteTurboCTC(model_cfg)
             raw_model.load_state_dict(ckpt["model_state_dict"])

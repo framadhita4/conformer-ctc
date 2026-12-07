@@ -7,8 +7,15 @@ from typing import Any, Dict, Optional
 import lightning.fabric as lf
 import torch
 
-from turboctc.config import BaseTrainConfig, TurboCTCConfig
+from turboctc.config import BaseTrainConfig, DistillTrainConfig, RobustTrainConfig, TurboCTCConfig
 from turboctc.training.runtime import log, unwrap_module
+
+_SAFE_CHECKPOINT_GLOBALS = (
+    TurboCTCConfig,
+    BaseTrainConfig,
+    DistillTrainConfig,
+    RobustTrainConfig,
+)
 
 _UNCHECKPOINTABLE_SAMPLERS: "weakref.WeakSet[Any]" = weakref.WeakSet()
 
@@ -103,3 +110,17 @@ def save_checkpoint(
     if sampler_state is not None:
         payload["sampler_state_dict"] = sampler_state
     atomic_torch_save(payload, path)
+
+
+def load_checkpoint(
+    fabric: lf.Fabric,
+    path: str,
+    state: Optional[Dict[str, Any]] = None,
+    strict: bool = True,
+) -> Dict[str, Any]:
+    """Load a Fabric checkpoint with repo config classes allowlisted for PyTorch >= 2.6 weights_only=True."""
+    safe_globals = getattr(torch.serialization, "safe_globals", None)
+    if safe_globals is not None:
+        with safe_globals(list(_SAFE_CHECKPOINT_GLOBALS)):
+            return fabric.load(path, state=state, strict=strict)
+    return fabric.load(path, state=state, strict=strict)

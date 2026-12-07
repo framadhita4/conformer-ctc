@@ -32,7 +32,7 @@ from turboctc.data import (
 from turboctc.models import GraniteTurboCTC
 from turboctc.preprocessing.features import AcousticFrontend
 from turboctc.preprocessing.text import IndonesianBPETokenizer
-from turboctc.training.checkpoint import save_checkpoint
+from turboctc.training.checkpoint import load_checkpoint, save_checkpoint
 from turboctc.training.evaluation import build_val_batches, decode_ids, evaluate_validation
 from turboctc.training.logging import init_loggers, log_metrics
 from turboctc.training.metrics import compute_blank_ratio
@@ -389,7 +389,7 @@ def train_stage1(
 
         if resume_path is not None and os.path.exists(resume_path):
             if train_cfg.mode == "cooldown":
-                fabric.load(resume_path, {"model_state_dict": model}, strict=False)
+                load_checkpoint(fabric, resume_path, {"model_state_dict": model}, strict=False)
             else:
                 load_state: Dict[str, Any] = {
                     "model_state_dict": model,
@@ -402,7 +402,7 @@ def train_stage1(
                 precision_plugin = fabric.strategy.precision
                 if hasattr(precision_plugin, "state_dict") and precision_plugin.state_dict():
                     load_state["precision_state_dict"] = precision_plugin
-                remainder = fabric.load(resume_path, load_state, strict=False)
+                remainder = load_checkpoint(fabric, resume_path, load_state, strict=False)
                 if hasattr(scheduler, "total_steps") and steps_target > int(getattr(scheduler, "total_steps", 0)):
                     scheduler.total_steps = steps_target
                     if hasattr(scheduler, "_schedule_phases") and len(scheduler._schedule_phases) >= 2:

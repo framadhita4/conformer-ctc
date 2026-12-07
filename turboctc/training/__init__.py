@@ -2,7 +2,12 @@
 
 import importlib
 
-from turboctc.training.checkpoint import atomic_torch_save, extract_sampler_state_dict, save_checkpoint
+from turboctc.training.checkpoint import (
+    atomic_torch_save,
+    extract_sampler_state_dict,
+    load_checkpoint,
+    save_checkpoint,
+)
 from turboctc.training.evaluation import (
     build_val_batches,
     decode_ids,
@@ -63,6 +68,7 @@ __all__ = [
     "format_duration",
     "init_loggers",
     "launch_fabric",
+    "load_checkpoint",
     "log",
     "log_metrics",
     "partition_parameters_for_adamw",

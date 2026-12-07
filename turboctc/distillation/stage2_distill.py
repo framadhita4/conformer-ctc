@@ -35,7 +35,7 @@ from turboctc.distillation.aed_decoder import AuxiliaryAEDDecoder
 from turboctc.distillation.wrapper import GraniteDistillationWrapper
 from turboctc.models import GraniteTurboCTC
 from turboctc.preprocessing.text import IndonesianBPETokenizer
-from turboctc.training.checkpoint import extract_sampler_state_dict
+from turboctc.training.checkpoint import extract_sampler_state_dict, load_checkpoint
 from turboctc.training.evaluation import build_val_batches, evaluate_validation
 from turboctc.training.logging import init_loggers, log_metrics
 from turboctc.training.optim import (
@@ -303,7 +303,7 @@ def train_stage2(
         fabric.barrier()
 
         if distill_cfg.stage1_ckpt is not None and os.path.exists(distill_cfg.stage1_ckpt):
-            ckpt = fabric.load(distill_cfg.stage1_ckpt)
+            ckpt = load_checkpoint(fabric, distill_cfg.stage1_ckpt)
             model_cfg = copy.deepcopy(ckpt.get("model_config", model_cfg))
             encoder = GraniteTurboCTC(model_cfg)
             encoder.load_state_dict(ckpt["model_state_dict"])
@@ -492,7 +492,7 @@ def train_stage2(
             precision_plugin = fabric.strategy.precision
             if hasattr(precision_plugin, "state_dict") and precision_plugin.state_dict():
                 load_state["precision_state_dict"] = precision_plugin
-            remainder = fabric.load(resume_path, load_state, strict=False)
+            remainder = load_checkpoint(fabric, resume_path, load_state, strict=False)
             if "scaler_state_dict" in remainder and getattr(precision_plugin, "scaler", None) is not None:
                 precision_plugin.scaler.load_state_dict(remainder["scaler_state_dict"])
             global_step = int(load_state["global_step"])
