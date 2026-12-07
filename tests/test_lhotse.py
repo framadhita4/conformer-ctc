@@ -1256,6 +1256,8 @@ class TestLhotseIntegration(unittest.TestCase):
             "user/repo", "gs2/cuts.000000.jsonl.gz", "main", True, _https_url
         )
         self.assertTrue(public_tar.startswith("pipe:"))
+        self.assertIn("--hf-repo user/repo", public_tar)
+        self.assertIn("--hf-file gs2/recording.000000.tar", public_tar)
         self.assertIn("--stream-hf-url", public_tar)
         self.assertTrue(extension_contains(".tar", public_tar))
         self.assertTrue(private_gz.startswith("pipe:"))
@@ -1625,6 +1627,47 @@ class TestLhotseIntegration(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_hf_hub_fast_download_to_cache_and_cleanup(self):
+        from turboctc.data.lhotse import _try_hf_hub_download_to_cache
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cached_path = os.path.join(tmpdir, "abc123_recording.000000.tar")
+            payload = b"TAR_BYTES_VIA_XET"
+
+            def _fake_hf_hub_download(**kwargs):
+                local_dir = kwargs["local_dir"]
+                out = os.path.join(local_dir, kwargs["filename"])
+                os.makedirs(os.path.dirname(out), exist_ok=True)
+                with open(out, "wb") as fh:
+                    fh.write(payload)
+                return out
+
+            fake_hf = SimpleNamespace(
+                hf_hub_url=lambda **kw: "https://huggingface.co/datasets/u/r/resolve/main/gs2/recording.000000.tar",
+                get_hf_file_metadata=lambda url: SimpleNamespace(size=len(payload)),
+                hf_hub_download=_fake_hf_hub_download,
+            )
+            with mock.patch.dict("sys.modules", {"huggingface_hub": fake_hf}), mock.patch(
+                "turboctc.data.lhotse._should_use_hf_hub_fast_download",
+                return_value=True,
+            ):
+                ok = _try_hf_hub_download_to_cache(
+                    hf_repo="u/r",
+                    hf_file="gs2/recording.000000.tar",
+                    hf_revision="main",
+                    cache_dir=tmpdir,
+                    cached_path=cached_path,
+                    max_cache_bytes=1024 * 1024,
+                    min_free_bytes=0,
+                    keep_paths={cached_path},
+                )
+            self.assertTrue(ok)
+            self.assertTrue(os.path.isfile(cached_path))
+            with open(cached_path, "rb") as fh:
+                self.assertEqual(fh.read(), payload)
+            # Staging dir was cleaned up
+            self.assertEqual(os.listdir(tmpdir), ["abc123_recording.000000.tar"])
 
     def test_lhotse_module_cli_emits_no_runpy_runtime_warning(self):
         import subprocess

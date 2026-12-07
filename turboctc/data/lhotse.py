@@ -187,8 +187,12 @@ def _build_hf_file_source(
     )
     if not (isinstance(url, str) and (url.startswith("http://") or url.startswith("https://"))):
         return url
+    # Keep --stream-hf-url <url> last so Lhotse's Path(source).suffixes still detects .tar / .gz.
     return (
         f"pipe:{shlex.quote(sys.executable)} -m turboctc.data.lhotse "
+        f"--hf-repo {shlex.quote(repo_id)} "
+        f"--hf-file {shlex.quote(rel_path)} "
+        f"--hf-revision {shlex.quote(revision or 'main')} "
         f"--stream-hf-url {shlex.quote(url)}"
     )
 
@@ -1265,6 +1269,8 @@ def _open_hf_url(
     timeout: float = 120.0,
 ) -> Any:
     req_headers = dict(headers)
+    req_headers.setdefault("Accept-Encoding", "identity")
+    req_headers.setdefault("User-Agent", "turboctc/1.0")
     if offset > 0:
         req_headers["Range"] = f"bytes={offset}-"
     req = urllib.request.Request(url, headers=req_headers)
@@ -1522,6 +1528,118 @@ def _evict_hf_cache(
                 pass
 
 
+def _should_use_hf_hub_fast_download() -> bool:
+    """Return True when `hf_xet` or `hf_transfer` is active to bypass flaky HTTP CAS bridges."""
+    if os.environ.get("TURBOCTC_HF_DISABLE_HUB_FAST_DL", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    if os.environ.get("HF_HUB_ENABLE_HF_TRANSFER", "").strip().lower() in ("1", "true", "yes"):
+        try:
+            import hf_transfer  # noqa: F401
+
+            return True
+        except ImportError:
+            pass
+    try:
+        from huggingface_hub.file_download import is_xet_available
+
+        return bool(is_xet_available())
+    except Exception:
+        try:
+            import hf_xet  # noqa: F401
+
+            return True
+        except ImportError:
+            return False
+
+
+def _try_hf_hub_download_to_cache(
+    *,
+    hf_repo: str,
+    hf_file: str,
+    hf_revision: str,
+    cache_dir: str,
+    cached_path: str,
+    max_cache_bytes: int,
+    min_free_bytes: int,
+    keep_paths: Set[str],
+) -> bool:
+    """Download via `hf_hub_download` (`xet_get`/`hf_transfer`) into `cached_path`, returning True on success."""
+    if not _should_use_hf_hub_fast_download():
+        return False
+    try:
+        import huggingface_hub as hf_hub
+    except ImportError:
+        return False
+
+    staging_dir = os.path.join(cache_dir, f".stage_{posixpath.basename(cached_path)}")
+    prev_disable_pb = os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS")
+    os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+    try:
+        expected_size: Optional[int] = None
+        try:
+            url = hf_hub.hf_hub_url(
+                repo_id=hf_repo,
+                filename=hf_file,
+                repo_type="dataset",
+                revision=hf_revision or "main",
+            )
+            meta = hf_hub.get_hf_file_metadata(url)
+            if getattr(meta, "size", None) is not None:
+                expected_size = int(meta.size)
+        except Exception:
+            expected_size = None
+
+        if expected_size is not None and expected_size > max_cache_bytes:
+            return False
+        needed = expected_size if expected_size is not None else min(max_cache_bytes, int(1.8 * (1024 ** 3)))
+        _evict_hf_cache(
+            cache_dir,
+            max_cache_bytes=max_cache_bytes,
+            min_free_bytes=min_free_bytes,
+            needed_bytes=needed,
+            keep_paths=keep_paths | {staging_dir},
+        )
+        try:
+            free_bytes = shutil.disk_usage(cache_dir).free
+        except OSError:
+            free_bytes = min_free_bytes + needed
+        if free_bytes < min_free_bytes + needed:
+            return False
+
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        os.makedirs(staging_dir, exist_ok=True)
+        downloaded = hf_hub.hf_hub_download(
+            repo_id=hf_repo,
+            filename=hf_file,
+            repo_type="dataset",
+            revision=hf_revision or "main",
+            local_dir=staging_dir,
+            cache_dir=staging_dir,
+        )
+        if not downloaded or not os.path.isfile(downloaded):
+            return False
+        os.replace(downloaded, cached_path)
+        try:
+            os.utime(cached_path, None)
+        except OSError:
+            pass
+        return True
+    except Exception as exc:
+        print(
+            f"[HF Shar] Fast HF Hub download failed for {hf_repo}/{hf_file} ({exc!r}); "
+            f"falling back to Range-resumed HTTP stream...",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    finally:
+        if prev_disable_pb is None:
+            os.environ.pop("HF_HUB_DISABLE_PROGRESS_BARS", None)
+        else:
+            os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = prev_disable_pb
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+
 def _download_or_open_cached_hf_url(
     url: str,
     headers: Dict[str, str],
@@ -1532,8 +1650,11 @@ def _download_or_open_cached_hf_url(
     timeout: float,
     max_retries: int,
     opener_fn: Optional[Callable[[str, Dict[str, str], int, float], Any]] = None,
+    hf_repo: Optional[str] = None,
+    hf_file: Optional[str] = None,
+    hf_revision: str = "main",
 ) -> Optional[Any]:
-    """Download `url` with `Range` resume into a file-locked rolling cache and return an open binary handle, or `None` if disk budget is insufficient."""
+    """Download `url` with `hf_xet` or `Range` resume into a file-locked rolling cache and return an open binary handle, or `None` if disk budget is insufficient."""
     os.makedirs(cache_dir, exist_ok=True)
     digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:20]
     cached_path = os.path.join(cache_dir, f"{digest}_{_sanitize_cache_basename(url)}")
@@ -1559,6 +1680,19 @@ def _download_or_open_cached_hf_url(
                 return open(cached_path, "rb")
             except OSError:
                 pass
+
+        if hf_repo and hf_file and opener_fn is None:
+            if _try_hf_hub_download_to_cache(
+                hf_repo=hf_repo,
+                hf_file=hf_file,
+                hf_revision=hf_revision,
+                cache_dir=cache_dir,
+                cached_path=cached_path,
+                max_cache_bytes=max_cache_bytes,
+                min_free_bytes=min_free_bytes,
+                keep_paths={part_path, cached_path},
+            ):
+                return open(cached_path, "rb")
 
         existing_bytes = os.path.getsize(part_path) if os.path.exists(part_path) else 0
         stream = _ResumableHTTPStream(
@@ -1620,8 +1754,11 @@ def _stream_hf_url_to_stdout(
     url: str,
     *,
     opener_fn: Optional[Callable[[str, Dict[str, str], int, float], Any]] = None,
+    hf_repo: Optional[str] = None,
+    hf_file: Optional[str] = None,
+    hf_revision: str = "main",
 ) -> None:
-    """Stream a Hugging Face Hub URL to stdout with `Range` resume and optional bounded local shard caching."""
+    """Stream a Hugging Face Hub URL to stdout with `hf_xet`/`Range` resume and bounded shard caching."""
     headers = _get_hf_auth_headers()
     is_gzip = url.split("?", 1)[0].endswith(".gz")
     timeout = float(os.environ.get("TURBOCTC_HF_STREAM_TIMEOUT", "120"))
@@ -1654,6 +1791,9 @@ def _stream_hf_url_to_stdout(
                 timeout=timeout,
                 max_retries=max_retries,
                 opener_fn=opener_fn,
+                hf_repo=hf_repo,
+                hf_file=hf_file,
+                hf_revision=hf_revision,
             )
         except OSError:
             cached_fh = None
@@ -1699,6 +1839,14 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description="Internal HF streaming helper for Lhotse Shar.")
+    parser.add_argument("--hf-repo", default=None, help="Optional HF dataset repo id.")
+    parser.add_argument("--hf-file", default=None, help="Optional HF file path in repo.")
+    parser.add_argument("--hf-revision", default="main", help="Optional HF revision.")
     parser.add_argument("--stream-hf-url", required=True, help="Resolve URL to stream to stdout.")
     _args = parser.parse_args()
-    _stream_hf_url_to_stdout(_args.stream_hf_url)
+    _stream_hf_url_to_stdout(
+        _args.stream_hf_url,
+        hf_repo=_args.hf_repo,
+        hf_file=_args.hf_file,
+        hf_revision=_args.hf_revision,
+    )
