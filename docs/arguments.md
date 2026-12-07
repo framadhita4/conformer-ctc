@@ -52,7 +52,7 @@ Entrypoint terpadu: `python -m turboctc.train` (atau langsung pada modul `stage1
 
 - `default`: 16 layer, `hidden_dim=1024`, `head_dim=128`, `ff_mult=4`, `intermediate_layer_idx=7`, `vocab_size=16384`, `output_dropout=0.25` (~470M parameter).
 - `causal`: sama seperti `default` dengan chunk-wise causal streaming aktif (`causal=true`, `causal_chunk_size=8` / 640 ms).
-- `indonesian_41m`: 10 layer, `hidden_dim=512`, `head_dim=64`, `ff_mult=2`, `intermediate_layer_idx=4`, `vocab_size=2048`, `output_dropout=0.1`.
+- `indonesian_41m`: 10 layer, `hidden_dim=512`, `head_dim=64`, `ff_mult=2`, `intermediate_layer_idx=4`, `vocab_size=2560`, `output_dropout=0.1`.
 - `indonesian_41m_causal`: sama seperti `indonesian_41m` dengan `causal=true`, `causal_chunk_size=8`.
 - `indonesian_bpe512`: sama seperti `indonesian_41m` dengan `vocab_size=512`.
 - `indonesian_bpe512_causal`: sama seperti `indonesian_bpe512` dengan `causal=true`, `causal_chunk_size=8`.
@@ -60,6 +60,8 @@ Entrypoint terpadu: `python -m turboctc.train` (atau langsung pada modul `stage1
 - `indonesian_bpe1024_causal`: sama seperti `indonesian_bpe1024` dengan `causal=true`, `causal_chunk_size=8`.
 - `indonesian_bpe2048`: sama seperti `indonesian_41m` dengan `vocab_size=2048`.
 - `indonesian_bpe2048_causal`: sama seperti `indonesian_bpe2048` dengan `causal=true`, `causal_chunk_size=8`.
+- `indonesian_bpe2560`: sama seperti `indonesian_41m` dengan `vocab_size=2560`.
+- `indonesian_bpe2560_causal`: sama seperti `indonesian_bpe2560` dengan `causal=true`, `causal_chunk_size=8`.
 
 **`train=` (`configs/train/`, atau `base=` pada Stage 2/3)**
 
@@ -86,7 +88,7 @@ Entrypoint terpadu: `python -m turboctc.train` (atau langsung pada modul `stage1
 ### Flag Bawaan Hydra yang Sering Dipakai
 
 - `--config-name <name>`: pilih konfigurasi root (`stage1`, `stage2`, `stage3`, `lhotse_prep`).
-- `-m` / `--multirun`: jalankan sweep parameter (mis. `model=indonesian_bpe512,indonesian_bpe1024,indonesian_bpe2048`).
+- `-m` / `--multirun`: jalankan sweep parameter (mis. `model=indonesian_bpe512,indonesian_bpe1024,indonesian_bpe2048,indonesian_bpe2560`).
 - `--cfg job`: cetak hasil komposisi konfigurasi tanpa menjalankan training.
 - `hydra.output_subdir=null`: nonaktifkan penulisan folder `.hydra/`.
 
@@ -353,7 +355,7 @@ Sumber: [hydra_config.py](file:///home/framadhita/Documents/Projects/personal/co
 | `lhotse.audio_format`            | `str`             | `"flac"`                                     | Codec audio untuk Lhotse Shar (`"flac"`, `"wav"`, `"mp3"`).               |
 | `lhotse.shard_size`              | `int`             | `1000`                                       | Jumlah cut per shard Shar.                                                |
 | `lhotse.tokenizer_output_prefix` | `str`             | `"data/lhotse_gs2/spm_id"`                   | Prefix file output `.model`/`.vocab`/`.corpus.txt`.                       |
-| `lhotse.vocab_sizes`             | `Tuple[int, ...]` | `(512, 1024, 2048)`                          | Daftar ukuran vocab SentencePiece BPE yang dilatih.                       |
+| `lhotse.vocab_sizes`             | `Tuple[int, ...]` | `(2560,)`                                    | Daftar ukuran vocab SentencePiece BPE yang dilatih.                       |
 | `lhotse.max_lines`               | `int`             | `2000000`                                    | Batas jumlah baris teks untuk pelatihan tokenizer.                        |
 | `lhotse.num_threads`             | `Optional[int]`   | `None`                                       | Jumlah thread SentencePiece (`None` = semua CPU).                         |
 | `lhotse.text_mode`               | `str`             | `"lowercase"`                                | Mode normalisasi (`"lowercase"` atau `"pnc"`).                            |
@@ -383,7 +385,7 @@ Sumber: [stage1_base.py](file:///home/framadhita/Documents/Projects/personal/con
 | Flag                             | Tipe / Choices                                                                                         | Default     | Deskripsi                                                                     |
 | :------------------------------- | :----------------------------------------------------------------------------------------------------- | :---------- | :---------------------------------------------------------------------------- |
 | `--preset`                       | `"default"`, `"indonesian_overfit"`, `"indonesian_mini"`, `"indonesian_full"`, `"indonesian_cooldown"` | `"default"` | Preset model (`indonesian_41m` untuk preset non-default) & `BaseTrainConfig`. |
-| `--vocab_size`                   | `int`                                                                                                  | `2048`      | Ukuran vocab (dipakai saat `--preset != default`).                            |
+| `--vocab_size`                   | `int`                                                                                                  | `2560`      | Ukuran vocab (dipakai saat `--preset != default`).                            |
 | `--manifest`                     | `str`                                                                                                  | `None`      | Path manifest JSONL training.                                                 |
 | `--val_manifest`                 | `str`                                                                                                  | `None`      | Path manifest JSONL validasi.                                                 |
 | `--shard_urls`                   | `str`                                                                                                  | `None`      | Glob/brace/URL WebDataset `.tar` shard training.                              |
@@ -544,7 +546,7 @@ _\*Isi `--shard_urls` atau `--cuts` / `--recordings`._
 | `--supervisions`  | `str`  | `None`    | Tidak\* | Path manifest `SupervisionSet`.                                 |
 | `--shar_dir`      | `str`  | `None`    | Tidak\* | Direktori Lhotse Shar lokal atau URI `hf://owner/repo[/subdir]` (hanya membaca metadata `cuts.*.jsonl*`). |
 | `--output_prefix` | `str`  | —         | Ya      | Prefix output tokenizer (`.model`, `.vocab`, `.corpus.txt`).    |
-| `--vocab_size`    | `int+` | `[2048]`  | Tidak   | Satu atau beberapa ukuran vocab BPE (mis. `512 1024 2048`).     |
+| `--vocab_size`    | `int+` | `[2560]`  | Tidak   | Satu atau beberapa ukuran vocab BPE (mis. `512 1024 2048 2560`). |
 | `--max_lines`     | `int`  | `2000000` | Tidak   | Jumlah kalimat maksimum dari manifest.                          |
 | `--num_threads`   | `int`  | `None`    | Tidak   | Jumlah thread SentencePiece.                                    |
 | `--text_mode`     | `"lowercase"`, `"pnc"` | `"lowercase"` | Tidak | Mode normalisasi teks korpus BPE.                         |
@@ -575,7 +577,7 @@ Sumber: [gigaspeech2.py](file:///home/framadhita/Documents/Projects/personal/con
 | `--output_dir`             | `str`               | —         | Ya                  | Direktori output JSONL, shard `.tar`, dan tokenizer.               |
 | `--tokenizer_model`        | `str`               | `None`    | Tidak               | Path model SentencePiece `.model` yang sudah ada.                  |
 | `--train_tokenizer`        | flag (`store_true`) | `False`   | Tidak               | Latih SentencePiece BPE sebelum memproses audio.                   |
-| `--vocab_size`             | `int`               | `2048`    | Tidak               | Ukuran kosakata BPE saat melatih tokenizer.                        |
+| `--vocab_size`             | `int`               | `2560`    | Tidak               | Ukuran kosakata BPE saat melatih tokenizer.                        |
 | `--min_duration`           | `float`             | `0.5`     | Tidak               | Durasi minimum audio (detik).                                      |
 | `--max_duration`           | `float`             | `25.0`    | Tidak               | Durasi maksimum audio (detik).                                     |
 | `--max_hours`              | `float`             | `None`    | Tidak               | Batas jam audio yang diekspor (mis. `50` untuk Gate 3).            |

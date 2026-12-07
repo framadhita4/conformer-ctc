@@ -746,7 +746,7 @@ def _try_prepare_hf_parallel(
 def train_tokenizer_from_texts(
     texts: Iterable[str],
     output_prefix: str,
-    vocab_size: int = 2048,
+    vocab_size: int = 2560,
     max_lines: int = 2_000_000,
     num_threads: Optional[int] = None,
 ) -> str:
@@ -799,7 +799,7 @@ def main() -> None:
     parser.add_argument("--output_dir", type=str, required=True)
     parser.add_argument("--tokenizer_model", type=str, default=None, help="Existing .model path")
     parser.add_argument("--train_tokenizer", action="store_true", help="Train SentencePiece BPE first")
-    parser.add_argument("--vocab_size", type=int, default=2048)
+    parser.add_argument("--vocab_size", type=int, default=2560)
     parser.add_argument("--min_duration", type=float, default=0.5)
     parser.add_argument("--max_duration", type=float, default=25.0)
     parser.add_argument("--max_hours", type=float, default=None, help="Cap exported hours (e.g., 50 for Gate 3)")

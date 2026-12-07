@@ -161,7 +161,7 @@ def export_lhotse_text_corpus(
 
 def train_tokenizer_from_lhotse(
     output_prefix: str,
-    vocab_size: int = 2048,
+    vocab_size: int = 2560,
     cuts: Optional[Any] = None,
     cuts_path: Optional[str] = None,
     supervisions_path: Optional[str] = None,
@@ -172,7 +172,7 @@ def train_tokenizer_from_lhotse(
     text_mode: str = "lowercase",
     numbers_to_words: Optional[bool] = None,
 ) -> str:
-    """Train a SentencePiece BPE tokenizer (e.g. 512 / 1024 / 2048 / 4096) directly from Lhotse manifests."""
+    """Train a SentencePiece BPE tokenizer (e.g. 512 / 1024 / 2048 / 2560 / 4096) directly from Lhotse manifests."""
     corpus_path = corpus_txt_path or f"{output_prefix}.corpus.txt"
     if corpus_txt_path is None or not os.path.exists(corpus_path):
         count = export_lhotse_text_corpus(

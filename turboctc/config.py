@@ -65,7 +65,7 @@ class TurboCTCConfig:
     @classmethod
     def indonesian_41m(
         cls,
-        vocab_size: int = 2048,
+        vocab_size: int = 2560,
         dropout: float = 0.1,
         causal: bool = False,
         causal_chunk_size: int = 8,

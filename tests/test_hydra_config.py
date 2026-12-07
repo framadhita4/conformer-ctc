@@ -73,17 +73,21 @@ class TestHydraConfig(unittest.TestCase):
         m_s2_causal = to_dataclass(s2_causal.model, TurboCTCConfig)
         self.assertTrue(m_s2_causal.causal)
         self.assertEqual(m_s2_causal.num_layers, 10)
-        self.assertEqual(m_s2_causal.vocab_size, 2048)
+        self.assertEqual(m_s2_causal.vocab_size, 2560)
 
         s3_causal = compose_hydra_config("stage3_causal")
         m_s3_causal = to_dataclass(s3_causal.model, TurboCTCConfig)
         self.assertTrue(m_s3_causal.causal)
         self.assertEqual(m_s3_causal.num_layers, 10)
 
+        cfg_bpe2560 = compose_hydra_config("stage1", ["model=indonesian_bpe2560"])
+        self.assertEqual(to_dataclass(cfg_bpe2560.model, TurboCTCConfig).vocab_size, 2560)
+
         for preset, expected_vocab in (
             ("indonesian_bpe512_causal", 512),
             ("indonesian_bpe1024_causal", 1024),
             ("indonesian_bpe2048_causal", 2048),
+            ("indonesian_bpe2560_causal", 2560),
         ):
             c = compose_hydra_config("stage1", [f"model={preset}"])
             m = to_dataclass(c.model, TurboCTCConfig)

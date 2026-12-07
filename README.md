@@ -85,26 +85,26 @@ Format setiap baris `manifest.jsonl`:
 python -m turboctc.training.stage1_base
 
 # Gate 1 (CPU): Prepare & filter GigaSpeech 2 Indonesian + train SentencePiece BPE (blank_id=0)
-python -m turboctc.prepare.gigaspeech2 --source hf --split train --output_dir data/gs2_id --train_tokenizer --vocab_size 2048 --write_tar_shards
+python -m turboctc.prepare.gigaspeech2 --source hf --split train --output_dir data/gs2_id --train_tokenizer --vocab_size 2560 --write_tar_shards
 
 # Gate 2: Single-batch overfit sanity check (dropout=0, SpecAugment off, loss < 0.05)
-python -m turboctc.training.stage1_base --preset indonesian_overfit --shard_urls "data/gs2_id/train_shards/shard-*.tar" --tokenizer data/gs2_id/spm_id_bpe2048.model --output_dir checkpoints/gate2_overfit
+python -m turboctc.training.stage1_base --preset indonesian_overfit --shard_urls "data/gs2_id/train_shards/shard-*.tar" --tokenizer data/gs2_id/spm_id_bpe2560.model --output_dir checkpoints/gate2_overfit
 
 # Gate 3: 50-hour validation mini-run (T4 fp16, bucketed batching, 5 health signals)
-python -m turboctc.training.stage1_base --preset indonesian_mini --shard_urls "data/gs2_id/mini50h_shards/shard-*.tar" --val_manifest data/gs2_id/dev.jsonl --tokenizer data/gs2_id/spm_id_bpe2048.model --output_dir checkpoints/gate3_mini
+python -m turboctc.training.stage1_base --preset indonesian_mini --shard_urls "data/gs2_id/mini50h_shards/shard-*.tar" --val_manifest data/gs2_id/dev.jsonl --tokenizer data/gs2_id/spm_id_bpe2560.model --output_dir checkpoints/gate3_mini
 
 # Gate 4: Full GigaSpeech 2 Indonesian run (auto-resume + periodic checkpoints; supports torchrun --nproc_per_node=2)
-python -m turboctc.training.stage1_base --preset indonesian_full --shard_urls "data/gs2_id/train_shards/shard-*.tar" --val_manifest data/gs2_id/dev.jsonl --tokenizer data/gs2_id/spm_id_bpe2048.model --output_dir /kaggle/working/checkpoints/id_full
+python -m turboctc.training.stage1_base --preset indonesian_full --shard_urls "data/gs2_id/train_shards/shard-*.tar" --val_manifest data/gs2_id/dev.jsonl --tokenizer data/gs2_id/spm_id_bpe2560.model --output_dir /kaggle/working/checkpoints/id_full
 
 # Stage 2 Dataset Prep & Teacher Top-K Extraction:
-python -m turboctc.prepare.stage2_dataset --output_dir data/stage2_id --tokenizer data/gs2_id/spm_id_bpe2048.model --gs2_shard_urls "data/gs2_id/train_shards/shard-*.tar"
+python -m turboctc.prepare.stage2_dataset --output_dir data/stage2_id --tokenizer data/gs2_id/spm_id_bpe2560.model --gs2_shard_urls "data/gs2_id/train_shards/shard-*.tar"
 python -m turboctc.prepare.distill_teacher --shard_urls "data/stage2_id/stage2_shards/shard-*.tar" --output_db data/stage2_id/teacher_topk.sqlite
 
 # Stage 2: LLM Knowledge Distillation (5 epochs, encoder max_lr=1e-6, decoder max_lr=1e-3)
 python -m turboctc.distillation.stage2_distill
 
 # Stage 3 Dataset Prep: Bangun bank noise/RIR (MUSAN + SLR28) & opsional subset/dev terdistorsi
-python -m turboctc.prepare.stage3_dataset --output_dir data/stage3_id --download_musan --download_rir --gs2_shard_urls "data/gs2_id/train_shards/shard-*.tar" --gs2_max_hours 500 --sample_prob 0.15 --tokenizer data/gs2_id/spm_id_bpe2048.model
+python -m turboctc.prepare.stage3_dataset --output_dir data/stage3_id --download_musan --download_rir --gs2_shard_urls "data/gs2_id/train_shards/shard-*.tar" --gs2_max_hours 500 --sample_prob 0.15 --tokenizer data/gs2_id/spm_id_bpe2560.model
 
 # Stage 3: Robust Fine-tuning (1 epoch, clean+distorted w=0.5, interpolation gamma=0.4)
 python -m turboctc.finetuning.stage3_robust
@@ -121,8 +121,8 @@ python -m turboctc.prepare.lhotse prepare-gs2 --corpus_dir /path/to/gigaspeech2 
 # 2. Buat subset proxy (filter durasi 2-15 detik, ambil 150 jam acak) tanpa menggandakan file audio
 python -m turboctc.prepare.lhotse subset --cuts data/lhotse_gs2/gigaspeech2-id_cuts_train_refined.jsonl.gz --min_duration 2.0 --max_duration 15.0 --max_hours 150.0 --output_manifest data/lhotse_gs2/proxy_150h_cuts.jsonl.gz
 
-# 3. Latih & tukar SentencePiece BPE 512 / 1024 / 2048 langsung dari manifest teks Lhotse
-python -m turboctc.prepare.lhotse train-tokenizer --cuts data/lhotse_gs2/proxy_150h_cuts.jsonl.gz --output_prefix data/lhotse_gs2/spm_id --vocab_size 512 1024 2048
+# 3. Latih & tukar SentencePiece BPE 512 / 1024 / 2048 / 2560 langsung dari manifest teks Lhotse
+python -m turboctc.prepare.lhotse train-tokenizer --cuts data/lhotse_gs2/proxy_150h_cuts.jsonl.gz --output_prefix data/lhotse_gs2/spm_id --vocab_size 512 1024 2048 2560
 
 # 4. (Opsional) Ekspor ke format Lhotse Shar (atau konversi dari WebDataset tar shards)
 python -m turboctc.prepare.lhotse to-shar --cuts data/lhotse_gs2/proxy_150h_cuts.jsonl.gz --output_dir data/lhotse_gs2/shar_150h --audio_format flac --shard_size 1000 --num_jobs 4
@@ -152,8 +152,8 @@ python -m turboctc.prepare.lhotse restore-pnc --shar_dir hf://<USER>/indo-asr-sh
 python -m turboctc.prepare.lhotse restore-pnc --shar_dir hf://<USER>/indo-asr-shar/yodas --pnc_mode if_missing --pnc_cache_db data/shar_pnc/yodas_pnc.sqlite --pnc_batch_size 128
 # (Opsional: tambahkan `--output_dir data/local_cuts/gs2` bila ingin menyimpan `cuts.*.jsonl.gz` lokal tanpa re-upload otomatis, atau `--hf_repo` untuk upload ke repo lain)
 
-# 2. Latih SentencePiece BPE P&C (2048) langsung streaming metadata `cuts.*.jsonl.gz` dari HF (tanpa unduh `.tar`):
-python -m turboctc.prepare.lhotse train-tokenizer --shar_dir "hf://<USER>/indo-asr-shar/gs2,hf://<USER>/indo-asr-shar/cv,hf://<USER>/indo-asr-shar/yodas" --output_prefix data/shar_pnc/spm_id_pnc --vocab_size 2048 --text_mode pnc
+# 2. Latih SentencePiece BPE P&C (2560) langsung streaming metadata `cuts.*.jsonl.gz` dari HF (tanpa unduh `.tar`):
+python -m turboctc.prepare.lhotse train-tokenizer --shar_dir "hf://<USER>/indo-asr-shar/gs2,hf://<USER>/indo-asr-shar/cv,hf://<USER>/indo-asr-shar/yodas" --output_prefix data/shar_pnc/spm_id_pnc --vocab_size 2560 --text_mode pnc
 
 # 3. Training Stage 1 streaming langsung dari `hf://` dengan temperature balancing antar-corpus (balance_alpha=0.8):
 python -m turboctc.train --config-name stage1 model=indonesian_41m train=indonesian_full data@train=lhotse_shar_pnc train.lhotse_shar_dir="hf://<USER>/indo-asr-shar/gs2,hf://<USER>/indo-asr-shar/cv,hf://<USER>/indo-asr-shar/yodas" train.tokenizer_path=data/shar_pnc/spm_id_pnc.model
@@ -165,8 +165,8 @@ python -m turboctc.train --config-name stage1 model=indonesian_41m train=indones
 # Stage 1 dengan Hydra (preset model + train + data Lhotse Shar + override langsung)
 python -m turboctc.train --config-name stage1 model=indonesian_bpe1024 train=indonesian_mini data@train=lhotse_shar train.lhotse_shar_dir=data/lhotse_gs2/shar_150h train.tokenizer_path=data/lhotse_gs2/spm_id_bpe1024.model train.max_batch_duration_sec=180
 
-# Sweep multi-run BPE 512 / 1024 / 2048 lewat Hydra
-python -m turboctc.train -m --config-name stage1 model=indonesian_bpe512,indonesian_bpe1024,indonesian_bpe2048 train=indonesian_mini data@train=lhotse_cuts
+# Sweep multi-run BPE 512 / 1024 / 2048 / 2560 lewat Hydra
+python -m turboctc.train -m --config-name stage1 model=indonesian_bpe512,indonesian_bpe1024,indonesian_bpe2048,indonesian_bpe2560 train=indonesian_mini data@train=lhotse_cuts
 
 # Stage 2 & Stage 3 via Hydra
 python -m turboctc.train --config-name stage2 distill=indonesian_colab_t4 data@distill=lhotse_shar

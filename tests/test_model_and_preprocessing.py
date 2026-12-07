@@ -161,7 +161,8 @@ class TestModelsAndPreprocessing(unittest.TestCase):
         self.assertTrue(torch.allclose(s_out * 2.0, d_out))
 
     def test_indonesian_70m_config_and_text_utils(self):
-        cfg = TurboCTCConfig.indonesian_41m(vocab_size=2048)
+        cfg = TurboCTCConfig.indonesian_41m()
+        self.assertEqual(cfg.vocab_size, 2560)
         self.assertEqual(cfg.num_layers, 10)
         self.assertEqual(cfg.hidden_dim, 512)
         self.assertEqual(cfg.num_heads, 8)

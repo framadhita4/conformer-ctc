@@ -274,7 +274,7 @@ class IndonesianBPETokenizer:
     def train(
         input_txt_path: str,
         model_prefix: str,
-        vocab_size: int = 2048,
+        vocab_size: int = 2560,
         character_coverage: float = 1.0,
         input_sentence_size: int = 2_000_000,
         num_threads: Optional[int] = None,

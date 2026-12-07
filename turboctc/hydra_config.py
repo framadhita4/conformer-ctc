@@ -49,7 +49,7 @@ class LhotsePrepConfig:
     shard_size: int = 1000
 
     tokenizer_output_prefix: str = "data/lhotse_gs2/spm_id"
-    vocab_sizes: Tuple[int, ...] = (512, 1024, 2048)
+    vocab_sizes: Tuple[int, ...] = (2560,)
     max_lines: int = 2_000_000
     num_threads: Optional[int] = None
 
@@ -191,6 +191,11 @@ def register_hydra_configs(force: bool = False) -> None:
         group="model",
         name="indonesian_bpe2048_schema",
         node=TurboCTCConfig.indonesian_41m(vocab_size=2048),
+    )
+    cs.store(
+        group="model",
+        name="indonesian_bpe2560_schema",
+        node=TurboCTCConfig.indonesian_41m(vocab_size=2560),
     )
 
     # Train (Stage 1) group presets

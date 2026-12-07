@@ -829,7 +829,7 @@ def _parse_args() -> argparse.Namespace:
         choices=["default", "indonesian_overfit", "indonesian_mini", "indonesian_full", "indonesian_cooldown"],
         default="default",
     )
-    parser.add_argument("--vocab_size", type=int, default=2048)
+    parser.add_argument("--vocab_size", type=int, default=2560)
     parser.add_argument("--manifest", type=str, default=None)
     parser.add_argument("--val_manifest", type=str, default=None)
     parser.add_argument("--shard_urls", type=str, default=None)
