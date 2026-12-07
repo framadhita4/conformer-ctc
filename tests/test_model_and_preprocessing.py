@@ -174,6 +174,17 @@ class TestModelsAndPreprocessing(unittest.TestCase):
         self.assertGreater(n_params, 35_000_000)
         self.assertLess(n_params, 48_000_000)
 
+        cfg_base = TurboCTCConfig.indonesian_100m(causal=True)
+        self.assertEqual(cfg_base.num_layers, 16)
+        self.assertEqual(cfg_base.hidden_dim, 512)
+        self.assertEqual(cfg_base.ff_mult, 4)
+        self.assertEqual(cfg_base.intermediate_layer_idx, 7)
+        self.assertTrue(cfg_base.causal)
+        model_base = GraniteTurboCTC(cfg_base)
+        n_params_base = sum(p.numel() for p in model_base.parameters())
+        self.assertGreater(n_params_base, 95_000_000)
+        self.assertLess(n_params_base, 105_000_000)
+
         norm = normalize_indonesian_text("Halo [MUSIC] Dunia! <UNK> Apa-kabar?")
         self.assertEqual(norm, "halo dunia apa kabar")
 

@@ -1,0 +1,3 @@
+defaults:
+  - indonesian_100m_schema
+  - _self_

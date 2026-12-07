@@ -95,6 +95,25 @@ class TestHydraConfig(unittest.TestCase):
             self.assertEqual(m.vocab_size, expected_vocab)
             self.assertEqual(m.causal_chunk_size, 8)
 
+        for preset, expected_layers, expected_ff, expected_inter, expected_causal in (
+            ("indonesian_small", 10, 2, 4, False),
+            ("indonesian_small_causal", 10, 2, 4, True),
+            ("indonesian_100m", 16, 4, 7, False),
+            ("indonesian_100m_causal", 16, 4, 7, True),
+            ("indonesian_base", 16, 4, 7, False),
+            ("indonesian_base_causal", 16, 4, 7, True),
+        ):
+            c = compose_hydra_config("stage1", [f"model={preset}"])
+            m = to_dataclass(c.model, TurboCTCConfig)
+            self.assertEqual(m.num_layers, expected_layers)
+            self.assertEqual(m.hidden_dim, 512)
+            self.assertEqual(m.ff_mult, expected_ff)
+            self.assertEqual(m.intermediate_layer_idx, expected_inter)
+            self.assertEqual(m.vocab_size, 2560)
+            self.assertEqual(m.causal, expected_causal)
+            if expected_causal:
+                self.assertEqual(m.causal_chunk_size, 8)
+
         cfg2 = compose_hydra_config(
             "stage2",
             ["distill=indonesian_colab_t4", "data@distill=lhotse_cuts"],

@@ -177,6 +177,7 @@ def register_hydra_configs(force: bool = False) -> None:
     # Model group presets
     cs.store(group="model", name="default_schema", node=TurboCTCConfig())
     cs.store(group="model", name="indonesian_41m_schema", node=TurboCTCConfig.indonesian_41m())
+    cs.store(group="model", name="indonesian_100m_schema", node=TurboCTCConfig.indonesian_100m())
     cs.store(
         group="model",
         name="indonesian_bpe512_schema",

@@ -1,0 +1,8 @@
+defaults:
+  - indonesian_41m_schema
+  - _self_
+
+causal: true
+causal_chunk_size: 8
+causal_left_context_chunks: null
+causal_max_rel_pos: null

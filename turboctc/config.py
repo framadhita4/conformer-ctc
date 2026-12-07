@@ -63,6 +63,43 @@ class TurboCTCConfig:
         return self.causal_chunk_size * self.subsampling_factor
 
     @classmethod
+    def _indonesian_preset(
+        cls,
+        *,
+        num_layers: int,
+        ff_mult: int,
+        intermediate_layer_idx: int,
+        vocab_size: int = 2560,
+        dropout: float = 0.1,
+        causal: bool = False,
+        causal_chunk_size: int = 8,
+        causal_left_context_chunks: Optional[int] = None,
+    ) -> "TurboCTCConfig":
+        """Shared builder for CPU-friendly Indonesian Conformer-CTC presets (D=512, 8x64)."""
+        return cls(
+            num_layers=num_layers,
+            hidden_dim=512,
+            num_heads=8,
+            head_dim=64,
+            ff_mult=ff_mult,
+            conv_kernel_size=7,
+            conv_expansion_factor=2,
+            attention_block_size=128,
+            subsampling_layers=(0, 1),
+            causal=causal,
+            causal_chunk_size=causal_chunk_size,
+            causal_left_context_chunks=causal_left_context_chunks,
+            intermediate_layer_idx=intermediate_layer_idx,
+            vocab_size=vocab_size,
+            blank_id=0,
+            intermediate_ctc_weight=0.2,
+            final_ctc_weight=0.8,
+            block_dropout=dropout,
+            ffn_hidden_dropout=dropout,
+            output_dropout=dropout,
+        )
+
+    @classmethod
     def indonesian_41m(
         cls,
         vocab_size: int = 2560,
@@ -71,28 +108,37 @@ class TurboCTCConfig:
         causal_chunk_size: int = 8,
         causal_left_context_chunks: Optional[int] = None,
     ) -> "TurboCTCConfig":
-        """~41.7M param monolingual Indonesian Conformer-CTC config (10L, D=512, 8x64, ff_mult=2)."""
-        return cls(
+        """~42M param small Indonesian Conformer-CTC config (10L, D=512, 8x64, ff_mult=2)."""
+        return cls._indonesian_preset(
             num_layers=10,
-            hidden_dim=512,
-            num_heads=8,
-            head_dim=64,
             ff_mult=2,
-            conv_kernel_size=7,
-            conv_expansion_factor=2,
-            attention_block_size=128,
-            subsampling_layers=(0, 1),
+            intermediate_layer_idx=4,
+            vocab_size=vocab_size,
+            dropout=dropout,
             causal=causal,
             causal_chunk_size=causal_chunk_size,
             causal_left_context_chunks=causal_left_context_chunks,
-            intermediate_layer_idx=4,
+        )
+
+    @classmethod
+    def indonesian_100m(
+        cls,
+        vocab_size: int = 2560,
+        dropout: float = 0.1,
+        causal: bool = False,
+        causal_chunk_size: int = 8,
+        causal_left_context_chunks: Optional[int] = None,
+    ) -> "TurboCTCConfig":
+        """~100M param base Indonesian Conformer-CTC config (16L, D=512, 8x64, ff_mult=4)."""
+        return cls._indonesian_preset(
+            num_layers=16,
+            ff_mult=4,
+            intermediate_layer_idx=7,
             vocab_size=vocab_size,
-            blank_id=0,
-            intermediate_ctc_weight=0.2,
-            final_ctc_weight=0.8,
-            block_dropout=dropout,
-            ffn_hidden_dropout=dropout,
-            output_dropout=dropout,
+            dropout=dropout,
+            causal=causal,
+            causal_chunk_size=causal_chunk_size,
+            causal_left_context_chunks=causal_left_context_chunks,
         )
 
 

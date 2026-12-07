@@ -1,0 +1,3 @@
+defaults:
+  - indonesian_41m_schema
+  - _self_

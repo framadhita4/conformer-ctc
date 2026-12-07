@@ -52,8 +52,10 @@ Entrypoint terpadu: `python -m turboctc.train` (atau langsung pada modul `stage1
 
 - `default`: 16 layer, `hidden_dim=1024`, `head_dim=128`, `ff_mult=4`, `intermediate_layer_idx=7`, `vocab_size=16384`, `output_dropout=0.25` (~470M parameter).
 - `causal`: sama seperti `default` dengan chunk-wise causal streaming aktif (`causal=true`, `causal_chunk_size=8` / 640 ms).
-- `indonesian_41m`: 10 layer, `hidden_dim=512`, `head_dim=64`, `ff_mult=2`, `intermediate_layer_idx=4`, `vocab_size=2560`, `output_dropout=0.1`.
-- `indonesian_41m_causal`: sama seperti `indonesian_41m` dengan `causal=true`, `causal_chunk_size=8`.
+- `indonesian_41m` / `indonesian_small`: 10 layer, `hidden_dim=512`, `head_dim=64`, `ff_mult=2`, `intermediate_layer_idx=4`, `vocab_size=2560`, `output_dropout=0.1` (~42M parameter).
+- `indonesian_41m_causal` / `indonesian_small_causal`: sama seperti `indonesian_41m` dengan `causal=true`, `causal_chunk_size=8`.
+- `indonesian_100m` / `indonesian_base`: 16 layer, `hidden_dim=512`, `head_dim=64`, `ff_mult=4`, `intermediate_layer_idx=7`, `vocab_size=2560`, `output_dropout=0.1` (~100M parameter).
+- `indonesian_100m_causal` / `indonesian_base_causal`: sama seperti `indonesian_100m` dengan `causal=true`, `causal_chunk_size=8`.
 - `indonesian_bpe512`: sama seperti `indonesian_41m` dengan `vocab_size=512`.
 - `indonesian_bpe512_causal`: sama seperti `indonesian_bpe512` dengan `causal=true`, `causal_chunk_size=8`.
 - `indonesian_bpe1024`: sama seperti `indonesian_41m` dengan `vocab_size=1024`.
