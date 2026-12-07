@@ -1852,6 +1852,34 @@ class TestLhotseIntegration(unittest.TestCase):
         self.assertEqual(sorted(order_e1), [0, 1, 2])
         self.assertEqual(cs._shard_order(0), order_e0)
 
+    def test_suppress_hf_hub_output_respects_quiet_flag(self):
+        from turboctc.data.lhotse import _is_hf_shar_quiet, _suppress_hf_hub_output
+
+        calls = []
+        fake_hf = SimpleNamespace(
+            constants=SimpleNamespace(HF_HUB_DISABLE_PROGRESS_BARS=None),
+            utils=SimpleNamespace(disable_progress_bars=lambda: calls.append("disable_pb")),
+            logging=SimpleNamespace(set_verbosity_error=lambda: calls.append("set_err")),
+        )
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("TURBOCTC_HF_SHAR_QUIET", "HF_HUB_DISABLE_PROGRESS_BARS", "HF_HUB_VERBOSITY")
+        }
+        with mock.patch.dict(os.environ, base_env, clear=True):
+            self.assertTrue(_is_hf_shar_quiet())
+            _suppress_hf_hub_output(fake_hf)
+            self.assertEqual(os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS"), "1")
+            self.assertEqual(os.environ.get("HF_HUB_VERBOSITY"), "error")
+            self.assertEqual(calls, ["disable_pb", "set_err"])
+
+        calls.clear()
+        with mock.patch.dict(os.environ, {**base_env, "TURBOCTC_HF_SHAR_QUIET": "0"}, clear=True):
+            self.assertFalse(_is_hf_shar_quiet())
+            _suppress_hf_hub_output(fake_hf)
+            self.assertIsNone(os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS"))
+            self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

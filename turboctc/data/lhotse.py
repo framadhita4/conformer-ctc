@@ -231,12 +231,14 @@ def _merge_hf_index_metas(
 
 def resolve_hf_shar_fields(uri: str) -> Tuple[Dict[str, List[str]], Optional[Dict[str, Any]]]:
     """Resolve `hf://owner/repo[/subdir]` into `CutSet.from_shar(fields=...)` sources and optional index metadata."""
+    _suppress_hf_hub_output()
     try:
         import huggingface_hub as hf_hub
     except ImportError as exc:
         raise ImportError(
             "`huggingface_hub` is required to stream Lhotse Shar shards from `hf://` URIs."
         ) from exc
+    _suppress_hf_hub_output(hf_hub)
 
     repo_id, subdir, revision = parse_hf_shar_uri(uri)
     api = hf_hub.HfApi()
@@ -1422,12 +1424,13 @@ class _ResumableHTTPStream(io.RawIOBase):
                 if not _is_retryable_stream_error(exc) or attempt >= self.max_retries:
                     raise
                 delay = min(30.0, self.backoff_base_sec * (2.0 ** min(attempt, 5))) + random.uniform(0.0, 0.4)
-                print(
-                    f"[HF Shar] HTTP {exc.code} at offset={self.offset}; retrying in {delay:.1f}s "
-                    f"({attempt + 1}/{self.max_retries})...",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                if not _is_hf_shar_quiet():
+                    print(
+                        f"[HF Shar] HTTP {exc.code} at offset={self.offset}; retrying in {delay:.1f}s "
+                        f"({attempt + 1}/{self.max_retries})...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 self._sleep_fn(delay)
             except Exception as exc:
                 if not _is_retryable_stream_error(exc) or attempt >= self.max_retries:
@@ -1436,12 +1439,13 @@ class _ResumableHTTPStream(io.RawIOBase):
                     delay = min(10.0, self.backoff_base_sec)
                 else:
                     delay = min(30.0, self.backoff_base_sec * (2.0 ** min(attempt, 5))) + random.uniform(0.0, 0.4)
-                print(
-                    f"[HF Shar] Stream error at offset={self.offset} ({exc!r}); retrying in {delay:.1f}s "
-                    f"({attempt + 1}/{self.max_retries})...",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                if not _is_hf_shar_quiet():
+                    print(
+                        f"[HF Shar] Stream error at offset={self.offset} ({exc!r}); retrying in {delay:.1f}s "
+                        f"({attempt + 1}/{self.max_retries})...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 self._sleep_fn(delay)
 
     def read(self, size: int = -1) -> bytes:
@@ -1474,12 +1478,13 @@ class _ResumableHTTPStream(io.RawIOBase):
                     raise
                 retries += 1
                 delay = min(30.0, self.backoff_base_sec * (2.0 ** min(retries - 1, 5))) + random.uniform(0.0, 0.4)
-                print(
-                    f"[HF Shar] Connection dropped at offset={self.offset}; resuming via Range in {delay:.1f}s "
-                    f"({retries}/{self.max_retries})...",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                if not _is_hf_shar_quiet():
+                    print(
+                        f"[HF Shar] Connection dropped at offset={self.offset}; resuming via Range in {delay:.1f}s "
+                        f"({retries}/{self.max_retries})...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 self._sleep_fn(delay)
                 self._open_from_offset(initial=False)
 
@@ -1536,6 +1541,41 @@ def _get_hf_shar_prefetch_ahead() -> int:
         return max(0, int(raw))
     except ValueError:
         return _DEFAULT_HF_SHAR_PREFETCH_AHEAD
+
+
+def _is_hf_shar_quiet() -> bool:
+    return os.environ.get("TURBOCTC_HF_SHAR_QUIET", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _suppress_hf_hub_output(hf_hub: Any = None) -> None:
+    """Suppress noisy `huggingface_hub` / `hf_xet` progress bars and info logs during shard streaming."""
+    if not _is_hf_shar_quiet():
+        return
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    os.environ.setdefault("HF_HUB_VERBOSITY", "error")
+    if hf_hub is None:
+        return
+    constants = getattr(hf_hub, "constants", None)
+    if getattr(constants, "HF_HUB_DISABLE_PROGRESS_BARS", None) is not False:
+        utils = getattr(hf_hub, "utils", None)
+        disable_fn = getattr(utils, "disable_progress_bars", None)
+        if callable(disable_fn):
+            try:
+                disable_fn()
+            except Exception:
+                pass
+    hf_logging = getattr(hf_hub, "logging", None)
+    set_err = getattr(hf_logging, "set_verbosity_error", None)
+    if callable(set_err):
+        try:
+            set_err()
+        except Exception:
+            pass
 
 
 def _parse_hf_pipe_source(source: str) -> Optional[Tuple[str, Optional[str], Optional[str], str]]:
@@ -1692,14 +1732,14 @@ def _try_hf_hub_download_to_cache(
     """Download via `hf_hub_download` (`xet_get`/`hf_transfer`) into `cached_path`, returning True on success."""
     if not _should_use_hf_hub_fast_download():
         return False
+    _suppress_hf_hub_output()
     try:
         import huggingface_hub as hf_hub
     except ImportError:
         return False
+    _suppress_hf_hub_output(hf_hub)
 
     staging_dir = os.path.join(cache_dir, f".stage_{posixpath.basename(cached_path)}")
-    prev_disable_pb = os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS")
-    os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
     try:
         expected_size: Optional[int] = None
         try:
@@ -1753,18 +1793,15 @@ def _try_hf_hub_download_to_cache(
             pass
         return True
     except Exception as exc:
-        print(
-            f"[HF Shar] Fast HF Hub download failed for {hf_repo}/{hf_file} ({exc!r}); "
-            f"falling back to Range-resumed HTTP stream...",
-            file=sys.stderr,
-            flush=True,
-        )
+        if not _is_hf_shar_quiet():
+            print(
+                f"[HF Shar] Fast HF Hub download failed for {hf_repo}/{hf_file} ({exc!r}); "
+                f"falling back to Range-resumed HTTP stream...",
+                file=sys.stderr,
+                flush=True,
+            )
         return False
     finally:
-        if prev_disable_pb is None:
-            os.environ.pop("HF_HUB_DISABLE_PROGRESS_BARS", None)
-        else:
-            os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = prev_disable_pb
         shutil.rmtree(staging_dir, ignore_errors=True)
 
 
@@ -1943,7 +1980,7 @@ def _prefetch_hf_shard_to_cache(
             if fh is not None:
                 fh.close()
         except Exception as exc:
-            if not stop_event.is_set():
+            if not stop_event.is_set() and not _is_hf_shar_quiet():
                 print(
                     f"[HF Shar] Background prefetch skipped for {hf_file or url} ({exc!r}); "
                     f"foreground stream will retry if needed.",
@@ -2098,6 +2135,7 @@ def _stream_hf_url_to_stdout(
     hf_revision: str = "main",
 ) -> None:
     """Stream a Hugging Face Hub URL to stdout with `hf_xet`/`Range` resume and bounded shard caching."""
+    _suppress_hf_hub_output()
     headers = _get_hf_auth_headers()
     is_gzip = url.split("?", 1)[0].endswith(".gz")
     use_cache, cache_dir, max_cache_bytes, min_free_bytes, timeout, max_retries = (
