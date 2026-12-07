@@ -2,17 +2,32 @@
 
 import glob
 import gzip
+import hashlib
+import http.client
 import inspect
+import io
+import itertools
 import json
 import math
 import os
 import posixpath
+import random
 import shlex
+import shutil
+import ssl
 import sys
+import tempfile
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 import numpy as np
 import torch
@@ -163,13 +178,14 @@ def _build_hf_file_source(
     needs_auth: bool,
     hf_hub_url_fn: Callable[..., str],
 ) -> str:
+    del needs_auth  # Auth & cross-host redirect safety are handled inside --stream-hf-url.
     url = hf_hub_url_fn(
         repo_id=repo_id,
         filename=rel_path,
         repo_type="dataset",
         revision=revision,
     )
-    if not needs_auth:
+    if not (isinstance(url, str) and (url.startswith("http://") or url.startswith("https://"))):
         return url
     return (
         f"pipe:{shlex.quote(sys.executable)} -m turboctc.data.lhotse "
@@ -598,6 +614,7 @@ def load_lhotse_cuts(
     balance_alpha: Optional[float] = None,
     corpus_weights: Optional[Union[str, Sequence[float]]] = None,
     balance_corpora: bool = True,
+    cuts_only: bool = False,
 ):
     """Load a Lhotse `CutSet` lazily from Shar shards (single or comma-separated), CutSet JSONL(.gz), or Recording+Supervision manifests."""
     lhotse, _ = _require_lhotse()
@@ -605,8 +622,13 @@ def load_lhotse_cuts(
 
     if shar_dir is not None or shar_fields is not None:
         if shar_fields is not None:
+            effective_fields = (
+                {"cuts": shar_fields["cuts"]}
+                if cuts_only and "cuts" in shar_fields
+                else shar_fields
+            )
             cuts = CutSet.from_shar(
-                fields=shar_fields,
+                fields=effective_fields,
                 in_dir=shar_dir,
                 split_for_dataloading=split_for_dataloading,
                 shuffle_shards=shuffle_shards,
@@ -623,14 +645,30 @@ def load_lhotse_cuts(
             def _open_single_shar(location: str):
                 if is_hf_shar_uri(location):
                     resolved_fields, _ = resolve_hf_shar_fields(location)
+                    effective_fields = (
+                        {"cuts": resolved_fields["cuts"]}
+                        if cuts_only
+                        else resolved_fields
+                    )
                     return CutSet.from_shar(
-                        fields=resolved_fields,
+                        fields=effective_fields,
                         split_for_dataloading=split_for_dataloading,
                         shuffle_shards=shuffle_shards,
                         stateful_shuffle=stateful_shuffle,
                         seed=seed,
                         slice_length=slice_length,
                     )
+                if cuts_only:
+                    local_cuts = sorted(glob.glob(os.path.join(location, "cuts*.jsonl*")))
+                    if local_cuts:
+                        return CutSet.from_shar(
+                            fields={"cuts": local_cuts},
+                            split_for_dataloading=split_for_dataloading,
+                            shuffle_shards=shuffle_shards,
+                            stateful_shuffle=stateful_shuffle,
+                            seed=seed,
+                            slice_length=slice_length,
+                        )
                 shar_kwargs: Dict[str, Any] = {
                     "in_dir": location,
                     "split_for_dataloading": split_for_dataloading,
@@ -812,6 +850,7 @@ def build_lhotse_dynamic_sampler(
     sync_buckets: bool = True,
     constraint: Optional[Any] = None,
     extra_cuts: Tuple[Any, ...] = (),
+    cuts_for_bins_estimate: Optional[Any] = None,
 ):
     """Build Lhotse `DynamicBucketingSampler` with safe handling for small datasets."""
     _, DynamicBucketingSampler = _require_lhotse()
@@ -820,13 +859,38 @@ def build_lhotse_dynamic_sampler(
     effective_num_buckets = num_buckets
 
     if effective_bins is None:
-        # DynamicBucketingSampler asserts `num_buckets <= n_estimated_cuts` and `num_buckets > 1`.
-        # Peek up to `max(2, num_buckets)` items so small dev/overfit subsets never raise AssertionError.
-        n_peek = _count_or_peek_cuts(cuts, max(2, num_buckets))
-        if n_peek < 2:
-            effective_bins = []
-        elif n_peek < num_buckets:
-            effective_num_buckets = n_peek
+        if cuts_for_bins_estimate is not None:
+            from lhotse.dataset.sampling.dynamic_bucketing import (
+                TimeConstraint,
+                estimate_duration_buckets,
+            )
+
+            sample_cuts = list(itertools.islice(cuts_for_bins_estimate, num_cuts_for_bins_estimate))
+            if len(sample_cuts) < 2:
+                effective_bins = []
+            else:
+                effective_num_buckets = min(num_buckets, len(sample_cuts))
+                if effective_num_buckets < 2:
+                    effective_bins = []
+                else:
+                    eff_constraint = (
+                        constraint
+                        if constraint is not None
+                        else TimeConstraint(max_duration=max_duration, max_cuts=max_cuts)
+                    )
+                    effective_bins = estimate_duration_buckets(
+                        sample_cuts,
+                        num_buckets=effective_num_buckets,
+                        constraint=eff_constraint,
+                    )
+        else:
+            # DynamicBucketingSampler asserts `num_buckets <= n_estimated_cuts` and `num_buckets > 1`.
+            # Peek up to `max(2, num_buckets)` items so small dev/overfit subsets never raise AssertionError.
+            n_peek = _count_or_peek_cuts(cuts, max(2, num_buckets))
+            if n_peek < 2:
+                effective_bins = []
+            elif n_peek < num_buckets:
+                effective_num_buckets = n_peek
 
     sampler_kwargs: Dict[str, Any] = {
         "max_duration": max_duration,
@@ -1062,6 +1126,32 @@ def build_lhotse_dataloader(
         text_mode=text_mode,
         numbers_to_words=numbers_to_words,
     )
+    cuts_for_bins = None
+    if shar_dir is not None and not cuts_path and not recordings_path:
+        cuts_only = load_lhotse_cuts(
+            shar_dir=shar_dir,
+            split_for_dataloading=False,
+            shuffle_shards=shuffle_shards if shuffle else False,
+            stateful_shuffle=shuffle,
+            seed=seed,
+            trim_to_supervisions=False,
+            balance_alpha=balance_alpha,
+            corpus_weights=corpus_weights,
+            balance_corpora=shuffle,
+            cuts_only=True,
+        )
+        cuts_for_bins = filter_cuts_for_ctc(
+            cuts_only,
+            min_duration_sec=min_duration_sec,
+            max_duration_sec=max_duration_sec,
+            tokenizer=tokenizer,
+            filter_ctc_invalid=filter_ctc_invalid,
+            frame_rate_hz=frame_rate_hz,
+            max_ctc_length_ratio=max_ctc_length_ratio,
+            allowed_ids=allowed_ids,
+            text_mode=text_mode,
+            numbers_to_words=numbers_to_words,
+        )
     sampler = build_lhotse_dynamic_sampler(
         cuts,
         max_duration=max_duration,
@@ -1071,6 +1161,7 @@ def build_lhotse_dataloader(
         rank=rank,
         world_size=max(1, world_size),
         seed=seed,
+        cuts_for_bins_estimate=cuts_for_bins,
     )
     dataset = LhotseCTCDataset(
         sample_rate=sample_rate,
@@ -1094,31 +1185,514 @@ def build_lhotse_dataloader(
     return loader, sampler
 
 
-def _stream_hf_url_to_stdout(url: str) -> None:
-    """Stream an authenticated Hugging Face Hub URL to stdout (gunzipping `.gz` manifests)."""
+_RETRYABLE_HTTP_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
+_HF_STREAM_CHUNK_BYTES = 262144
+
+
+class _CrossHostSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Preserve `Range` across 30x redirects while stripping `Authorization` on cross-host hops."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_host = urllib.parse.urlparse(req.full_url).netloc
+        new_host = urllib.parse.urlparse(new_req.full_url).netloc
+        if old_host != new_host:
+            for hdr_key in list(new_req.headers.keys()):
+                if hdr_key.lower() == "authorization":
+                    del new_req.headers[hdr_key]
+            for hdr_key in list(new_req.unredirected_hdrs.keys()):
+                if hdr_key.lower() == "authorization":
+                    del new_req.unredirected_hdrs[hdr_key]
+        return new_req
+
+
+def _get_hf_auth_headers() -> Dict[str, str]:
     headers: Dict[str, str] = {}
+    token: Optional[str] = None
     try:
         from huggingface_hub import get_token
 
         token = get_token()
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
     except Exception:
         token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN")
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
 
-    req = urllib.request.Request(url, headers=headers)
-    is_gzip = url.split("?", 1)[0].endswith(".gz")
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        stream = gzip.GzipFile(fileobj=resp) if is_gzip else resp
-        out = sys.stdout.buffer
-        while True:
-            chunk = stream.read(65536)
+
+def _parse_content_range(header_val: Optional[str]) -> Tuple[Optional[int], Optional[int]]:
+    """Parse HTTP `Content-Range` (`bytes start-end/total` or `bytes */total`)."""
+    if not header_val:
+        return None, None
+    val = header_val.strip()
+    if not val.lower().startswith("bytes "):
+        return None, None
+    spec = val[6:].strip()
+    if "/" not in spec:
+        return None, None
+    range_part, total_part = spec.split("/", 1)
+    total: Optional[int] = None if total_part.strip() == "*" else int(total_part.strip())
+    if range_part.strip() == "*":
+        return None, total
+    start_s = range_part.split("-", 1)[0].strip()
+    return (int(start_s) if start_s else None), total
+
+
+def _is_retryable_stream_error(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in _RETRYABLE_HTTP_CODES
+    if isinstance(exc, (FileNotFoundError, PermissionError, BrokenPipeError)):
+        return False
+    return isinstance(
+        exc,
+        (
+            http.client.HTTPException,
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            ssl.SSLError,
+            OSError,
+        ),
+    )
+
+
+def _open_hf_url(
+    url: str,
+    headers: Dict[str, str],
+    offset: int = 0,
+    timeout: float = 120.0,
+) -> Any:
+    req_headers = dict(headers)
+    if offset > 0:
+        req_headers["Range"] = f"bytes={offset}-"
+    req = urllib.request.Request(url, headers=req_headers)
+    opener = urllib.request.build_opener(_CrossHostSafeRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
+class _ResumableHTTPStream(io.RawIOBase):
+    """Seek-free HTTP stream that transparently retries and resumes via `Range` on mid-transfer drops."""
+
+    def __init__(
+        self,
+        url: str,
+        headers: Optional[Dict[str, str]] = None,
+        start_offset: int = 0,
+        timeout: float = 120.0,
+        max_retries: int = 12,
+        backoff_base_sec: float = 1.5,
+        opener_fn: Optional[Callable[[str, Dict[str, str], int, float], Any]] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        super().__init__()
+        self.url = url
+        self.headers = dict(headers or {})
+        self.offset = max(0, int(start_offset))
+        self.timeout = float(timeout)
+        self.max_retries = max(0, int(max_retries))
+        self.backoff_base_sec = float(backoff_base_sec)
+        self._opener_fn = opener_fn or _open_hf_url
+        self._sleep_fn = sleep_fn
+        self._resp: Any = None
+        self.total_size: Optional[int] = None
+        self._eof = False
+        self._open_from_offset(initial=True)
+
+    def readable(self) -> bool:
+        return True
+
+    def _close_resp(self) -> None:
+        if self._resp is not None:
+            try:
+                self._resp.close()
+            except Exception:
+                pass
+            self._resp = None
+
+    def _discard_bytes(self, resp: Any, count: int) -> None:
+        remaining = count
+        while remaining > 0:
+            chunk = resp.read(min(_HF_STREAM_CHUNK_BYTES, remaining))
             if not chunk:
-                break
-            out.write(chunk)
-        out.flush()
+                raise http.client.IncompleteRead(b"", remaining)
+            remaining -= len(chunk)
+
+    def _open_from_offset(self, initial: bool = False) -> None:
+        for attempt in range(self.max_retries + 1):
+            try:
+                resp = self._opener_fn(self.url, self.headers, self.offset, self.timeout)
+                status = getattr(resp, "status", None) or getattr(resp, "code", 200)
+                resp_headers = getattr(resp, "headers", None)
+                content_range = resp_headers.get("Content-Range") if resp_headers else None
+                content_len = resp_headers.get("Content-Length") if resp_headers else None
+
+                if status == 206:
+                    range_start, range_total = _parse_content_range(content_range)
+                    if range_total is not None:
+                        self.total_size = range_total
+                    elif content_len is not None and self.total_size is None:
+                        self.total_size = self.offset + int(content_len)
+                    if range_start is not None and range_start < self.offset:
+                        self._discard_bytes(resp, self.offset - range_start)
+                    elif range_start is not None and range_start > self.offset:
+                        resp.close()
+                        raise http.client.HTTPException(
+                            f"Unexpected Content-Range start {range_start} > {self.offset}"
+                        )
+                else:
+                    if content_len is not None and self.total_size is None:
+                        self.total_size = int(content_len)
+                    if self.offset > 0:
+                        self._discard_bytes(resp, self.offset)
+
+                self._resp = resp
+                return
+            except urllib.error.HTTPError as exc:
+                if exc.code == 416 and self.offset > 0:
+                    cr = exc.headers.get("Content-Range") if exc.headers else None
+                    _, range_total = _parse_content_range(cr)
+                    if range_total is not None and self.offset == range_total:
+                        self.total_size = range_total
+                        self._eof = True
+                        self._resp = None
+                        return
+                    # Oversized/stale partial offset; restart cleanly from byte 0.
+                    self.offset = 0
+                    continue
+                if not _is_retryable_stream_error(exc) or attempt >= self.max_retries:
+                    raise
+                delay = min(30.0, self.backoff_base_sec * (2.0 ** min(attempt, 5))) + random.uniform(0.0, 0.4)
+                print(
+                    f"[HF Shar] HTTP {exc.code} at offset={self.offset}; retrying in {delay:.1f}s "
+                    f"({attempt + 1}/{self.max_retries})...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._sleep_fn(delay)
+            except Exception as exc:
+                if not _is_retryable_stream_error(exc) or attempt >= self.max_retries:
+                    raise
+                if initial and self.offset == 0 and attempt == 0:
+                    delay = min(10.0, self.backoff_base_sec)
+                else:
+                    delay = min(30.0, self.backoff_base_sec * (2.0 ** min(attempt, 5))) + random.uniform(0.0, 0.4)
+                print(
+                    f"[HF Shar] Stream error at offset={self.offset} ({exc!r}); retrying in {delay:.1f}s "
+                    f"({attempt + 1}/{self.max_retries})...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._sleep_fn(delay)
+
+    def read(self, size: int = -1) -> bytes:
+        if self._eof:
+            return b""
+        if size == 0:
+            return b""
+        to_read = _HF_STREAM_CHUNK_BYTES if (size is None or size < 0) else size
+        retries = 0
+        while True:
+            if self._eof:
+                return b""
+            if self._resp is None:
+                self._open_from_offset(initial=False)
+                if self._eof:
+                    return b""
+            try:
+                chunk = self._resp.read(to_read)
+                if chunk:
+                    self.offset += len(chunk)
+                    return chunk
+                if self.total_size is not None and self.offset < self.total_size:
+                    raise http.client.IncompleteRead(b"", self.total_size - self.offset)
+                self._eof = True
+                self._close_resp()
+                return b""
+            except Exception as exc:
+                self._close_resp()
+                if not _is_retryable_stream_error(exc) or retries >= self.max_retries:
+                    raise
+                retries += 1
+                delay = min(30.0, self.backoff_base_sec * (2.0 ** min(retries - 1, 5))) + random.uniform(0.0, 0.4)
+                print(
+                    f"[HF Shar] Connection dropped at offset={self.offset}; resuming via Range in {delay:.1f}s "
+                    f"({retries}/{self.max_retries})...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._sleep_fn(delay)
+                self._open_from_offset(initial=False)
+
+    def readinto(self, b) -> int:
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
+    def close(self) -> None:
+        self._close_resp()
+        super().close()
+
+
+def _sanitize_cache_basename(url: str) -> str:
+    path_part = urllib.parse.urlparse(url).path
+    base = posixpath.basename(path_part) or "shard.bin"
+    safe = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in base)
+    return safe[:120] or "shard.bin"
+
+
+def _evict_hf_cache(
+    cache_dir: str,
+    *,
+    max_cache_bytes: int,
+    min_free_bytes: int,
+    needed_bytes: int,
+    keep_paths: Set[str],
+) -> None:
+    """Evict least-recently-used completed HF Shar cache files to honor size & free-disk budgets."""
+    if not os.path.isdir(cache_dir):
+        return
+
+    completed: List[Tuple[float, int, str]] = []
+    stale_parts: List[Tuple[float, int, str]] = []
+    total_cached = 0
+    for name in os.listdir(cache_dir):
+        full = os.path.join(cache_dir, name)
+        if full in keep_paths or name.endswith(".lock"):
+            continue
+        try:
+            st = os.stat(full)
+        except OSError:
+            continue
+        if not os.path.isfile(full):
+            continue
+        if name.endswith(".part"):
+            stale_parts.append((st.st_mtime, st.st_size, full))
+            total_cached += st.st_size
+        else:
+            # Prefer evicting large .tar shards before tiny .jsonl.gz cut manifests.
+            priority = 0 if ".tar" in name else 1
+            completed.append((priority * 1e12 + st.st_mtime, st.st_size, full))
+            total_cached += st.st_size
+
+    completed.sort(key=lambda item: item[0])
+    for _, fsize, fpath in completed:
+        try:
+            free_now = shutil.disk_usage(cache_dir).free
+        except OSError:
+            free_now = min_free_bytes + needed_bytes
+        if (total_cached + needed_bytes <= max_cache_bytes) and (
+            free_now >= min_free_bytes + needed_bytes
+        ):
+            return
+        try:
+            os.unlink(fpath)
+            total_cached = max(0, total_cached - fsize)
+        except OSError:
+            pass
+
+    # If space is still needed, remove stale unlocked `.part` files from prior crashed runs.
+    stale_parts.sort(key=lambda item: item[0])
+    for _, fsize, fpath in stale_parts:
+        try:
+            free_now = shutil.disk_usage(cache_dir).free
+        except OSError:
+            free_now = min_free_bytes + needed_bytes
+        if (total_cached + needed_bytes <= max_cache_bytes) and (
+            free_now >= min_free_bytes + needed_bytes
+        ):
+            return
+        lock_for_part = fpath[: -len(".part")] + ".lock"
+        if fcntl is not None:
+            try:
+                with open(lock_for_part, "a+", encoding="utf-8") as lfh:
+                    fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    os.unlink(fpath)
+                    total_cached = max(0, total_cached - fsize)
+                    fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                continue
+        else:
+            try:
+                os.unlink(fpath)
+                total_cached = max(0, total_cached - fsize)
+            except OSError:
+                pass
+
+
+def _download_or_open_cached_hf_url(
+    url: str,
+    headers: Dict[str, str],
+    *,
+    cache_dir: str,
+    max_cache_bytes: int,
+    min_free_bytes: int,
+    timeout: float,
+    max_retries: int,
+    opener_fn: Optional[Callable[[str, Dict[str, str], int, float], Any]] = None,
+) -> Optional[Any]:
+    """Download `url` with `Range` resume into a file-locked rolling cache and return an open binary handle, or `None` if disk budget is insufficient."""
+    os.makedirs(cache_dir, exist_ok=True)
+    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:20]
+    cached_path = os.path.join(cache_dir, f"{digest}_{_sanitize_cache_basename(url)}")
+    part_path = f"{cached_path}.part"
+    lock_path = f"{cached_path}.lock"
+
+    # Fast lock-free check when another rank/worker already completed this shard.
+    if os.path.exists(cached_path):
+        try:
+            os.utime(cached_path, None)
+            return open(cached_path, "rb")
+        except OSError:
+            pass
+
+    lock_fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        if fcntl is not None:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+
+        if os.path.exists(cached_path):
+            try:
+                os.utime(cached_path, None)
+                return open(cached_path, "rb")
+            except OSError:
+                pass
+
+        existing_bytes = os.path.getsize(part_path) if os.path.exists(part_path) else 0
+        stream = _ResumableHTTPStream(
+            url=url,
+            headers=headers,
+            start_offset=existing_bytes,
+            timeout=timeout,
+            max_retries=max_retries,
+            opener_fn=opener_fn,
+        )
+        try:
+            total_size = stream.total_size
+            needed = max(0, (total_size - existing_bytes) if total_size is not None else 0)
+            if total_size is not None and total_size > max_cache_bytes:
+                return None
+            _evict_hf_cache(
+                cache_dir,
+                max_cache_bytes=max_cache_bytes,
+                min_free_bytes=min_free_bytes,
+                needed_bytes=needed,
+                keep_paths={part_path, cached_path},
+            )
+            try:
+                free_bytes = shutil.disk_usage(cache_dir).free
+            except OSError:
+                free_bytes = min_free_bytes + needed
+            if free_bytes < min_free_bytes + needed:
+                return None
+
+            # If stream offset was reset (e.g. 416 recovery), rewrite part_path from byte 0.
+            mode = "ab" if (existing_bytes > 0 and stream.offset == existing_bytes) else "wb"
+            with open(part_path, mode) as out_f:
+                while True:
+                    chunk = stream.read(_HF_STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                out_f.flush()
+                os.fsync(out_f.fileno())
+        finally:
+            stream.close()
+
+        os.replace(part_path, cached_path)
+        try:
+            os.utime(cached_path, None)
+        except OSError:
+            pass
+        return open(cached_path, "rb")
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        lock_fh.close()
+
+
+def _stream_hf_url_to_stdout(
+    url: str,
+    *,
+    opener_fn: Optional[Callable[[str, Dict[str, str], int, float], Any]] = None,
+) -> None:
+    """Stream a Hugging Face Hub URL to stdout with `Range` resume and optional bounded local shard caching."""
+    headers = _get_hf_auth_headers()
+    is_gzip = url.split("?", 1)[0].endswith(".gz")
+    timeout = float(os.environ.get("TURBOCTC_HF_STREAM_TIMEOUT", "120"))
+    max_retries = int(os.environ.get("TURBOCTC_HF_STREAM_MAX_RETRIES", "12"))
+    use_cache = os.environ.get("TURBOCTC_HF_SHAR_CACHE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+    cached_fh = None
+    if use_cache:
+        cache_dir = os.environ.get("TURBOCTC_HF_SHAR_CACHE_DIR") or os.path.join(
+            tempfile.gettempdir(), "turboctc_hf_shar_cache"
+        )
+        max_cache_bytes = int(
+            float(os.environ.get("TURBOCTC_HF_SHAR_CACHE_MAX_GB", "4.5")) * (1024 ** 3)
+        )
+        min_free_bytes = int(
+            float(os.environ.get("TURBOCTC_HF_SHAR_MIN_FREE_GB", "2.0")) * (1024 ** 3)
+        )
+        try:
+            cached_fh = _download_or_open_cached_hf_url(
+                url,
+                headers,
+                cache_dir=cache_dir,
+                max_cache_bytes=max_cache_bytes,
+                min_free_bytes=min_free_bytes,
+                timeout=timeout,
+                max_retries=max_retries,
+                opener_fn=opener_fn,
+            )
+        except OSError:
+            cached_fh = None
+
+    raw_source: Any = (
+        cached_fh
+        if cached_fh is not None
+        else io.BufferedReader(
+            _ResumableHTTPStream(
+                url=url,
+                headers=headers,
+                start_offset=0,
+                timeout=timeout,
+                max_retries=max_retries,
+                opener_fn=opener_fn,
+            ),
+            buffer_size=_HF_STREAM_CHUNK_BYTES,
+        )
+    )
+    out = sys.stdout.buffer
+    try:
+        stream = gzip.GzipFile(fileobj=raw_source) if is_gzip else raw_source
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+            out.flush()
+        finally:
+            if stream is not raw_source:
+                stream.close()
+    except BrokenPipeError:
+        return
+    finally:
+        try:
+            raw_source.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

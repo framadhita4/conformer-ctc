@@ -1242,6 +1242,372 @@ class TestLhotseIntegration(unittest.TestCase):
             self.assertEqual(res, "indexed_cuts")
             self.assertEqual(file_calls, [(cuts_file, True)])
 
+    def test_build_hf_file_source_routes_http_urls_through_resilient_pipe(self):
+        from lhotse.serialization import extension_contains
+        from turboctc.data.lhotse import _build_hf_file_source
+
+        def _https_url(repo_id, filename, repo_type="dataset", revision="main"):
+            return f"https://huggingface.co/datasets/{repo_id}/resolve/{revision}/{filename}"
+
+        public_tar = _build_hf_file_source(
+            "user/repo", "gs2/recording.000000.tar", "main", False, _https_url
+        )
+        private_gz = _build_hf_file_source(
+            "user/repo", "gs2/cuts.000000.jsonl.gz", "main", True, _https_url
+        )
+        self.assertTrue(public_tar.startswith("pipe:"))
+        self.assertIn("--stream-hf-url", public_tar)
+        self.assertTrue(extension_contains(".tar", public_tar))
+        self.assertTrue(private_gz.startswith("pipe:"))
+        self.assertTrue(extension_contains(".gz", private_gz))
+
+        local_tar = _build_hf_file_source(
+            "user/repo", "gs2/recording.000000.tar", "main", False,
+            lambda repo_id, filename, **kw: f"/tmp/{filename}",
+        )
+        self.assertEqual(local_tar, "/tmp/gs2/recording.000000.tar")
+
+    def test_resumable_http_stream_recovers_from_incomplete_read_with_range(self):
+        import http.client
+        import urllib.request
+        from turboctc.data.lhotse import _CrossHostSafeRedirectHandler, _ResumableHTTPStream
+
+        payload = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        seen_offsets = []
+
+        class _FakeResp:
+            def __init__(self, data: bytes, status: int, headers: dict, fail_after: int = -1, exc=None):
+                self._data = data
+                self._pos = 0
+                self.status = status
+                self.headers = headers
+                self._fail_after = fail_after
+                self._exc = exc
+
+            def read(self, n: int = -1) -> bytes:
+                if self._fail_after >= 0 and self._pos >= self._fail_after:
+                    raise self._exc
+                end = len(self._data) if n < 0 else min(len(self._data), self._pos + n)
+                if self._fail_after >= 0:
+                    end = min(end, self._fail_after)
+                chunk = self._data[self._pos : end]
+                self._pos = end
+                return chunk
+
+            def close(self) -> None:
+                pass
+
+        def _flaky_opener(url: str, headers: dict, offset: int, timeout: float):
+            seen_offsets.append(offset)
+            call_idx = len(seen_offsets)
+            if call_idx == 1:
+                return _FakeResp(
+                    payload,
+                    200,
+                    {"Content-Length": str(len(payload))},
+                    fail_after=10,
+                    exc=http.client.IncompleteRead(b"", len(payload) - 10),
+                )
+            if call_idx == 2:
+                return _FakeResp(
+                    payload[offset:],
+                    206,
+                    {"Content-Range": f"bytes {offset}-{len(payload) - 1}/{len(payload)}"},
+                    fail_after=12,
+                    exc=ConnectionResetError("reset mid-shard"),
+                )
+            return _FakeResp(
+                payload[offset:],
+                206,
+                {"Content-Range": f"bytes {offset}-{len(payload) - 1}/{len(payload)}"},
+            )
+
+        stream = _ResumableHTTPStream(
+            "https://huggingface.co/datasets/u/r/resolve/main/recording.000000.tar",
+            headers={"Authorization": "Bearer secret"},
+            max_retries=5,
+            backoff_base_sec=0.0,
+            opener_fn=_flaky_opener,
+            sleep_fn=lambda _: None,
+        )
+        received = b""
+        while True:
+            chunk = stream.read(7)
+            if not chunk:
+                break
+            received += chunk
+        stream.close()
+        self.assertEqual(received, payload)
+        self.assertEqual(seen_offsets, [0, 10, 22])
+
+        # Cross-host redirect drops Authorization while preserving Range
+        handler = _CrossHostSafeRedirectHandler()
+        orig_req = urllib.request.Request(
+            "https://huggingface.co/datasets/u/r/resolve/main/x.tar",
+            headers={"Authorization": "Bearer tok", "Range": "bytes=100-"},
+        )
+        redir_req = handler.redirect_request(
+            orig_req, None, 302, "Found", {}, "https://cdn-lfs.hf.co/signed/x.tar"
+        )
+        self.assertIsNotNone(redir_req)
+        self.assertNotIn("Authorization", redir_req.headers)
+        self.assertEqual(redir_req.headers.get("Range"), "bytes=100-")
+
+    def test_hf_rolling_cache_resumes_partial_evicts_lru_and_reuses_completed_shard(self):
+        import hashlib
+        from turboctc.data.lhotse import (
+            _download_or_open_cached_hf_url,
+            _sanitize_cache_basename,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            url1 = "https://huggingface.co/datasets/u/r/resolve/main/recording.000000.tar"
+            url2 = "https://huggingface.co/datasets/u/r/resolve/main/recording.000001.tar"
+            url_cuts = "https://huggingface.co/datasets/u/r/resolve/main/cuts.000000.jsonl.gz"
+
+            data1 = b"A" * 600
+            data2 = b"B" * 600
+            data_cuts = b"C" * 100
+            payloads = {url1: data1, url2: data2, url_cuts: data_cuts}
+            opener_calls = []
+
+            class _MemResp:
+                def __init__(self, buf: bytes, status: int, headers: dict):
+                    self._buf = buf
+                    self._pos = 0
+                    self.status = status
+                    self.headers = headers
+
+                def read(self, n: int = -1) -> bytes:
+                    end = len(self._buf) if n < 0 else min(len(self._buf), self._pos + n)
+                    out = self._buf[self._pos : end]
+                    self._pos = end
+                    return out
+
+                def close(self) -> None:
+                    pass
+
+            def _opener(url: str, headers: dict, offset: int, timeout: float):
+                opener_calls.append((url, offset))
+                full = payloads[url]
+                if offset > 0:
+                    return _MemResp(
+                        full[offset:],
+                        206,
+                        {"Content-Range": f"bytes {offset}-{len(full) - 1}/{len(full)}"},
+                    )
+                return _MemResp(full, 200, {"Content-Length": str(len(full))})
+
+            # Seed an incomplete .part file for url1 and verify resume from offset=250
+            digest1 = hashlib.sha256(url1.encode("utf-8")).hexdigest()[:20]
+            part1 = os.path.join(tmpdir, f"{digest1}_{_sanitize_cache_basename(url1)}.part")
+            with open(part1, "wb") as fh:
+                fh.write(data1[:250])
+
+            fh1 = _download_or_open_cached_hf_url(
+                url1, {}, cache_dir=tmpdir, max_cache_bytes=800, min_free_bytes=0,
+                timeout=10.0, max_retries=2, opener_fn=_opener,
+            )
+            self.assertIsNotNone(fh1)
+            self.assertEqual(fh1.read(), data1)
+            fh1.close()
+            self.assertEqual(opener_calls, [(url1, 250)])
+
+            # Second access is a cache hit (no new HTTP request)
+            fh1_again = _download_or_open_cached_hf_url(
+                url1, {}, cache_dir=tmpdir, max_cache_bytes=800, min_free_bytes=0,
+                timeout=10.0, max_retries=2, opener_fn=_opener,
+            )
+            self.assertEqual(fh1_again.read(), data1)
+            fh1_again.close()
+            self.assertEqual(len(opener_calls), 1)
+
+            # Cache cuts manifest (100B) then shard 2 (600B); total 600+100+600 > 800B -> evicts old .tar (url1) while keeping cuts
+            fh_c = _download_or_open_cached_hf_url(
+                url_cuts, {}, cache_dir=tmpdir, max_cache_bytes=800, min_free_bytes=0,
+                timeout=10.0, max_retries=2, opener_fn=_opener,
+            )
+            fh_c.close()
+            fh2 = _download_or_open_cached_hf_url(
+                url2, {}, cache_dir=tmpdir, max_cache_bytes=800, min_free_bytes=0,
+                timeout=10.0, max_retries=2, opener_fn=_opener,
+            )
+            self.assertEqual(fh2.read(), data2)
+            fh2.close()
+
+            cached_names = [fn for fn in os.listdir(tmpdir) if not fn.endswith(".lock")]
+            self.assertFalse(any("recording.000000.tar" in fn for fn in cached_names))
+            self.assertTrue(any("recording.000001.tar" in fn for fn in cached_names))
+            self.assertTrue(any("cuts.000000.jsonl.gz" in fn for fn in cached_names))
+
+    def test_build_lhotse_dataloader_estimates_bins_without_reading_recording_tars(self):
+        import lhotse
+        from lhotse.shar.readers.tar import TarIterator
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sr = 16000
+            raw_dir = os.path.join(tmpdir, "raw")
+            cuts_list = []
+            for i in range(6):
+                wav_path = os.path.join(raw_dir, f"utt_{i}.wav")
+                _write_sine_wav(wav_path, 1.0 + 0.1 * i, sr=sr)
+                rec = lhotse.Recording.from_file(wav_path, recording_id=f"utt_{i}")
+                sup = lhotse.SupervisionSegment(
+                    id=f"utt_{i}",
+                    recording_id=f"utt_{i}",
+                    start=0.0,
+                    duration=rec.duration,
+                    channel=0,
+                    language="id",
+                    text=f"halo dunia {i}",
+                )
+                cuts_list.append(rec.to_cut().with_supervisions([sup]))
+
+            shar_dir = os.path.join(tmpdir, "shar")
+            export_lhotse_shar(
+                cuts=lhotse.CutSet.from_cuts(cuts_list),
+                output_dir=shar_dir,
+                audio_format="flac",
+                shard_size=2,
+            )
+            tok_path = train_tokenizer_from_lhotse(
+                output_prefix=os.path.join(tmpdir, "spm"),
+                vocab_size=32,
+                shar_dir=shar_dir,
+            )
+            tok = IndonesianBPETokenizer(tok_path)
+
+            with mock.patch.object(
+                TarIterator,
+                "__iter__",
+                side_effect=AssertionError("recording tar should not be opened during sampler init"),
+            ):
+                loader, sampler = build_lhotse_dataloader(
+                    shar_dir=shar_dir,
+                    max_duration=10.0,
+                    tokenizer=tok,
+                    min_duration_sec=0.5,
+                    max_duration_sec=25.0,
+                    num_buckets=3,
+                    shuffle=False,
+                    shuffle_shards=False,
+                    num_workers=0,
+                    pin_memory=False,
+                )
+            self.assertEqual(len(sampler.duration_bins), 2)
+            batch = next(iter(loader))
+            self.assertIn("waveforms", batch)
+
+    def test_pipe_stream_hf_url_end_to_end_over_flaky_http_server(self):
+        import http.server
+        import threading
+        import lhotse
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sr = 16000
+            raw_dir = os.path.join(tmpdir, "raw")
+            cuts_list = []
+            for i in range(3):
+                wav_path = os.path.join(raw_dir, f"utt_{i}.wav")
+                _write_sine_wav(wav_path, 1.0 + 0.2 * i, sr=sr)
+                rec = lhotse.Recording.from_file(wav_path, recording_id=f"utt_{i}")
+                sup = lhotse.SupervisionSegment(
+                    id=f"utt_{i}",
+                    recording_id=f"utt_{i}",
+                    start=0.0,
+                    duration=rec.duration,
+                    channel=0,
+                    language="id",
+                    text=f"uji stream tar {i}",
+                )
+                cuts_list.append(rec.to_cut().with_supervisions([sup]))
+
+            shar_dir = os.path.join(tmpdir, "shar")
+            export_lhotse_shar(
+                cuts=lhotse.CutSet.from_cuts(cuts_list),
+                output_dir=shar_dir,
+                audio_format="flac",
+                shard_size=10,
+            )
+            cuts_bytes = open(os.path.join(shar_dir, "cuts.000000.jsonl.gz"), "rb").read()
+            tar_bytes = open(os.path.join(shar_dir, "recording.000000.tar"), "rb").read()
+            files = {
+                "/cuts.000000.jsonl.gz": cuts_bytes,
+                "/recording.000000.tar": tar_bytes,
+            }
+            tar_requests = []
+
+            class _FlakyRangeHandler(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, format, *args):
+                    pass
+
+                def do_GET(self):
+                    data = files.get(self.path)
+                    if data is None:
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    range_hdr = self.headers.get("Range")
+                    start = 0
+                    if range_hdr and range_hdr.startswith("bytes="):
+                        start = int(range_hdr[6:].split("-", 1)[0])
+                    if self.path == "/recording.000000.tar":
+                        tar_requests.append(start)
+                    body = data[start:]
+                    if range_hdr:
+                        self.send_response(206)
+                        self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+                    else:
+                        self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    # Drop the very first tar connection mid-transfer to force Range resume!
+                    if self.path == "/recording.000000.tar" and len(tar_requests) == 1:
+                        half = len(body) // 2
+                        self.wfile.write(body[:half])
+                        self.wfile.flush()
+                        self.close_connection = True
+                        return
+                    self.wfile.write(body)
+                    self.wfile.flush()
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FlakyRangeHandler)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            cache_dir = os.path.join(tmpdir, "hf_cache")
+            try:
+                fake_hf = SimpleNamespace(
+                    HfApi=lambda: SimpleNamespace(
+                        dataset_info=lambda **kw: SimpleNamespace(private=False, gated=False),
+                        list_repo_files=lambda **kw: ["cuts.000000.jsonl.gz", "recording.000000.tar"],
+                    ),
+                    hf_hub_download=lambda **kw: (_ for _ in ()).throw(FileNotFoundError("no index")),
+                    hf_hub_url=lambda repo_id, filename, **kw: f"http://127.0.0.1:{port}/{filename}",
+                    get_token=lambda: None,
+                )
+                with mock.patch.dict("sys.modules", {"huggingface_hub": fake_hf}), mock.patch.dict(
+                    os.environ,
+                    {
+                        "TURBOCTC_HF_SHAR_CACHE_DIR": cache_dir,
+                        "TURBOCTC_HF_SHAR_MIN_FREE_GB": "0",
+                    },
+                ):
+                    cuts = list(load_lhotse_cuts(shar_dir="hf://user/repo"))
+                self.assertEqual(len(cuts), 3)
+                self.assertGreaterEqual(len(tar_requests), 2)
+                self.assertEqual(tar_requests[0], 0)
+                self.assertGreater(tar_requests[1], 0)
+                # Audio decodes cleanly from the resumed tar shard
+                wav_out = cuts[0].load_audio()
+                self.assertEqual(wav_out.shape[0], 1)
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
