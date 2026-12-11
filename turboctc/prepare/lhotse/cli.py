@@ -20,6 +20,8 @@ from turboctc.prepare.lhotse.export_hf import (
     export_gs2_hf_parallel_to_lhotse_shar,
     export_samples_to_lhotse_shar,
 )
+from turboctc.prepare.lhotse.multi_turn import augment_shar_multi_turn
+from turboctc.prepare.lhotse.noise import augment_shar_noise
 from turboctc.prepare.lhotse.pnc import (
     _apply_pnc_to_texts,
     _build_restore_uploader,
@@ -58,6 +60,8 @@ __all__ = [
     "export_lhotse_text_corpus",
     "train_tokenizer_from_lhotse",
     "export_samples_to_lhotse_shar",
+    "augment_shar_multi_turn",
+    "augment_shar_noise",
     "restore_pnc_for_lhotse_cuts",
     "run_lhotse_prep_from_config",
     "main",
@@ -201,6 +205,76 @@ def _parse_args() -> argparse.Namespace:
     p_pnc.add_argument("--no_numbers_to_words", action="store_true")
     p_pnc.add_argument("--hf_repo", type=str, default=None, help="Optional HF dataset repo to re-upload updated cuts/manifests")
     p_pnc.add_argument("--hf_path_prefix", type=str, default=None, help="Optional subpath inside `--hf_repo` (e.g. `gs2`)")
+
+    p_mt = sub.add_parser(
+        "augment-multi-turn",
+        help="Concatenate turns from existing Lhotse Shar shards into multi-turn speech Shar shards",
+    )
+    p_mt.add_argument("--shar_dir", type=str, required=True, help="Input Lhotse Shar dir(s) (comma-separated or hf://)")
+    p_mt.add_argument("--output_dir", type=str, required=True)
+    p_mt.add_argument("--audio_format", choices=["flac", "wav", "mp3"], default="flac")
+    p_mt.add_argument("--shard_size", type=int, default=1000)
+    p_mt.add_argument("--max_hours", type=float, default=None, help="Maximum total hours of generated multi-turn audio (e.g. 1200)")
+    p_mt.add_argument("--max_samples", type=int, default=None, help="Maximum number of generated multi-turn cuts")
+    p_mt.add_argument("--min_turns", type=int, default=2)
+    p_mt.add_argument("--max_turns", type=int, default=4)
+    p_mt.add_argument("--min_turn_duration", type=float, default=0.5)
+    p_mt.add_argument("--max_turn_duration", type=float, default=10.0)
+    p_mt.add_argument("--min_duration", type=float, default=1.0)
+    p_mt.add_argument("--max_duration", type=float, default=25.0)
+    p_mt.add_argument("--gap_min_sec", type=float, default=0.15)
+    p_mt.add_argument("--gap_max_sec", type=float, default=0.8)
+    p_mt.add_argument("--fade_sec", type=float, default=0.005)
+    p_mt.add_argument("--no_normalize_rms", action="store_true")
+    p_mt.add_argument("--target_rms", type=float, default=0.08)
+    p_mt.add_argument("--max_gain_db", type=float, default=18.0)
+    p_mt.add_argument("--pool_size", type=int, default=256)
+    p_mt.add_argument("--repeat_source", action="store_true", default=None)
+    p_mt.add_argument("--no_repeat_source", action="store_false", dest="repeat_source")
+    p_mt.add_argument("--max_source_passes", type=int, default=100)
+    p_mt.add_argument("--no_shuffle_shards", action="store_true")
+    p_mt.add_argument("--balance_alpha", type=float, default=0.8)
+    p_mt.add_argument("--corpus_weights", type=str, default=None)
+    p_mt.add_argument("--text_mode", choices=["lowercase", "pnc"], default="pnc")
+    p_mt.add_argument("--no_numbers_to_words", action="store_true")
+    p_mt.add_argument("--tokenizer", type=str, default=None)
+    p_mt.add_argument("--filter_ctc_invalid", action="store_true")
+    p_mt.add_argument("--seed", type=int, default=42)
+    _add_hf_upload_args(p_mt)
+
+    p_ns = sub.add_parser(
+        "augment-noise",
+        help="Mix basic Lhotse Shar utterances with MUSAN noise/music into new Shar shards",
+    )
+    p_ns.add_argument("--shar_dir", type=str, required=True, help="Input Lhotse Shar dir(s) (comma-separated or hf://)")
+    p_ns.add_argument("--output_dir", type=str, required=True)
+    p_ns.add_argument("--musan_dir", type=str, default=None, help="Path to MUSAN root or subset directory")
+    p_ns.add_argument("--musan_subsets", nargs="+", default=["noise", "music"], choices=["noise", "music", "speech"])
+    p_ns.add_argument("--download_musan", action="store_true", help="Download OpenSLR MUSAN archive if --musan_dir is omitted")
+    p_ns.add_argument("--download_dir", type=str, default=None)
+    p_ns.add_argument("--noise_bank", type=str, default=None, help="Optional noise folder, .pt bank, or .jsonl manifest")
+    p_ns.add_argument("--audio_format", choices=["flac", "wav", "mp3"], default="flac")
+    p_ns.add_argument("--shard_size", type=int, default=1000)
+    p_ns.add_argument("--max_hours", type=float, default=None, help="Maximum total hours of generated noisy audio (e.g. 300)")
+    p_ns.add_argument("--max_samples", type=int, default=None, help="Maximum number of generated noisy cuts")
+    p_ns.add_argument("--min_duration", type=float, default=0.5)
+    p_ns.add_argument("--max_duration", type=float, default=25.0)
+    p_ns.add_argument("--snr_min_db", type=float, default=0.0)
+    p_ns.add_argument("--snr_max_db", type=float, default=20.0)
+    p_ns.add_argument("--peak_limit", type=float, default=0.99)
+    p_ns.add_argument("--id_prefix", type=str, default="ns", help="Unique utterance ID prefix (distinct from multi-turn `mt`)")
+    p_ns.add_argument("--repeat_source", action="store_true", default=None)
+    p_ns.add_argument("--no_repeat_source", action="store_false", dest="repeat_source")
+    p_ns.add_argument("--max_source_passes", type=int, default=100)
+    p_ns.add_argument("--no_shuffle_shards", action="store_true")
+    p_ns.add_argument("--balance_alpha", type=float, default=0.8)
+    p_ns.add_argument("--corpus_weights", type=str, default=None)
+    p_ns.add_argument("--text_mode", choices=["lowercase", "pnc"], default="pnc")
+    p_ns.add_argument("--no_numbers_to_words", action="store_true")
+    p_ns.add_argument("--tokenizer", type=str, default=None)
+    p_ns.add_argument("--filter_ctc_invalid", action="store_true")
+    p_ns.add_argument("--seed", type=int, default=42)
+    _add_hf_upload_args(p_ns)
 
     return parser.parse_args()
 
@@ -384,6 +458,94 @@ def run_lhotse_prep_from_config(cfg: LhotsePrepConfig) -> Dict[str, Any]:
             max_pending_uploads=cfg.max_pending_uploads,
         )
 
+    if cfg.action == "augment-multi-turn":
+        if not cfg.shar_dir:
+            raise ValueError("`lhotse.shar_dir` is required for action='augment-multi-turn'.")
+        tok = IndonesianBPETokenizer(cfg.tokenizer_path) if cfg.tokenizer_path else None
+        uploader = _maybe_create_uploader(
+            hf_repo=cfg.hf_repo,
+            output_dir=cfg.output_dir,
+            hf_path_prefix=cfg.hf_path_prefix,
+            delete_after_upload=cfg.delete_after_upload,
+            max_pending_uploads=cfg.max_pending_uploads,
+        )
+        return augment_shar_multi_turn(
+            shar_dir=cfg.shar_dir,
+            output_dir=cfg.output_dir,
+            audio_format=cfg.audio_format,
+            shard_size=cfg.shard_size,
+            max_hours=cfg.max_hours,
+            max_samples=cfg.max_samples,
+            min_turns=cfg.min_turns,
+            max_turns=cfg.max_turns,
+            min_turn_duration_sec=cfg.min_turn_duration_sec,
+            max_turn_duration_sec=cfg.max_turn_duration_sec,
+            min_duration_sec=cfg.min_duration_sec,
+            max_duration_sec=cfg.max_duration_sec,
+            gap_sec_range=(cfg.gap_min_sec, cfg.gap_max_sec),
+            fade_sec=cfg.fade_sec,
+            normalize_rms=cfg.normalize_rms,
+            target_rms=cfg.target_rms,
+            max_gain_db=cfg.max_gain_db,
+            pool_size=cfg.pool_size,
+            repeat_source=cfg.repeat_source,
+            max_source_passes=cfg.max_source_passes,
+            shuffle_shards=cfg.shuffle_shards,
+            balance_alpha=cfg.balance_alpha,
+            corpus_weights=cfg.corpus_weights,
+            text_mode=cfg.text_mode,
+            numbers_to_words=num_to_words,
+            tokenizer=tok,
+            filter_ctc_invalid=cfg.filter_ctc_invalid,
+            seed=cfg.seed,
+            uploader=uploader,
+            keep_cuts_local=cfg.keep_cuts_local,
+            shard_offset=cfg.shard_offset,
+        )
+
+    if cfg.action == "augment-noise":
+        if not cfg.shar_dir:
+            raise ValueError("`lhotse.shar_dir` is required for action='augment-noise'.")
+        tok = IndonesianBPETokenizer(cfg.tokenizer_path) if cfg.tokenizer_path else None
+        uploader = _maybe_create_uploader(
+            hf_repo=cfg.hf_repo,
+            output_dir=cfg.output_dir,
+            hf_path_prefix=cfg.hf_path_prefix,
+            delete_after_upload=cfg.delete_after_upload,
+            max_pending_uploads=cfg.max_pending_uploads,
+        )
+        return augment_shar_noise(
+            shar_dir=cfg.shar_dir,
+            output_dir=cfg.output_dir,
+            musan_dir=cfg.musan_dir,
+            musan_subsets=cfg.musan_subsets,
+            download_musan=cfg.download_musan,
+            download_dir=cfg.download_dir,
+            noise_bank=cfg.noise_bank,
+            audio_format=cfg.audio_format,
+            shard_size=cfg.shard_size,
+            max_hours=cfg.max_hours,
+            max_samples=cfg.max_samples,
+            min_duration_sec=cfg.min_duration_sec,
+            max_duration_sec=cfg.max_duration_sec,
+            snr_range=(cfg.snr_min_db, cfg.snr_max_db),
+            peak_limit=cfg.peak_limit,
+            id_prefix=cfg.id_prefix,
+            repeat_source=cfg.repeat_source,
+            max_source_passes=cfg.max_source_passes,
+            shuffle_shards=cfg.shuffle_shards,
+            balance_alpha=cfg.balance_alpha,
+            corpus_weights=cfg.corpus_weights,
+            text_mode=cfg.text_mode,
+            numbers_to_words=num_to_words,
+            tokenizer=tok,
+            filter_ctc_invalid=cfg.filter_ctc_invalid,
+            seed=cfg.seed,
+            uploader=uploader,
+            keep_cuts_local=cfg.keep_cuts_local,
+            shard_offset=cfg.shard_offset,
+        )
+
     if cfg.action == "train-tokenizer":
         shared_corpus = f"{cfg.tokenizer_output_prefix}.corpus.txt"
         export_lhotse_text_corpus(
@@ -414,7 +576,7 @@ def run_lhotse_prep_from_config(cfg: LhotsePrepConfig) -> Dict[str, Any]:
         return trained
 
     raise ValueError(
-        f"Unsupported lhotse action {cfg.action!r}; expected prepare-gs2, subset, to-shar, export-hf-shar, restore-pnc, or train-tokenizer."
+        f"Unsupported lhotse action {cfg.action!r}; expected prepare-gs2, subset, to-shar, export-hf-shar, restore-pnc, augment-multi-turn, augment-noise, or train-tokenizer."
     )
 
 
@@ -647,6 +809,90 @@ def main() -> None:
             )
             trained[vs] = model_path
         print(json.dumps(trained, indent=2), flush=True)
+    elif args.command == "augment-multi-turn":
+        tok = IndonesianBPETokenizer(args.tokenizer) if args.tokenizer else None
+        uploader = _maybe_create_uploader(
+            hf_repo=args.hf_repo,
+            output_dir=args.output_dir,
+            hf_path_prefix=args.hf_path_prefix,
+            delete_after_upload=(not args.no_delete_after_upload),
+            max_pending_uploads=args.max_pending_uploads,
+        )
+        stats = augment_shar_multi_turn(
+            shar_dir=args.shar_dir,
+            output_dir=args.output_dir,
+            audio_format=args.audio_format,
+            shard_size=args.shard_size,
+            max_hours=args.max_hours,
+            max_samples=args.max_samples,
+            min_turns=args.min_turns,
+            max_turns=args.max_turns,
+            min_turn_duration_sec=args.min_turn_duration,
+            max_turn_duration_sec=args.max_turn_duration,
+            min_duration_sec=args.min_duration,
+            max_duration_sec=args.max_duration,
+            gap_sec_range=(args.gap_min_sec, args.gap_max_sec),
+            fade_sec=args.fade_sec,
+            normalize_rms=(not args.no_normalize_rms),
+            target_rms=args.target_rms,
+            max_gain_db=args.max_gain_db,
+            pool_size=args.pool_size,
+            repeat_source=args.repeat_source,
+            max_source_passes=args.max_source_passes,
+            shuffle_shards=(not args.no_shuffle_shards),
+            balance_alpha=args.balance_alpha,
+            corpus_weights=args.corpus_weights,
+            text_mode=args.text_mode,
+            numbers_to_words=(False if args.no_numbers_to_words else None),
+            tokenizer=tok,
+            filter_ctc_invalid=args.filter_ctc_invalid,
+            seed=args.seed,
+            uploader=uploader,
+            keep_cuts_local=args.keep_cuts_local,
+            shard_offset=args.shard_offset,
+        )
+        print(json.dumps(stats), flush=True)
+    elif args.command == "augment-noise":
+        tok = IndonesianBPETokenizer(args.tokenizer) if args.tokenizer else None
+        uploader = _maybe_create_uploader(
+            hf_repo=args.hf_repo,
+            output_dir=args.output_dir,
+            hf_path_prefix=args.hf_path_prefix,
+            delete_after_upload=(not args.no_delete_after_upload),
+            max_pending_uploads=args.max_pending_uploads,
+        )
+        stats = augment_shar_noise(
+            shar_dir=args.shar_dir,
+            output_dir=args.output_dir,
+            musan_dir=args.musan_dir,
+            musan_subsets=args.musan_subsets,
+            download_musan=args.download_musan,
+            download_dir=args.download_dir,
+            noise_bank=args.noise_bank,
+            audio_format=args.audio_format,
+            shard_size=args.shard_size,
+            max_hours=args.max_hours,
+            max_samples=args.max_samples,
+            min_duration_sec=args.min_duration,
+            max_duration_sec=args.max_duration,
+            snr_range=(args.snr_min_db, args.snr_max_db),
+            peak_limit=args.peak_limit,
+            id_prefix=args.id_prefix,
+            repeat_source=args.repeat_source,
+            max_source_passes=args.max_source_passes,
+            shuffle_shards=(not args.no_shuffle_shards),
+            balance_alpha=args.balance_alpha,
+            corpus_weights=args.corpus_weights,
+            text_mode=args.text_mode,
+            numbers_to_words=(False if args.no_numbers_to_words else None),
+            tokenizer=tok,
+            filter_ctc_invalid=args.filter_ctc_invalid,
+            seed=args.seed,
+            uploader=uploader,
+            keep_cuts_local=args.keep_cuts_local,
+            shard_offset=args.shard_offset,
+        )
+        print(json.dumps(stats), flush=True)
 
 
 if __name__ == "__main__":

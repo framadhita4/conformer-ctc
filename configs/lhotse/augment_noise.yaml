@@ -1,0 +1,15 @@
+defaults:
+  - default_schema
+  - _self_
+
+action: augment-noise
+min_duration_sec: 0.5
+max_duration_sec: 25.0
+max_hours: 300.0
+text_mode: pnc
+musan_subsets:
+  - noise
+  - music
+snr_min_db: 0.0
+snr_max_db: 20.0
+id_prefix: ns

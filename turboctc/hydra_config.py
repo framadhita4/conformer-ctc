@@ -85,6 +85,35 @@ class LhotsePrepConfig:
     shard_offset: int = 0
     resume: bool = False
 
+    # Multi-turn speech Shar augmentation (`action="augment-multi-turn"`)
+    min_turns: int = 2
+    max_turns: int = 4
+    min_turn_duration_sec: float = 0.5
+    max_turn_duration_sec: float = 10.0
+    gap_min_sec: float = 0.15
+    gap_max_sec: float = 0.8
+    fade_sec: float = 0.005
+    normalize_rms: bool = True
+    target_rms: float = 0.08
+    max_gain_db: float = 18.0
+    pool_size: int = 256
+    repeat_source: Optional[bool] = None
+    max_source_passes: int = 100
+    shuffle_shards: bool = True
+    balance_alpha: Optional[float] = 0.8
+    corpus_weights: Optional[str] = None
+
+    # Basic speech + MUSAN noise Shar augmentation (`action="augment-noise"`)
+    musan_dir: Optional[str] = None
+    musan_subsets: Tuple[str, ...] = ("noise", "music")
+    download_musan: bool = False
+    download_dir: Optional[str] = None
+    noise_bank: Optional[str] = None
+    snr_min_db: float = 0.0
+    snr_max_db: float = 20.0
+    peak_limit: float = 0.99
+    id_prefix: str = "ns"
+
 
 @dataclass
 class Stage1HydraConfig:

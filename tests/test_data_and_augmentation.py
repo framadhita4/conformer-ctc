@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import random
 import tarfile
 import tempfile
 import unittest
@@ -182,6 +183,87 @@ class TestDataAndAugmentation(unittest.TestCase):
                 warnings.simplefilter("always")
                 with self.assertRaises(RuntimeError):
                     list(bad_ds)
+
+    def test_compose_multi_turn_speech_concatenates_with_gaps_and_normalizes(self):
+        from turboctc.augmentation.multi_turn import MultiTurnTurn, compose_multi_turn_speech
+
+        sr16 = 16000
+        sr8 = 8000
+        t1 = np.arange(int(1.0 * sr16), dtype=np.float32) / sr16
+        t2 = np.arange(int(1.2 * sr16), dtype=np.float32) / sr16
+        t3 = np.arange(int(0.8 * sr8), dtype=np.float32) / sr8
+
+        quiet_wav = (1e-4 * np.sin(2 * np.pi * 220.0 * t1)).astype(np.float32)
+        mid_wav = (0.2 * np.sin(2 * np.pi * 330.0 * t2)).astype(np.float32)
+        loud_8k_wav = (0.95 * np.sin(2 * np.pi * 440.0 * t3)).astype(np.float32)
+
+        turns = [
+            MultiTurnTurn(waveform=quiet_wav, text="Halo dunia!", sample_rate=sr16, source_group="spk_a"),
+            MultiTurnTurn(waveform=mid_wav, text="Apa kabar?", sample_rate=sr16, source_group="spk_b"),
+            MultiTurnTurn(waveform=loud_8k_wav, text="Baik.", sample_rate=sr8, source_group="spk_c"),
+        ]
+
+        res_pnc = compose_multi_turn_speech(
+            turns,
+            sample_rate=16000,
+            gap_sec_range=(0.2, 0.5),
+            fade_sec=0.005,
+            normalize_rms=True,
+            target_rms=0.08,
+            max_gain_db=18.0,
+            peak_limit=0.99,
+            text_mode="pnc",
+            rng=random.Random(123),
+        )
+        self.assertEqual(res_pnc.sample_rate, 16000)
+        self.assertEqual(res_pnc.text, "Halo dunia! Apa kabar? Baik.")
+        self.assertEqual(len(res_pnc.segments), 3)
+        self.assertAlmostEqual(res_pnc.duration, len(res_pnc.waveform) / 16000.0, places=5)
+        self.assertLessEqual(float(np.abs(res_pnc.waveform).max()), 0.99 + 1e-6)
+
+        for idx, seg in enumerate(res_pnc.segments):
+            self.assertGreater(seg.duration, 0.5)
+            if idx > 0:
+                prev_end = res_pnc.segments[idx - 1].start + res_pnc.segments[idx - 1].duration
+                gap = seg.start - prev_end
+                self.assertGreaterEqual(gap, 0.2 - 1e-3)
+                self.assertLessEqual(gap, 0.5 + 1e-3)
+
+        # Quiet turn should be amplified (within max_gain_db=18 dB -> ~7.94x)
+        seg0_samples = res_pnc.waveform[: int(round(res_pnc.segments[0].duration * 16000))]
+        self.assertGreater(float(np.sqrt(np.mean(seg0_samples**2))), float(np.sqrt(np.mean(quiet_wav**2))) * 2.0)
+
+        res_lc = compose_multi_turn_speech(
+            turns,
+            sample_rate=16000,
+            gap_sec_range=(0.15, 0.3),
+            text_mode="lowercase",
+            rng=random.Random(123),
+        )
+        self.assertEqual(res_lc.text, "halo dunia apa kabar baik")
+
+    def test_compose_multi_turn_speech_validation_and_edge_cases(self):
+        from turboctc.augmentation.multi_turn import MultiTurnTurn, compose_multi_turn_speech
+
+        wav = np.ones(8000, dtype=np.float32) * 0.1
+        with self.assertRaises(ValueError):
+            compose_multi_turn_speech([])
+        with self.assertRaises(ValueError):
+            compose_multi_turn_speech([MultiTurnTurn(waveform=wav, text="halo")], gap_sec_range=(-0.1, 0.2))
+        with self.assertRaises(ValueError):
+            compose_multi_turn_speech([MultiTurnTurn(waveform=wav, text="halo")], gap_sec_range=(0.5, 0.2))
+        with self.assertRaises(ValueError):
+            compose_multi_turn_speech([MultiTurnTurn(waveform=np.zeros(0, dtype=np.float32), text="halo")])
+        with self.assertRaises(ValueError):
+            compose_multi_turn_speech([MultiTurnTurn(waveform=wav, text="   ")])
+
+        single = compose_multi_turn_speech(
+            [MultiTurnTurn(waveform=torch.from_numpy(wav), text="satu giliran")],
+            sample_rate=16000,
+        )
+        self.assertEqual(len(single.segments), 1)
+        self.assertEqual(single.text, "satu giliran")
+        self.assertAlmostEqual(single.duration, 0.5, places=4)
 
 
 if __name__ == "__main__":

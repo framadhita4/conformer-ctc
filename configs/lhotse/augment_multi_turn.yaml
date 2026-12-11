@@ -1,0 +1,9 @@
+defaults:
+  - default_schema
+  - _self_
+
+action: augment-multi-turn
+min_duration_sec: 1.0
+max_duration_sec: 25.0
+max_hours: null
+text_mode: pnc

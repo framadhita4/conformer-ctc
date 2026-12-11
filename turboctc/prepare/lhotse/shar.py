@@ -1,14 +1,28 @@
 """Lhotse Shar export, WebDataset-to-Shar streaming, and HF Shar upload helpers."""
 
+import io
 import json
 import os
 import tempfile
 from typing import Any, Dict, List, Optional, Sequence
 
+import numpy as np
+import soundfile as sf
+
 from turboctc.data.lhotse import _HF_SHAR_INDEX_FILENAME, _require_lhotse
 from turboctc.data.streaming import open_tar_stream, resolve_shard_urls
 from turboctc.prepare.io import HFShardUploader
-from turboctc.preprocessing.audio import AUDIO_EXT_SET, decode_audio_to_float32_mono
+from turboctc.preprocessing.audio import AUDIO_EXT_SET, array_to_16k_flac, decode_audio_to_float32_mono
+
+
+def encode_waveform_bytes(wav: np.ndarray, sample_rate: int, audio_format: str) -> bytes:
+    """Encode a 1D mono float32 waveform into FLAC or WAV bytes for Lhotse Shar writing."""
+    fmt = audio_format.strip().lower()
+    if fmt == "flac":
+        return array_to_16k_flac(wav, sr=sample_rate, target_sr=sample_rate)
+    buf = io.BytesIO()
+    sf.write(buf, wav, sample_rate, format="WAV")
+    return buf.getvalue()
 
 
 def export_lhotse_shar(

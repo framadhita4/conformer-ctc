@@ -48,20 +48,24 @@ def _write_cut_bytes_to_shar(
     *,
     utt_id: str,
     dur: float,
-    sup: Any,
+    sup: Optional[Any] = None,
+    supervisions: Optional[List[Any]] = None,
     custom: Dict[str, Any],
     audio_bytes: bytes,
     audio_format: str,
+    sample_rate: int = 16000,
 ) -> None:
-    """Write pre-encoded 16kHz FLAC bytes directly to Shar tar+cuts without decode/re-encode."""
-    if audio_format == "flac" and "recording" in getattr(writer, "writers", {}):
+    """Write pre-encoded audio bytes directly to Shar tar+cuts without decode/re-encode."""
+    sups = list(supervisions) if supervisions is not None else ([sup] if sup is not None else [])
+    fmt = audio_format.strip().lower()
+    if fmt == "flac" and "recording" in getattr(writer, "writers", {}):
         from lhotse.shar.utils import to_shar_placeholder
         from lhotse.utils import fastcopy
 
         rec_stub = lhotse.Recording(
             id=utt_id,
-            sampling_rate=16000,
-            num_samples=max(1, int(round(dur * 16000))),
+            sampling_rate=sample_rate,
+            num_samples=max(1, int(round(dur * sample_rate))),
             duration=dur,
             sources=[lhotse.AudioSource(type="memory", channels=[0], source=b"")],
         )
@@ -71,14 +75,14 @@ def _write_cut_bytes_to_shar(
             duration=dur,
             channel=0,
             recording=rec_stub,
-            supervisions=[sup],
+            supervisions=sups,
             custom=custom,
         )
         shar_rec = to_shar_placeholder(rec_stub, cut)
         cut = fastcopy(cut, start=0, recording=shar_rec)
         rec_meta_bytes = json.dumps(shar_rec.to_dict()).encode("utf-8")
         tar_w = writer.writers["recording"].tar_writer
-        tar_w.write(f"{utt_id}.{audio_format}", io.BytesIO(audio_bytes))
+        tar_w.write(f"{utt_id}.{fmt}", io.BytesIO(audio_bytes))
         tar_w.write(f"{utt_id}.json", io.BytesIO(rec_meta_bytes), count=False)
         writer.writers["cuts"].write(cut)
         return
@@ -90,7 +94,7 @@ def _write_cut_bytes_to_shar(
         duration=dur,
         channel=0,
         recording=rec,
-        supervisions=[sup],
+        supervisions=sups,
         custom=custom,
     )
     writer.write(cut)

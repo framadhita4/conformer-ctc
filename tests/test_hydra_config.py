@@ -185,6 +185,108 @@ class TestHydraConfig(unittest.TestCase):
             run_from_hydra_config(prep_cfg)
             self.assertTrue(os.path.exists(sub_out))
 
+    def test_run_lhotse_augment_multi_turn_via_hydra_config(self):
+        from lhotse import CutSet, MonoCut, Recording, SupervisionSegment
+        from turboctc.hydra_config import LhotsePrepConfig
+        from turboctc.prepare.lhotse import export_lhotse_shar
+
+        preset_cfg = compose_hydra_config("lhotse_prep", ["lhotse=augment_multi_turn"])
+        preset_dc = to_dataclass(preset_cfg.lhotse, LhotsePrepConfig)
+        self.assertEqual(preset_dc.action, "augment-multi-turn")
+        self.assertEqual(preset_dc.min_duration_sec, 1.0)
+        self.assertEqual(preset_dc.max_duration_sec, 25.0)
+        self.assertIsNone(preset_dc.max_hours)
+        self.assertEqual(preset_dc.text_mode, "pnc")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cuts = []
+            for idx, prefix in enumerate(("spkA", "spkB", "spkC")):
+                utt_id = f"{prefix}-0"
+                wav_path = os.path.join(tmpdir, f"{utt_id}.wav")
+                sf.write(wav_path, np.zeros(16000 * 2, dtype=np.float32), 16000)
+                rec = Recording.from_file(wav_path, recording_id=utt_id)
+                sup = SupervisionSegment(
+                    id=utt_id,
+                    recording_id=utt_id,
+                    start=0.0,
+                    duration=2.0,
+                    text=f"Halo pembicara {idx}.",
+                )
+                cuts.append(MonoCut(id=utt_id, start=0.0, duration=2.0, channel=0, recording=rec, supervisions=[sup]))
+
+            shar_in = os.path.join(tmpdir, "shar_in")
+            export_lhotse_shar(CutSet.from_cuts(cuts), output_dir=shar_in, audio_format="flac", shard_size=10)
+
+            shar_out = os.path.join(tmpdir, "shar_mt_out")
+            mt_cfg = compose_hydra_config(
+                "lhotse_prep",
+                [
+                    "lhotse.action=augment-multi-turn",
+                    f"lhotse.shar_dir={shar_in}",
+                    f"lhotse.output_dir={shar_out}",
+                    "lhotse.min_turns=2",
+                    "lhotse.max_turns=2",
+                    "lhotse.min_duration_sec=1.0",
+                    "lhotse.max_duration_sec=25.0",
+                    f"lhotse.max_hours={10.0 / 3600.0}",
+                    "lhotse.text_mode=pnc",
+                ],
+            )
+            run_from_hydra_config(mt_cfg)
+            self.assertTrue(os.path.exists(shar_out))
+            self.assertTrue(any(f.startswith("cuts.") for f in os.listdir(shar_out)))
+            self.assertTrue(any(f.startswith("recording.") and f.endswith(".tar") for f in os.listdir(shar_out)))
+
+    def test_run_lhotse_augment_noise_via_hydra_config(self):
+        from lhotse import CutSet, MonoCut, Recording, SupervisionSegment
+        from turboctc.hydra_config import LhotsePrepConfig
+        from turboctc.prepare.lhotse import export_lhotse_shar
+
+        preset_cfg = compose_hydra_config("lhotse_prep", ["lhotse=augment_noise"])
+        preset_dc = to_dataclass(preset_cfg.lhotse, LhotsePrepConfig)
+        self.assertEqual(preset_dc.action, "augment-noise")
+        self.assertEqual(preset_dc.min_duration_sec, 0.5)
+        self.assertEqual(preset_dc.max_duration_sec, 25.0)
+        self.assertEqual(preset_dc.max_hours, 300.0)
+        self.assertEqual(preset_dc.text_mode, "pnc")
+        self.assertEqual(preset_dc.musan_subsets, ("noise", "music"))
+        self.assertEqual(preset_dc.id_prefix, "ns")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_path = os.path.join(tmpdir, "u0.wav")
+            sf.write(wav_path, np.ones(16000 * 2, dtype=np.float32) * 0.2, 16000)
+            rec = Recording.from_file(wav_path, recording_id="u0")
+            sup = SupervisionSegment(id="u0", recording_id="u0", start=0.0, duration=2.0, text="Halo dunia.")
+            shar_in = os.path.join(tmpdir, "shar_in")
+            export_lhotse_shar(
+                CutSet.from_cuts([MonoCut(id="u0", start=0.0, duration=2.0, channel=0, recording=rec, supervisions=[sup])]),
+                output_dir=shar_in,
+                audio_format="flac",
+                shard_size=10,
+            )
+
+            musan_dir = os.path.join(tmpdir, "musan")
+            os.makedirs(os.path.join(musan_dir, "noise"), exist_ok=True)
+            os.makedirs(os.path.join(musan_dir, "music"), exist_ok=True)
+            sf.write(os.path.join(musan_dir, "noise", "n.wav"), np.ones(16000 * 2, dtype=np.float32) * 0.1, 16000)
+            sf.write(os.path.join(musan_dir, "music", "m.wav"), np.ones(16000 * 2, dtype=np.float32) * 0.1, 16000)
+
+            shar_out = os.path.join(tmpdir, "shar_noise_hydra")
+            cfg = compose_hydra_config(
+                "lhotse_prep",
+                [
+                    "lhotse=augment_noise",
+                    f"lhotse.shar_dir={shar_in}",
+                    f"lhotse.output_dir={shar_out}",
+                    f"lhotse.musan_dir={musan_dir}",
+                    f"lhotse.max_hours={5.0 / 3600.0}",
+                ],
+            )
+            run_from_hydra_config(cfg)
+            self.assertTrue(os.path.exists(shar_out))
+            self.assertTrue(any(f.startswith("cuts.") for f in os.listdir(shar_out)))
+            self.assertTrue(any(f.startswith("recording.") and f.endswith(".tar") for f in os.listdir(shar_out)))
+
     def test_is_hydra_argv_and_module_dispatch(self):
         self.assertTrue(is_hydra_argv(["model=indonesian_41m", "train.total_steps=5"]))
         self.assertTrue(is_hydra_argv(["--config-name", "stage1"]))

@@ -1649,7 +1649,7 @@ class TestLhotseIntegration(unittest.TestCase):
                 hf_hub_download=_fake_hf_hub_download,
             )
             with mock.patch.dict("sys.modules", {"huggingface_hub": fake_hf}), mock.patch(
-                "turboctc.data.lhotse._should_use_hf_hub_fast_download",
+                "turboctc.data.lhotse.hf_cache._should_use_hf_hub_fast_download",
                 return_value=True,
             ):
                 ok = _try_hf_hub_download_to_cache(
@@ -1879,6 +1879,566 @@ class TestLhotseIntegration(unittest.TestCase):
             _suppress_hf_hub_output(fake_hf)
             self.assertIsNone(os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS"))
             self.assertEqual(calls, [])
+
+    def test_augment_shar_multi_turn_distinct_groups_and_stage3_dataloader(self):
+        from turboctc.augmentation.waveform import RobustDistortionPipeline
+        from turboctc.prepare.lhotse import augment_shar_multi_turn
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            def _make_shar(name: str, prefix: str, dataset_tag: str, texts: list[str]) -> str:
+                cuts = []
+                wav_dir = os.path.join(tmpdir, f"raw_{name}")
+                lhotse, _ = __import__("turboctc.data.lhotse", fromlist=["_require_lhotse"])._require_lhotse()
+                for idx, txt in enumerate(texts):
+                    utt_id = f"{prefix}-{idx}"
+                    wav_path = os.path.join(wav_dir, f"{utt_id}.wav")
+                    _write_sine_wav(wav_path, 2.0, sr=16000)
+                    rec = lhotse.Recording.from_file(wav_path, recording_id=utt_id)
+                    sup = lhotse.SupervisionSegment(
+                        id=utt_id,
+                        recording_id=utt_id,
+                        start=0.0,
+                        duration=2.0,
+                        channel=0,
+                        language="id",
+                        text=txt,
+                    )
+                    cuts.append(
+                        lhotse.MonoCut(
+                            id=utt_id,
+                            start=0.0,
+                            duration=2.0,
+                            channel=0,
+                            recording=rec,
+                            supervisions=[sup],
+                            custom={"dataset": dataset_tag},
+                        )
+                    )
+                shar_dir = os.path.join(tmpdir, name)
+                export_lhotse_shar(
+                    cuts=lhotse.CutSet.from_cuts(cuts),
+                    output_dir=shar_dir,
+                    audio_format="flac",
+                    shard_size=10,
+                )
+                return shar_dir
+
+            shar_a = _make_shar(
+                "shar_a",
+                "spkA",
+                "corpus_a",
+                ["Selamat pagi, semua!", "Kita mulai diskusi hari ini.", "Apakah suara saya jelas?", "Bagus sekali."],
+            )
+            shar_b = _make_shar(
+                "shar_b",
+                "spkB",
+                "corpus_b",
+                ["Halo, terdengar jelas.", "Saya setuju dengan idemu.", "Mari kita lanjutkan.", "Terima kasih banyak."],
+            )
+
+            out_shar = os.path.join(tmpdir, "shar_multi_turn")
+            stats = augment_shar_multi_turn(
+                shar_dir=f"{shar_a},{shar_b}",
+                output_dir=out_shar,
+                min_turns=2,
+                max_turns=3,
+                min_turn_duration_sec=0.5,
+                max_turn_duration_sec=10.0,
+                min_duration_sec=1.0,
+                max_duration_sec=25.0,
+                gap_sec_range=(0.15, 0.3),
+                text_mode="pnc",
+                shard_size=4,
+                seed=42,
+            )
+            self.assertGreaterEqual(stats["kept_cuts"], 2)
+            self.assertTrue(any(f.startswith("cuts.") for f in os.listdir(out_shar)))
+            self.assertTrue(any(f.startswith("recording.") and f.endswith(".tar") for f in os.listdir(out_shar)))
+
+            out_cuts = list(load_lhotse_cuts(shar_dir=out_shar))
+            self.assertEqual(len(out_cuts), stats["kept_cuts"])
+            for cut in out_cuts:
+                self.assertGreaterEqual(len(cut.supervisions), 2)
+                self.assertLessEqual(len(cut.supervisions), 3)
+                self.assertLessEqual(cut.duration, 25.0)
+                arr = cut.load_audio()
+                self.assertGreater(arr.shape[-1], 16000)
+                turns_meta = cut.custom.get("turns", [])
+                self.assertEqual(len(turns_meta), len(cut.supervisions))
+                for idx in range(1, len(turns_meta)):
+                    self.assertNotEqual(turns_meta[idx]["source_group"], turns_meta[idx - 1]["source_group"])
+
+            tok_path = train_tokenizer_from_lhotse(
+                output_prefix=os.path.join(tmpdir, "spm_mt"),
+                vocab_size=36,
+                shar_dir=out_shar,
+                text_mode="pnc",
+            )
+            tok = IndonesianBPETokenizer(tok_path)
+            loader, _ = build_lhotse_dataloader(
+                shar_dir=out_shar,
+                max_duration=180.0,
+                min_duration_sec=1.0,
+                max_duration_sec=25.0,
+                tokenizer=tok,
+                robust_pipeline=RobustDistortionPipeline(noise_prob=0.0, reverb_prob=0.0, bandwidth_prob=0.0, codec_prob=0.0),
+                text_mode="pnc",
+                num_workers=0,
+                pin_memory=False,
+            )
+            batch = next(iter(loader))
+            self.assertIn("clean_waveforms", batch)
+            self.assertIn("distorted_waveforms", batch)
+            self.assertIn("targets", batch)
+
+    def test_augment_shar_multi_turn_max_hours_multipass_and_edge_cases(self):
+        from turboctc.prepare.lhotse import augment_shar_multi_turn
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lhotse, _ = __import__("turboctc.data.lhotse", fromlist=["_require_lhotse"])._require_lhotse()
+            cuts = []
+            for idx in range(2):
+                utt_id = f"same-{idx}"
+                wav_path = os.path.join(tmpdir, "raw", f"{utt_id}.wav")
+                _write_sine_wav(wav_path, 2.0, sr=16000)
+                rec = lhotse.Recording.from_file(wav_path, recording_id=utt_id)
+                sup = lhotse.SupervisionSegment(
+                    id=utt_id,
+                    recording_id=utt_id,
+                    start=0.0,
+                    duration=2.0,
+                    channel=0,
+                    language="id",
+                    text=f"kalimat ke {idx}",
+                )
+                cuts.append(
+                    lhotse.MonoCut(
+                        id=utt_id,
+                        start=0.0,
+                        duration=2.0,
+                        channel=0,
+                        recording=rec,
+                        supervisions=[sup],
+                        custom={"dataset": "single_src"},
+                    )
+                )
+            shar_single = os.path.join(tmpdir, "shar_single")
+            export_lhotse_shar(
+                cuts=lhotse.CutSet.from_cuts(cuts),
+                output_dir=shar_single,
+                audio_format="flac",
+                shard_size=10,
+            )
+
+            out_cap = os.path.join(tmpdir, "shar_capped")
+            target_hours = 14.0 / 3600.0
+            stats = augment_shar_multi_turn(
+                shar_dir=shar_single,
+                output_dir=out_cap,
+                min_turns=2,
+                max_turns=2,
+                min_turn_duration_sec=0.5,
+                max_turn_duration_sec=10.0,
+                min_duration_sec=1.0,
+                max_duration_sec=25.0,
+                gap_sec_range=(0.1, 0.2),
+                max_hours=target_hours,
+                text_mode="lowercase",
+                seed=7,
+            )
+            self.assertGreaterEqual(stats["passes_completed"], 2)
+            self.assertGreaterEqual(stats["kept_cuts"], 3)
+            self.assertLessEqual(stats["kept_hours"], target_hours + 1e-4)
+
+            loaded_ids = [c.id for c in load_lhotse_cuts(shar_dir=out_cap)]
+            self.assertEqual(len(loaded_ids), len(set(loaded_ids)))
+
+            # Empty/all-filtered source Shar must terminate cleanly without looping
+            out_empty = os.path.join(tmpdir, "shar_empty")
+            empty_stats = augment_shar_multi_turn(
+                shar_dir=shar_single,
+                output_dir=out_empty,
+                min_turn_duration_sec=5.0,
+                max_turn_duration_sec=10.0,
+                max_hours=10.0 / 3600.0,
+            )
+            self.assertEqual(empty_stats["kept_cuts"], 0)
+            self.assertEqual(empty_stats["kept_hours"], 0.0)
+
+            # Impossible multi-turn duration target must terminate cleanly
+            out_impossible = os.path.join(tmpdir, "shar_impossible")
+            imp_stats = augment_shar_multi_turn(
+                shar_dir=shar_single,
+                output_dir=out_impossible,
+                min_turns=2,
+                max_turns=2,
+                min_turn_duration_sec=0.5,
+                max_turn_duration_sec=3.0,
+                min_duration_sec=1.0,
+                max_duration_sec=3.0,
+                max_hours=10.0 / 3600.0,
+            )
+            self.assertEqual(imp_stats["kept_cuts"], 0)
+            self.assertLessEqual(imp_stats["passes_completed"], 2)
+
+    def test_cli_augment_multi_turn(self):
+        import contextlib
+        import sys
+        from turboctc.prepare.lhotse import cli as lhotse_cli
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lhotse, _ = __import__("turboctc.data.lhotse", fromlist=["_require_lhotse"])._require_lhotse()
+            cuts = []
+            for idx, prefix in enumerate(("spkX", "spkY")):
+                utt_id = f"{prefix}-{idx}"
+                wav_path = os.path.join(tmpdir, "raw", f"{utt_id}.wav")
+                _write_sine_wav(wav_path, 2.0, sr=16000)
+                rec = lhotse.Recording.from_file(wav_path, recording_id=utt_id)
+                sup = lhotse.SupervisionSegment(
+                    id=utt_id,
+                    recording_id=utt_id,
+                    start=0.0,
+                    duration=2.0,
+                    channel=0,
+                    language="id",
+                    text=f"Halo dunia {idx}.",
+                )
+                cuts.append(
+                    lhotse.MonoCut(
+                        id=utt_id,
+                        start=0.0,
+                        duration=2.0,
+                        channel=0,
+                        recording=rec,
+                        supervisions=[sup],
+                    )
+                )
+            shar_in = os.path.join(tmpdir, "shar_in")
+            export_lhotse_shar(lhotse.CutSet.from_cuts(cuts), output_dir=shar_in, audio_format="flac", shard_size=10)
+
+            out_dir = os.path.join(tmpdir, "cli_mt_out")
+            buf = io.StringIO()
+            with mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "turboctc.prepare.lhotse",
+                    "augment-multi-turn",
+                    "--shar_dir",
+                    shar_in,
+                    "--output_dir",
+                    out_dir,
+                    "--min_turns",
+                    "2",
+                    "--max_turns",
+                    "2",
+                    "--max_duration",
+                    "25.0",
+                    "--max_hours",
+                    str(10.0 / 3600.0),
+                    "--text_mode",
+                    "pnc",
+                ],
+            ), contextlib.redirect_stdout(buf):
+                lhotse_cli.main()
+            payload = json.loads(buf.getvalue().strip())
+            self.assertGreaterEqual(payload["kept_cuts"], 2)
+            self.assertTrue(any(f.startswith("cuts.") for f in os.listdir(out_dir)))
+
+    def test_augment_shar_multi_turn_bounded_pool_and_sample_rate_wav(self):
+        from turboctc.prepare.lhotse import augment_shar_multi_turn
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lhotse, _ = __import__("turboctc.data.lhotse", fromlist=["_require_lhotse"])._require_lhotse()
+
+            # Build Shar with 20 unpairable 9.0s cuts + 6 pairable 2.0s cuts (min_turns=3, max_duration=25.0 -> 3*9=27 > 25)
+            cuts_mixed = []
+            for idx in range(26):
+                dur = 9.0 if idx < 20 else 2.0
+                utt_id = f"pool{idx % 4}-{idx}"
+                wav_path = os.path.join(tmpdir, "raw_pool", f"{utt_id}.wav")
+                _write_sine_wav(wav_path, dur, sr=8000)
+                rec = lhotse.Recording.from_file(wav_path, recording_id=utt_id)
+                sup = lhotse.SupervisionSegment(
+                    id=utt_id,
+                    recording_id=utt_id,
+                    start=0.0,
+                    duration=dur,
+                    channel=0,
+                    language="id",
+                    text=f"giliran ke {idx}",
+                )
+                cuts_mixed.append(
+                    lhotse.MonoCut(id=utt_id, start=0.0, duration=dur, channel=0, recording=rec, supervisions=[sup])
+                )
+
+            shar_pool = os.path.join(tmpdir, "shar_pool")
+            export_lhotse_shar(lhotse.CutSet.from_cuts(cuts_mixed), output_dir=shar_pool, audio_format="flac", shard_size=50)
+
+            out_8k_flac = os.path.join(tmpdir, "out_8k_flac")
+            stats_flac = augment_shar_multi_turn(
+                shar_dir=shar_pool,
+                output_dir=out_8k_flac,
+                audio_format="flac",
+                sample_rate=8000,
+                min_turns=3,
+                max_turns=3,
+                min_turn_duration_sec=0.5,
+                max_turn_duration_sec=10.0,
+                min_duration_sec=1.0,
+                max_duration_sec=25.0,
+                pool_size=16,
+                shuffle_shards=False,
+                text_mode="lowercase",
+                seed=42,
+            )
+            self.assertGreaterEqual(stats_flac["kept_cuts"], 2)
+            self.assertGreater(stats_flac["evicted_pool_cuts"], 0)
+            loaded_8k = list(load_lhotse_cuts(shar_dir=out_8k_flac))
+            for c in loaded_8k:
+                self.assertEqual(c.sampling_rate, 8000)
+
+            out_wav = os.path.join(tmpdir, "out_wav")
+            stats_wav = augment_shar_multi_turn(
+                shar_dir=shar_pool,
+                output_dir=out_wav,
+                audio_format="wav",
+                sample_rate=16000,
+                min_turns=2,
+                max_turns=2,
+                min_turn_duration_sec=0.5,
+                max_turn_duration_sec=10.0,
+                min_duration_sec=1.0,
+                max_duration_sec=25.0,
+                pool_size=16,
+                text_mode="lowercase",
+                seed=42,
+            )
+            self.assertGreaterEqual(stats_wav["kept_cuts"], 2)
+            loaded_wav = list(load_lhotse_cuts(shar_dir=out_wav))
+            self.assertEqual(loaded_wav[0].sampling_rate, 16000)
+            self.assertGreater(loaded_wav[0].load_audio().shape[-1], 16000)
+
+    def test_augment_shar_noise_musan_noise_and_music_unique_ids_and_hf_prefix(self):
+        from turboctc.prepare.lhotse import augment_shar_noise
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lhotse, _ = __import__("turboctc.data.lhotse", fromlist=["_require_lhotse"])._require_lhotse()
+            sr = 16000
+            t = np.arange(sr * 2, dtype=np.float32) / sr
+            clean_wav = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+
+            cuts = []
+            for idx in range(2):
+                utt_id = f"base-{idx}"
+                wav_path = os.path.join(tmpdir, "raw_speech", f"{utt_id}.wav")
+                os.makedirs(os.path.dirname(wav_path), exist_ok=True)
+                sf.write(wav_path, clean_wav, sr)
+                rec = lhotse.Recording.from_file(wav_path, recording_id=utt_id)
+                sup = lhotse.SupervisionSegment(
+                    id=utt_id,
+                    recording_id=utt_id,
+                    start=0.0,
+                    duration=2.0,
+                    channel=0,
+                    language="id",
+                    text=f"Halo Indonesia {idx}.",
+                )
+                cuts.append(
+                    lhotse.MonoCut(
+                        id=utt_id,
+                        start=0.0,
+                        duration=2.0,
+                        channel=0,
+                        recording=rec,
+                        supervisions=[sup],
+                        custom={"dataset": "gs2_id"},
+                    )
+                )
+
+            shar_in = os.path.join(tmpdir, "shar_basic")
+            export_lhotse_shar(lhotse.CutSet.from_cuts(cuts), output_dir=shar_in, audio_format="flac", shard_size=10)
+
+            musan_root = os.path.join(tmpdir, "musan")
+            os.makedirs(os.path.join(musan_root, "noise"), exist_ok=True)
+            os.makedirs(os.path.join(musan_root, "music"), exist_ok=True)
+            rng_np = np.random.default_rng(9)
+            sf.write(
+                os.path.join(musan_root, "noise", "n0.wav"),
+                (0.2 * rng_np.standard_normal(sr * 3)).astype(np.float32),
+                sr,
+            )
+            sf.write(
+                os.path.join(musan_root, "music", "m0.wav"),
+                (0.2 * np.sin(2.0 * np.pi * 523.25 * np.arange(sr * 3, dtype=np.float32) / sr)).astype(np.float32),
+                sr,
+            )
+
+            remote_root = os.path.join(tmpdir, "remote_hf")
+            os.makedirs(remote_root, exist_ok=True)
+
+            def _mirror_upload(local_path: str, path_in_repo: str) -> None:
+                dest = os.path.join(remote_root, path_in_repo)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copy2(local_path, dest)
+
+            out_dir = os.path.join(tmpdir, "shar_noise_out")
+            uploader = HFShardUploader(
+                repo_id="user/indo-asr-shar",
+                base_dir=out_dir,
+                delete_after_upload=False,
+                max_pending=2,
+                path_prefix="noise_300h",
+                upload_fn=_mirror_upload,
+            )
+            target_hours = 10.0 / 3600.0
+            stats = augment_shar_noise(
+                shar_dir=shar_in,
+                output_dir=out_dir,
+                musan_dir=musan_root,
+                musan_subsets=("noise", "music"),
+                max_hours=target_hours,
+                shard_size=2,
+                snr_range=(0.0, 20.0),
+                text_mode="pnc",
+                seed=11,
+                uploader=uploader,
+            )
+            self.assertGreaterEqual(stats["passes_completed"], 2)
+            self.assertGreaterEqual(stats["kept_cuts"], 3)
+            self.assertLessEqual(stats["kept_hours"], target_hours + 1e-4)
+
+            hf_noise_dir = os.path.join(remote_root, "noise_300h")
+            self.assertTrue(os.path.exists(os.path.join(hf_noise_dir, "shar_index.json")))
+            self.assertTrue(any(f.startswith("cuts.") for f in os.listdir(hf_noise_dir)))
+
+            out_cuts = list(load_lhotse_cuts(shar_dir=out_dir))
+            cut_ids = [c.id for c in out_cuts]
+            self.assertEqual(len(cut_ids), len(set(cut_ids)))
+            seen_sources = set()
+            for cut in out_cuts:
+                self.assertTrue(cut.id.startswith("ns_"))
+                self.assertFalse(cut.id.startswith("mt_"))
+                seen_sources.add(cut.custom["noise_source"])
+                self.assertGreaterEqual(cut.custom["snr_db"], 0.0)
+                self.assertLessEqual(cut.custom["snr_db"], 20.0)
+                arr = cut.load_audio().reshape(-1)
+                self.assertLessEqual(float(np.abs(arr).max()), 0.99 + 1e-5)
+                self.assertFalse(np.allclose(arr, clean_wav, atol=1e-3))
+
+            self.assertIn("musan_noise", seen_sources)
+            self.assertIn("musan_music", seen_sources)
+
+    def test_augment_shar_noise_validation_and_empty_source(self):
+        from turboctc.prepare.lhotse import augment_shar_noise
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lhotse, _ = __import__("turboctc.data.lhotse", fromlist=["_require_lhotse"])._require_lhotse()
+            wav_path = os.path.join(tmpdir, "raw.wav")
+            _write_sine_wav(wav_path, 2.0, sr=16000)
+            rec = lhotse.Recording.from_file(wav_path, recording_id="u0")
+            sup = lhotse.SupervisionSegment(id="u0", recording_id="u0", start=0.0, duration=2.0, text="halo dunia")
+            shar_in = os.path.join(tmpdir, "shar_in")
+            export_lhotse_shar(
+                lhotse.CutSet.from_cuts([lhotse.MonoCut(id="u0", start=0.0, duration=2.0, channel=0, recording=rec, supervisions=[sup])]),
+                output_dir=shar_in,
+                audio_format="flac",
+                shard_size=10,
+            )
+
+            with self.assertRaises(ValueError):
+                augment_shar_noise(shar_dir=shar_in, output_dir=os.path.join(tmpdir, "o1"))
+
+            empty_noise = os.path.join(tmpdir, "empty_noise")
+            os.makedirs(empty_noise, exist_ok=True)
+            with self.assertRaises(ValueError):
+                augment_shar_noise(shar_dir=shar_in, output_dir=os.path.join(tmpdir, "o2"), musan_dir=empty_noise)
+
+            noise_dir = os.path.join(tmpdir, "noise_ok")
+            _write_sine_wav(os.path.join(noise_dir, "n.wav"), 2.0, sr=16000)
+
+            empty_stats = augment_shar_noise(
+                shar_dir=shar_in,
+                output_dir=os.path.join(tmpdir, "o_empty"),
+                noise_bank=noise_dir,
+                min_duration_sec=10.0,
+                max_duration_sec=20.0,
+                max_hours=5.0 / 3600.0,
+            )
+            self.assertEqual(empty_stats["kept_cuts"], 0)
+
+            out_off = os.path.join(tmpdir, "o_off")
+            off_stats = augment_shar_noise(
+                shar_dir=shar_in,
+                output_dir=out_off,
+                noise_bank=noise_dir,
+                max_samples=1,
+                shard_offset=5,
+            )
+            self.assertEqual(off_stats["kept_cuts"], 1)
+            off_cuts = list(load_lhotse_cuts(shar_dir=out_off))
+            self.assertTrue(off_cuts[0].id.startswith("ns_o0005_"))
+
+    def test_cli_augment_noise(self):
+        import contextlib
+        import sys
+        from turboctc.prepare.lhotse import cli as lhotse_cli
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lhotse, _ = __import__("turboctc.data.lhotse", fromlist=["_require_lhotse"])._require_lhotse()
+            wav_path = os.path.join(tmpdir, "raw", "u0.wav")
+            _write_sine_wav(wav_path, 2.0, sr=16000)
+            rec = lhotse.Recording.from_file(wav_path, recording_id="u0")
+            sup = lhotse.SupervisionSegment(
+                id="u0",
+                recording_id="u0",
+                start=0.0,
+                duration=2.0,
+                channel=0,
+                language="id",
+                text="Halo dunia.",
+            )
+            shar_in = os.path.join(tmpdir, "shar_in")
+            export_lhotse_shar(
+                lhotse.CutSet.from_cuts([lhotse.MonoCut(id="u0", start=0.0, duration=2.0, channel=0, recording=rec, supervisions=[sup])]),
+                output_dir=shar_in,
+                audio_format="flac",
+                shard_size=10,
+            )
+
+            musan_dir = os.path.join(tmpdir, "musan")
+            os.makedirs(os.path.join(musan_dir, "noise"), exist_ok=True)
+            os.makedirs(os.path.join(musan_dir, "music"), exist_ok=True)
+            _write_sine_wav(os.path.join(musan_dir, "noise", "n0.wav"), 2.0, sr=16000)
+            _write_sine_wav(os.path.join(musan_dir, "music", "m0.wav"), 2.0, sr=16000)
+
+            out_dir = os.path.join(tmpdir, "cli_noise_out")
+            buf = io.StringIO()
+            with mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "turboctc.prepare.lhotse",
+                    "augment-noise",
+                    "--shar_dir",
+                    shar_in,
+                    "--output_dir",
+                    out_dir,
+                    "--musan_dir",
+                    musan_dir,
+                    "--musan_subsets",
+                    "noise",
+                    "music",
+                    "--max_hours",
+                    str(6.0 / 3600.0),
+                    "--text_mode",
+                    "pnc",
+                ],
+            ), contextlib.redirect_stdout(buf):
+                lhotse_cli.main()
+            payload = json.loads(buf.getvalue().strip())
+            self.assertGreaterEqual(payload["kept_cuts"], 2)
+            self.assertTrue(any(f.startswith("cuts.") for f in os.listdir(out_dir)))
 
 
 if __name__ == "__main__":

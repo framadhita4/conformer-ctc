@@ -346,7 +346,7 @@ Sumber: [hydra_config.py](file:///home/framadhita/Documents/Projects/personal/co
 
 | Key                              | Tipe              | Default                                      | Deskripsi                                                                 |
 | :------------------------------- | :---------------- | :------------------------------------------- | :------------------------------------------------------------------------ |
-| `lhotse.action`                  | `str`             | `"subset"`                                   | Aksi: `"prepare-gs2"`, `"subset"`, `"to-shar"`, `"export-hf-shar"`, `"restore-pnc"`, atau `"train-tokenizer"`. |
+| `lhotse.action`                  | `str`             | `"subset"`                                   | Aksi: `"prepare-gs2"`, `"subset"`, `"to-shar"`, `"export-hf-shar"`, `"restore-pnc"`, `"augment-multi-turn"`, `"augment-noise"`, atau `"train-tokenizer"`. |
 | `lhotse.corpus_dir`              | `Optional[str]`   | `None`                                       | Direktori root GigaSpeech 2 (wajib untuk `prepare-gs2`).                  |
 | `lhotse.output_dir`              | `str`             | `"data/lhotse_gs2"`                          | Direktori output untuk `prepare-gs2` dan `to-shar`.                       |
 | `lhotse.languages`               | `Tuple[str, ...]` | `("id",)`                                    | Daftar bahasa GigaSpeech 2 (`th`, `id`, `vi`).                            |
@@ -386,6 +386,23 @@ Sumber: [hydra_config.py](file:///home/framadhita/Documents/Projects/personal/co
 | `lhotse.keep_cuts_local`         | `bool`            | `False`                                      | Hapus `recording.*.tar` setelah upload tetapi simpan `cuts.*.jsonl.gz`.   |
 | `lhotse.max_pending_uploads`     | `int`             | `2`                                          | Antrean maksimum file shard sebelum memberi backpressure ke penulis Shar. |
 | `lhotse.shard_offset`            | `int`             | `0`                                          | Indeks awal penomoran shard Shar (untuk paralel `--hf_slice`).            |
+| `lhotse.min_turns`               | `int`             | `2`                                          | Jumlah giliran pembicara minimum per audio multi-turn (`augment-multi-turn`). |
+| `lhotse.max_turns`               | `int`             | `4`                                          | Jumlah giliran pembicara maksimum per audio multi-turn (`augment-multi-turn`). |
+| `lhotse.min_turn_duration_sec`   | `float`           | `0.5`                                        | Durasi minimum tiap giliran sumber (detik).                               |
+| `lhotse.max_turn_duration_sec`   | `float`           | `10.0`                                       | Durasi maksimum tiap giliran sumber (detik).                              |
+| `lhotse.gap_min_sec`             | `float`           | `0.15`                                       | Jeda hening minimum antar giliran pembicara (detik).                      |
+| `lhotse.gap_max_sec`             | `float`           | `0.8`                                        | Jeda hening maksimum antar giliran pembicara (detik).                     |
+| `lhotse.normalize_rms`           | `bool`            | `True`                                       | Samakan kekerasan (RMS) antar giliran sebelum digabung.                   |
+| `lhotse.pool_size`               | `int`             | `256`                                        | Ukuran buffer kandidat giliran untuk menghindari sumber berulang berurutan. |
+| `lhotse.repeat_source`           | `Optional[bool]`  | `None`                                       | Ulangi iterasi Shar sumber (`None` = otomatis `True` jika `max_hours`/`max_samples` diisi). |
+| `lhotse.max_source_passes`       | `int`             | `100`                                        | Batas maksimum pengulangan pass Shar sumber saat mengejar `max_hours`.    |
+| `lhotse.musan_dir`               | `Optional[str]`   | `None`                                       | Direktori MUSAN lokal (`augment-noise`).                                  |
+| `lhotse.musan_subsets`           | `Tuple[str, ...]` | `("noise", "music")`                         | Subset MUSAN yang dipakai (`noise`, `music`, `speech`).                   |
+| `lhotse.download_musan`          | `bool`            | `False`                                      | Unduh arsip MUSAN OpenSLR jika `musan_dir` kosong.                        |
+| `lhotse.noise_bank`              | `Optional[str]`   | `None`                                       | Path bank noise alternatif (folder, `.pt`, atau `.jsonl`).                |
+| `lhotse.snr_min_db`              | `float`           | `0.0`                                        | Batas bawah SNR (dB) untuk pencampuran noise (`augment-noise`).           |
+| `lhotse.snr_max_db`              | `float`           | `20.0`                                       | Batas atas SNR (dB) untuk pencampuran noise (`augment-noise`).            |
+| `lhotse.id_prefix`               | `str`             | `"ns"`                                       | Prefix ID cut unik (`augment-noise`, terpisah dari `mt` multi-turn).      |
 
 ---
 
@@ -575,6 +592,14 @@ Mengekspor langsung dari Hugging Face (`gs2`, `cv`, `yodas`) ke direktori Lhotse
 #### Subcommand `restore-pnc`
 
 Menjalankan restorasi P&C batched (`Horizon-Labs/multilingual-punctuation-truecase-small`) pada `--cuts` atau `--shar_dir` (`cuts.*.jsonl.gz` diperbarui atomik tanpa menyentuh audio `.tar`), mendukung `--pnc_mode`, `--pnc_cache_db`, `--pnc_batch_size`, `--no_numbers_to_words`, serta `--hf_repo` dan `--hf_path_prefix` untuk mengunggah ulang `cuts.*.jsonl.gz` dan `shar_index.json` yang telah diperbarui.
+
+#### Subcommand `augment-multi-turn`
+
+Membaca Lhotse Shar yang sudah ada (`--shar_dir`, mendukung comma-list lokal atau `hf://`) lalu menggabungkan beberapa giliran pembicara (`--min_turns`, `--max_turns`) dengan jeda hening (`--gap_min_sec`, `--gap_max_sec`) dan normalisasi RMS (`--no_normalize_rms` untuk menonaktifkan) menjadi Lhotse Shar multi-turn baru di `--output_dir`. Mendukung batas volume output lewat `--max_hours` (mis. `1200`) dan `--max_samples` (secara otomatis mengulang pass sumber dengan seed acak baru hingga target jam tercapai, dikontrol oleh `--repeat_source` / `--no_repeat_source` dan `--max_source_passes`), batas durasi `--min_duration` / `--max_duration`, `--text_mode`, serta streaming upload HF (`--hf_repo`, `--hf_path_prefix`, `--keep_cuts_local`, `--shard_offset`). Untuk mode Hydra, gunakan preset `lhotse=augment_multi_turn` agar default `min_duration_sec=1.0`, `max_duration_sec=25.0`, `max_hours=null`, dan `text_mode=pnc` aktif otomatis.
+
+#### Subcommand `augment-noise`
+
+Membaca Lhotse Shar dasar (`--shar_dir`, lokal atau `hf://`) lalu mencampurkannya dengan klip MUSAN (`--musan_dir` atau `--download_musan`, default `--musan_subsets noise music`, atau `--noise_bank`) pada SNR `--snr_min_db`..`--snr_max_db` (default `0.0`–`20.0` dB). Menghasilkan ID unik berprefix `--id_prefix ns` (berbeda dari `mt_*` pada multi-turn), mendukung batas volume `--max_hours` (mis. `300`) / `--max_samples` dengan multi-pass otomatis, serta upload ke folder HF terpisah melalui `--hf_repo` dan `--hf_path_prefix`. Untuk mode Hydra, gunakan `lhotse=augment_noise`.
 
 ---
 
