@@ -184,6 +184,18 @@ def save_teacher_head(
     return payload
 
 
+def _format_seconds(sec: float) -> str:
+    """Format elapsed/ETA seconds into a compact human-readable string."""
+    total = max(0, int(round(sec)))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h{m:02d}m{s:02d}s"
+    if m > 0:
+        return f"{m}m{s:02d}s"
+    return f"{s}s"
+
+
 @torch.inference_mode()
 def extract_topk_from_causal_lm(
     model: Any,
@@ -205,10 +217,19 @@ def extract_topk_from_causal_lm(
 
     existing = store.existing_ids() if skip_existing else set()
     pending = [(uid, txt) for uid, txt in items if uid not in existing]
+    print(
+        f"[Teacher Extract] Total={len(items)} existing={len(existing)} "
+        f"pending={len(pending)} batch_size={batch_size} top_k={top_k} "
+        f"max_length={max_length} bos_id={bos_id} pad_id={pad_id}",
+        flush=True,
+    )
     if not pending:
+        print("[Teacher Extract] All utterances already present in DB; nothing to extract.", flush=True)
         return 0
 
     total_written = 0
+    total_tokens = 0
+    skipped_empty = 0
     pending_rows: List[Tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
     num_batches = (len(pending) + batch_size - 1) // batch_size
     t0 = time.monotonic()
@@ -222,6 +243,8 @@ def extract_topk_from_causal_lm(
                 tok_ids = tok_ids[: max_length - 1]
             if tok_ids:
                 encoded_batch.append((uid, tok_ids))
+            else:
+                skipped_empty += 1
         if not encoded_batch:
             continue
 
@@ -251,6 +274,7 @@ def extract_topk_from_causal_lm(
 
         for i, (uid, toks) in enumerate(encoded_batch):
             s_len = len(toks)
+            total_tokens += s_len
             pending_rows.append(
                 (
                     uid,
@@ -267,10 +291,22 @@ def extract_topk_from_causal_lm(
 
         if (b_idx + 1) == 1 or (b_idx + 1) % log_every_batches == 0 or (b_idx + 1) == num_batches:
             elapsed = max(1e-3, time.monotonic() - t0)
-            rate = total_written / elapsed
+            utt_rate = total_written / elapsed
+            tok_rate = total_tokens / elapsed
+            done_items = min(len(pending), (b_idx + 1) * batch_size)
+            pct = 100.0 * done_items / max(1, len(pending))
+            remaining_items = max(0, len(pending) - done_items)
+            eta_sec = remaining_items / max(1e-6, done_items / elapsed)
+            vram_str = ""
+            if target_device.type == "cuda" and torch.cuda.is_available():
+                alloc_gb = torch.cuda.memory_allocated(target_device) / (1024**3)
+                peak_gb = torch.cuda.max_memory_allocated(target_device) / (1024**3)
+                vram_str = f" vram={alloc_gb:.2f}G(peak={peak_gb:.2f}G)"
             print(
-                f"[Teacher Extract] batch={b_idx + 1}/{num_batches} "
-                f"written={total_written}/{len(pending)} ({rate:.1f} utt/s)",
+                f"[Teacher Extract] batch={b_idx + 1}/{num_batches} ({pct:.1f}%) "
+                f"written={total_written}/{len(pending)} skipped_empty={skipped_empty} "
+                f"speed={utt_rate:.1f} utt/s ({tok_rate:.0f} tok/s) "
+                f"elapsed={_format_seconds(elapsed)} eta={_format_seconds(eta_sec)}{vram_str}",
                 flush=True,
             )
 
@@ -341,6 +377,21 @@ def main() -> None:
     if not args.manifest and not args.shard_urls and not args.lhotse_cuts and not args.lhotse_shar_dir:
         raise ValueError("Provide --manifest, --shard_urls, --lhotse_cuts, or --lhotse_shar_dir.")
 
+    t_data = time.monotonic()
+    src_desc = (
+        f"lhotse_shar={args.lhotse_shar_dir}"
+        if args.lhotse_shar_dir
+        else (
+            f"lhotse_cuts={args.lhotse_cuts}"
+            if args.lhotse_cuts
+            else (f"manifest={args.manifest}" if args.manifest else f"shards={args.shard_urls}")
+        )
+    )
+    print(
+        f"[Teacher Extract] Loading transcripts from {src_desc} "
+        f"(text_mode={args.text_mode}, normalize={args.normalize_indonesian}, max_samples={args.max_samples})...",
+        flush=True,
+    )
     if args.lhotse_cuts or args.lhotse_shar_dir:
         items = list(
             iter_utterance_texts_from_lhotse(
@@ -370,12 +421,25 @@ def main() -> None:
             )
         )
 
-    print(f"[Teacher Extract] Loaded {len(items)} utterance transcripts.", flush=True)
+    print(
+        f"[Teacher Extract] Loaded {len(items)} utterance transcripts in {_format_seconds(time.monotonic() - t_data)}.",
+        flush=True,
+    )
+    t_model = time.monotonic()
+    print(
+        f"[Teacher Extract] Loading teacher model={args.model_name} "
+        f"(dtype={args.dtype}, 4bit={args.load_in_4bit}, 8bit={args.load_in_8bit})...",
+        flush=True,
+    )
     model, tokenizer, device = load_teacher_model_and_tokenizer(
         model_name=args.model_name,
         dtype=args.dtype,
         load_in_4bit=args.load_in_4bit,
         load_in_8bit=args.load_in_8bit,
+    )
+    print(
+        f"[Teacher Extract] Teacher loaded on device={device} in {_format_seconds(time.monotonic() - t_model)}.",
+        flush=True,
     )
 
     head_path = args.head_output or os.path.join(
@@ -384,7 +448,8 @@ def main() -> None:
     )
     head_meta = save_teacher_head(model, tokenizer, args.model_name, head_path)
     print(
-        f"[Teacher Extract] Saved frozen head ({head_meta['vocab_size']}x{head_meta['hidden_size']}) "
+        f"[Teacher Extract] Saved frozen head ({head_meta['vocab_size']}x{head_meta['hidden_size']}, "
+        f"bos={head_meta['bos_token_id']}, pad={head_meta['pad_token_id']}, eos={head_meta['eos_token_id']}) "
         f"to {head_path}",
         flush=True,
     )
