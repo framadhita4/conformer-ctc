@@ -375,8 +375,8 @@ class BaseTrainConfig:
             initial_lr=1e-5,
             max_lr=1e-5,
             final_lr=1e-7,
-            warmup_steps=200,
-            anneal_steps=9_800,
+            warmup_steps=400,
+            anneal_steps=9_600,
             anneal_strategy="linear",
             grad_clip_norm=5.0,
             spec_augment_enabled=True,
@@ -416,7 +416,7 @@ class DistillTrainConfig:
     tokenizer_path: Optional[str] = None
     teacher_topk_path: Optional[str] = None
     teacher_head_path: Optional[str] = None
-    teacher_model_name: str = "ibm-granite/granite-4.1-3b-base"
+    teacher_model_name: str = "Qwen/Qwen3-1.7B"
     output_dir: str = "checkpoints/stage2"
     steps_per_epoch: Optional[int] = None
     use_amp: bool = True
@@ -453,8 +453,8 @@ class DistillTrainConfig:
     decoder_ff_mult: int = 4
     decoder_dropout: float = 0.1
     encoder_dim: Optional[int] = None
-    teacher_vocab_size: int = 100_352  # Granite 4.1 / 4.2 vocab size
-    teacher_hidden_size: Optional[int] = None  # e.g. 3072 for Granite 3B, 4096 for 8B
+    teacher_vocab_size: int = 151_936  # Qwen3 vocab size
+    teacher_hidden_size: Optional[int] = None  # e.g. 2048 for Qwen3-1.7B, 3072 for Granite 3B
     top_k_tokens: int = 10
 
     # Optimization (MuonP + hybrid AdamW)
@@ -489,17 +489,17 @@ class DistillTrainConfig:
 
     @classmethod
     def indonesian_colab_t4(cls, **overrides) -> "DistillTrainConfig":
-        """Stage 2 preset tuned for Indonesian Conformer-CTC + Granite 3B teacher on Colab/Kaggle T4."""
+        """Stage 2 preset tuned for Indonesian Conformer-CTC + Qwen3-1.7B teacher on Colab/Kaggle T4."""
         cfg = cls(
-            teacher_model_name="ibm-granite/granite-4.1-3b-base",
+            teacher_model_name="Qwen/Qwen3-1.7B",
             decoder_layers=4,
             decoder_dim=512,
             decoder_heads=8,
             decoder_ff_mult=4,
             decoder_dropout=0.1,
             encoder_dim=512,
-            teacher_vocab_size=100_352,
-            teacher_hidden_size=3072,
+            teacher_vocab_size=151_936,
+            teacher_hidden_size=2048,
             max_batch_duration_sec=120.0,
             grad_accum_steps=4,
             amp_dtype="fp16",

@@ -440,8 +440,8 @@ class TestTrainingDistillFinetune(unittest.TestCase):
             ):
                 stage2_distill.main()
         self.assertEqual(captured["model_cfg"].hidden_dim, 512)
-        self.assertEqual(captured["distill_cfg"].teacher_vocab_size, 100_352)
-        self.assertEqual(captured["distill_cfg"].teacher_hidden_size, 3072)
+        self.assertEqual(captured["distill_cfg"].teacher_vocab_size, 151_936)
+        self.assertEqual(captured["distill_cfg"].teacher_hidden_size, 2048)
         self.assertEqual(captured["distill_cfg"].decoder_dim, 512)
         self.assertEqual(captured["distill_cfg"].max_batch_duration_sec, 120.0)
         self.assertEqual(captured["distill_cfg"].grad_accum_steps, 2)

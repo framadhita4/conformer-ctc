@@ -122,7 +122,7 @@ class TestHydraConfig(unittest.TestCase):
             ["distill=indonesian_colab_t4", "data@distill=lhotse_cuts"],
         )
         d2 = to_dataclass(cfg2.distill, DistillTrainConfig)
-        self.assertEqual(d2.teacher_vocab_size, 100_352)
+        self.assertEqual(d2.teacher_vocab_size, 151_936)
         self.assertEqual(d2.lhotse_cuts_path, "data/lhotse_gs2/proxy_150h_cuts.jsonl.gz")
         self.assertEqual(d2.max_batch_duration_sec, 180.0)
 
@@ -337,7 +337,7 @@ class TestHydraConfig(unittest.TestCase):
                 ],
             ):
                 stage2_distill.main()
-        self.assertEqual(captured2["distill_cfg"].teacher_vocab_size, 100_352)
+        self.assertEqual(captured2["distill_cfg"].teacher_vocab_size, 151_936)
         self.assertEqual(captured2["distill_cfg"].max_batch_duration_sec, 180.0)
 
     def test_hydra_cli_cfg_print(self):

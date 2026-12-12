@@ -76,7 +76,7 @@ Entrypoint terpadu: `python -m turboctc.train` (atau langsung pada modul `stage1
 **`distill=` (`configs/distill/`)**
 
 - `default`: konfigurasi Stage 2 standar (`decoder_dim=1024`, `max_batch_duration_sec=448.0`).
-- `indonesian_colab_t4`: Stage 2 T4 preset (`resume_from=auto`, `max_batch_duration_sec=120.0`, `grad_accum_steps=4`, `num_workers=2`, `decoder_dim=512`, `encoder_dim=512`, `teacher_hidden_size=3072`, `encoder_max_lr=1e-5`, `grad_clip_norm=5.0`, `save_every_steps=250`).
+- `indonesian_colab_t4`: Stage 2 T4 preset (`resume_from=auto`, `max_batch_duration_sec=120.0`, `grad_accum_steps=4`, `num_workers=2`, `decoder_dim=512`, `encoder_dim=512`, `teacher_hidden_size=2048`, `encoder_max_lr=1e-5`, `grad_clip_norm=5.0`, `save_every_steps=250`).
 
 **`data@<target>=` (`configs/data/`, target = `train` | `distill` | `robust`)**
 
@@ -252,7 +252,7 @@ Field khusus Stage 2:
 | `distill.stage1_ckpt`         | `Optional[str]`       | `None`                              | Path checkpoint Stage 1 untuk menginisialisasi encoder.             |
 | `distill.teacher_topk_path`   | `Optional[str]`       | `None`                              | Path database SQLite top-K teacher logits (`TeacherTopKStore`).     |
 | `distill.teacher_head_path`   | `Optional[str]`       | `None`                              | Path bobot frozen `lm_head` teacher (`.pt`).                        |
-| `distill.teacher_model_name`  | `str`                 | `"ibm-granite/granite-4.1-3b-base"` | Nama model HuggingFace teacher (metadata).                          |
+| `distill.teacher_model_name`  | `str`                 | `"Qwen/Qwen3-1.7B"`                 | Nama model HuggingFace teacher (metadata).                          |
 | `distill.output_dir`          | `str`                 | `"checkpoints/stage2"`              | Direktori output checkpoint Stage 2.                                |
 | `distill.steps_per_epoch`     | `Optional[int]`       | `None`                              | Target optimizer step per epoch (wajib/disarankan untuk streaming). |
 | `distill.use_amp`             | `bool`                | `True`                              | Aktifkan mixed precision AMP.                                       |
@@ -267,8 +267,8 @@ Field khusus Stage 2:
 | `distill.decoder_ff_mult`     | `int`                 | `4`                                 | Faktor ekspansi FFN AED decoder.                                    |
 | `distill.decoder_dropout`     | `float`               | `0.1`                               | Dropout AED decoder.                                                |
 | `distill.encoder_dim`         | `Optional[int]`       | `None`                              | Dimensi output encoder untuk proyeksi AED (auto jika `None`).       |
-| `distill.teacher_vocab_size`  | `int`                 | `100352`                            | Ukuran vocab teacher LLM.                                           |
-| `distill.teacher_hidden_size` | `Optional[int]`       | `None`                              | Dimensi input `lm_head` teacher (mis. `3072` untuk 3B).             |
+| `distill.teacher_vocab_size`  | `int`                 | `151936`                            | Ukuran vocab teacher LLM.                                           |
+| `distill.teacher_hidden_size` | `Optional[int]`       | `None`                              | Dimensi input `lm_head` teacher (mis. `2048` untuk Qwen3-1.7B).     |
 | `distill.top_k_tokens`        | `int`                 | `10`                                | Jumlah top-K probabilitas teacher untuk KL loss.                    |
 | `distill.optimizer`           | `str`                 | `"muonp"`                           | Optimizer: `"muonp"` atau `"adamw"` (opsi `muon_*` sama dengan `train`). |
 | `distill.epochs`              | `int`                 | `5`                                 | Jumlah epoch distilasi.                                             |
@@ -679,7 +679,7 @@ Sumber: [distill_teacher.py](file:///home/framadhita/Documents/Projects/personal
 | `--shard_urls`           | `str`                                  | `None`                              | Salah satu\* | Glob/URL WebDataset `.tar` shard sumber teks.                                |
 | `--lhotse_cuts`          | `str`                                  | `None`                              | Salah satu\* | Path/glob manifest Lhotse `CutSet`.                                          |
 | `--lhotse_shar_dir`      | `str`                                  | `None`                              | Salah satu\* | Direktori Lhotse Shar (tanpa decode audio).                                  |
-| `--model_name`           | `str`                                  | `"ibm-granite/granite-4.1-3b-base"` | Tidak        | Model ID/path Causal LM teacher HuggingFace.                                 |
+| `--model_name`           | `str`                                  | `"Qwen/Qwen3-1.7B"`                 | Tidak        | Model ID/path Causal LM teacher HuggingFace.                                 |
 | `--output_db`            | `str`                                  | —                                   | Ya           | Path output database SQLite (`TeacherTopKStore`).                            |
 | `--head_output`          | `str`                                  | `None`                              | Tidak        | Path output `teacher_head.pt` (default: `<dir(output_db)>/teacher_head.pt`). |
 | `--top_k`                | `int`                                  | `10`                                | Tidak        | Jumlah top-K token & probabilitas per posisi.                                |

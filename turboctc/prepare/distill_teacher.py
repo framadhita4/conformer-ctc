@@ -320,7 +320,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--shard_urls", type=str, default=None, help="WebDataset tar shard glob/URL")
     parser.add_argument("--lhotse_cuts", type=str, default=None, help="Lhotse CutSet manifest path")
     parser.add_argument("--lhotse_shar_dir", type=str, default=None, help="Lhotse Shar directory")
-    parser.add_argument("--model_name", type=str, default="ibm-granite/granite-4.1-3b-base")
+    parser.add_argument("--model_name", type=str, default="Qwen/Qwen3-1.7B")
     parser.add_argument("--output_db", type=str, required=True, help="Output SQLite path")
     parser.add_argument("--head_output", type=str, default=None)
     parser.add_argument("--top_k", type=int, default=10)
