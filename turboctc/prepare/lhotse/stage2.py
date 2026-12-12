@@ -21,6 +21,26 @@ from turboctc.prepare.sources import is_stage2_text_clean
 from turboctc.preprocessing.text import IndonesianBPETokenizer, normalize_text_for_mode
 
 
+def _extract_raw_recording_bytes(cut: Any, target_format: str) -> Optional[bytes]:
+    """Return raw encoded audio bytes from a Shar memory recording when format matches."""
+    rec = getattr(cut, "recording", None)
+    sources = getattr(rec, "sources", None) or []
+    if len(sources) != 1:
+        return None
+    src = sources[0]
+    if getattr(src, "type", None) != "memory":
+        return None
+    data = getattr(src, "source", None)
+    if not isinstance(data, (bytes, bytearray)):
+        return None
+    fmt = target_format.strip().lower()
+    if fmt == "flac" and bytes(data[:4]) == b"fLaC":
+        return bytes(data)
+    if fmt == "wav" and bytes(data[:4]) == b"RIFF":
+        return bytes(data)
+    return None
+
+
 def _load_dnsmos_scorer():
     """Lazily import `speechmos.dnsmos` when DNSMOS filtering is enabled."""
     try:
@@ -184,19 +204,25 @@ def prepare_stage2_shar(
                 dropped_text_clean += 1
                 continue
 
-            audio = cut.load_audio()
-            if audio.ndim > 1:
-                audio = audio.mean(axis=0)
             sr = int(getattr(cut, "sampling_rate", 16000) or 16000)
+            audio_bytes = _extract_raw_recording_bytes(cut, audio_format)
 
             if dnsmos_mod is not None and min_dnsmos is not None:
+                audio = cut.load_audio()
+                if audio.ndim > 1:
+                    audio = audio.mean(axis=0)
                 scores = dnsmos_mod.run(audio, sr=sr)
                 score = float(scores.get(dnsmos_field, 0.0))
                 if score < float(min_dnsmos):
                     dropped_dnsmos += 1
                     continue
-
-            audio_bytes = encode_waveform_bytes(audio, sr, audio_format)
+                if audio_bytes is None:
+                    audio_bytes = encode_waveform_bytes(audio, sr, audio_format)
+            elif audio_bytes is None:
+                audio = cut.load_audio()
+                if audio.ndim > 1:
+                    audio = audio.mean(axis=0)
+                audio_bytes = encode_waveform_bytes(audio, sr, audio_format)
             raw_custom = getattr(cut, "custom", None) or {}
             clean_custom = {
                 k: v for k, v in raw_custom.items() if k not in ("shard_origin", "shar_epoch")
