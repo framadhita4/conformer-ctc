@@ -1,6 +1,7 @@
 """Curate and filter Lhotse Shar/CutSet datasets for Stage 2 LLM distillation."""
 
 import os
+import sys
 from typing import Any, Dict, Optional, Sequence, Union
 
 from turboctc.data.lhotse import (
@@ -76,10 +77,11 @@ def prepare_stage2_shar(
     if min_dnsmos is not None:
         print(
             f"[Stage2 Prep] Loading DNSMOS model (field={dnsmos_field}, min_score={min_dnsmos})...",
+            file=sys.stderr,
             flush=True,
         )
         dnsmos_mod = _load_dnsmos_scorer()
-        print("[Stage2 Prep] DNSMOS model loaded.", flush=True)
+        print("[Stage2 Prep] DNSMOS model loaded.", file=sys.stderr, flush=True)
     else:
         dnsmos_mod = None
 
@@ -89,6 +91,7 @@ def prepare_stage2_shar(
     print(
         f"[Stage2 Prep] Loading cuts and exporting Shar to {output_dir} "
         f"(shard_size={shard_size}, max_hours={max_hours}, max_samples={max_samples})...",
+        file=sys.stderr,
         flush=True,
     )
 
@@ -203,6 +206,7 @@ def prepare_stage2_shar(
                     f"{tracker.cut_names[idx]} / {tracker.rec_names[idx]} | "
                     f"seen={seen_cuts} kept={kept_cuts} ({kept_sec / 3600.0:.2f}h) "
                     f"dropped_text={dropped_text_clean} dropped_dnsmos={dropped_dnsmos}",
+                    file=sys.stderr,
                     flush=True,
                 )
 
@@ -210,6 +214,7 @@ def prepare_stage2_shar(
                 print(
                     f"[Stage2 Prep] seen={seen_cuts} kept={kept_cuts} ({kept_sec / 3600.0:.2f}h) "
                     f"dropped_text={dropped_text_clean} dropped_dnsmos={dropped_dnsmos}",
+                    file=sys.stderr,
                     flush=True,
                 )
 
@@ -219,6 +224,7 @@ def prepare_stage2_shar(
         print(
             f"[Stage2 Prep] Completed final shard #{idx + 1}: "
             f"{tracker.cut_names[idx]} / {tracker.rec_names[idx]}",
+            file=sys.stderr,
             flush=True,
         )
     index_path = _write_shar_index_file(
@@ -235,6 +241,7 @@ def prepare_stage2_shar(
         f"kept={kept_cuts} ({kept_sec / 3600.0:.2f}h) "
         f"dropped_text={dropped_text_clean} dropped_dnsmos={dropped_dnsmos} "
         f"index={index_path}",
+        file=sys.stderr,
         flush=True,
     )
 
