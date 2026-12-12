@@ -73,10 +73,24 @@ def prepare_stage2_shar(
     if max_samples is not None and max_samples <= 0:
         raise ValueError(f"max_samples must be > 0 when set, got {max_samples}.")
 
-    dnsmos_mod = _load_dnsmos_scorer() if min_dnsmos is not None else None
+    if min_dnsmos is not None:
+        print(
+            f"[Stage2 Prep] Loading DNSMOS model (field={dnsmos_field}, min_score={min_dnsmos})...",
+            flush=True,
+        )
+        dnsmos_mod = _load_dnsmos_scorer()
+        print("[Stage2 Prep] DNSMOS model loaded.", flush=True)
+    else:
+        dnsmos_mod = None
 
     lhotse, _ = _require_lhotse()
     from lhotse.shar import SharWriter
+
+    print(
+        f"[Stage2 Prep] Loading cuts and exporting Shar to {output_dir} "
+        f"(shard_size={shard_size}, max_hours={max_hours}, max_samples={max_samples})...",
+        flush=True,
+    )
 
     cuts = load_lhotse_cuts(
         cuts_path=cuts_path,
@@ -181,16 +195,32 @@ def prepare_stage2_shar(
             )
             kept_cuts += 1
             kept_sec += dur
+            prev_shards = len(tracker.cut_names)
             tracker.enqueue_closed()
-
-            if log_every > 0 and kept_cuts % log_every == 0:
+            for idx in range(prev_shards, len(tracker.cut_names)):
                 print(
-                    f"[Stage2 Prep] kept={kept_cuts} ({kept_sec / 3600.0:.2f}h) "
+                    f"[Stage2 Prep] Completed shard #{idx + 1}: "
+                    f"{tracker.cut_names[idx]} / {tracker.rec_names[idx]} | "
+                    f"seen={seen_cuts} kept={kept_cuts} ({kept_sec / 3600.0:.2f}h) "
                     f"dropped_text={dropped_text_clean} dropped_dnsmos={dropped_dnsmos}",
                     flush=True,
                 )
 
+            if log_every > 0 and kept_cuts % log_every == 0:
+                print(
+                    f"[Stage2 Prep] seen={seen_cuts} kept={kept_cuts} ({kept_sec / 3600.0:.2f}h) "
+                    f"dropped_text={dropped_text_clean} dropped_dnsmos={dropped_dnsmos}",
+                    flush=True,
+                )
+
+    prev_shards = len(tracker.cut_names)
     tracker.finalize(kept_cuts, kept_sec)
+    for idx in range(prev_shards, len(tracker.cut_names)):
+        print(
+            f"[Stage2 Prep] Completed final shard #{idx + 1}: "
+            f"{tracker.cut_names[idx]} / {tracker.rec_names[idx]}",
+            flush=True,
+        )
     index_path = _write_shar_index_file(
         output_dir=output_dir,
         audio_format=audio_format,
@@ -199,6 +229,13 @@ def prepare_stage2_shar(
         cut_names=tracker.cut_names,
         rec_names=tracker.rec_names,
         shard_offset=int(shard_offset),
+    )
+    print(
+        f"[Stage2 Prep] Done: shards={len(tracker.cut_names)} seen={seen_cuts} "
+        f"kept={kept_cuts} ({kept_sec / 3600.0:.2f}h) "
+        f"dropped_text={dropped_text_clean} dropped_dnsmos={dropped_dnsmos} "
+        f"index={index_path}",
+        flush=True,
     )
 
     return {
