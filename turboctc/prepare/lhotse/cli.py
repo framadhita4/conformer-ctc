@@ -35,6 +35,7 @@ from turboctc.prepare.lhotse.shar import (
     convert_tar_shards_to_lhotse_shar,
     export_lhotse_shar,
 )
+from turboctc.prepare.lhotse.stage2 import prepare_stage2_shar
 from turboctc.prepare.lhotse.subset import (
     convert_manifest_to_lhotse_cuts,
     create_lhotse_proxy_subset,
@@ -63,6 +64,7 @@ __all__ = [
     "augment_shar_multi_turn",
     "augment_shar_noise",
     "restore_pnc_for_lhotse_cuts",
+    "prepare_stage2_shar",
     "run_lhotse_prep_from_config",
     "main",
 ]
@@ -275,6 +277,33 @@ def _parse_args() -> argparse.Namespace:
     p_ns.add_argument("--filter_ctc_invalid", action="store_true")
     p_ns.add_argument("--seed", type=int, default=42)
     _add_hf_upload_args(p_ns)
+
+    p_s2 = sub.add_parser(
+        "prepare-stage2",
+        help="Filter Lhotse Shar/CutSet data for Stage 2 distillation (duration, text quality, optional DNSMOS) and export Shar",
+    )
+    p_s2.add_argument("--shar_dir", type=str, default=None, help="Input Lhotse Shar dir(s) (comma-separated or hf://)")
+    p_s2.add_argument("--cuts", type=str, default=None, help="Optional input CutSet manifest")
+    p_s2.add_argument("--output_dir", type=str, required=True)
+    p_s2.add_argument("--audio_format", choices=["flac", "wav", "mp3"], default="flac")
+    p_s2.add_argument("--shard_size", type=int, default=1000)
+    p_s2.add_argument("--max_hours", type=float, default=2000.0, help="Target max hours for Stage 2 (e.g. 2000)")
+    p_s2.add_argument("--max_samples", type=int, default=None)
+    p_s2.add_argument("--min_duration", type=float, default=2.0)
+    p_s2.add_argument("--max_duration", type=float, default=20.0)
+    p_s2.add_argument("--min_words", type=int, default=5)
+    p_s2.add_argument("--max_consecutive_repeats", type=int, default=3)
+    p_s2.add_argument("--max_word_dominance", type=float, default=0.6)
+    p_s2.add_argument("--min_dnsmos", type=float, default=None, help="Optional minimum DNSMOS score (requires `speechmos`)")
+    p_s2.add_argument("--dnsmos_field", type=str, default="OVRL", choices=["OVRL", "SIG", "BAK", "P808_MOS"])
+    p_s2.add_argument("--text_mode", choices=["lowercase", "pnc"], default="pnc")
+    p_s2.add_argument("--no_numbers_to_words", action="store_true")
+    p_s2.add_argument("--tokenizer", type=str, default=None)
+    p_s2.add_argument("--no_filter_ctc_invalid", action="store_false", dest="filter_ctc_invalid")
+    p_s2.add_argument("--no_shuffle_shards", action="store_true")
+    p_s2.add_argument("--balance_alpha", type=float, default=0.8)
+    p_s2.add_argument("--corpus_weights", type=str, default=None)
+    _add_hf_upload_args(p_s2)
 
     return parser.parse_args()
 
@@ -852,6 +881,42 @@ def main() -> None:
             shard_offset=args.shard_offset,
         )
         print(json.dumps(stats), flush=True)
+    elif args.command == "prepare-stage2":
+        tok = IndonesianBPETokenizer(args.tokenizer) if args.tokenizer else None
+        uploader = _maybe_create_uploader(
+            hf_repo=args.hf_repo,
+            output_dir=args.output_dir,
+            hf_path_prefix=args.hf_path_prefix,
+            delete_after_upload=(not args.no_delete_after_upload),
+            max_pending_uploads=args.max_pending_uploads,
+        )
+        stats = prepare_stage2_shar(
+            shar_dir=args.shar_dir,
+            cuts_path=args.cuts,
+            output_dir=args.output_dir,
+            audio_format=args.audio_format,
+            shard_size=args.shard_size,
+            max_hours=args.max_hours,
+            max_samples=args.max_samples,
+            min_duration_sec=args.min_duration,
+            max_duration_sec=args.max_duration,
+            min_words=args.min_words,
+            max_consecutive_repeats=args.max_consecutive_repeats,
+            max_word_dominance=args.max_word_dominance,
+            min_dnsmos=args.min_dnsmos,
+            dnsmos_field=args.dnsmos_field,
+            text_mode=args.text_mode,
+            numbers_to_words=(False if args.no_numbers_to_words else None),
+            tokenizer=tok,
+            filter_ctc_invalid=args.filter_ctc_invalid,
+            shuffle_shards=(not args.no_shuffle_shards),
+            balance_alpha=args.balance_alpha,
+            corpus_weights=args.corpus_weights,
+            uploader=uploader,
+            keep_cuts_local=args.keep_cuts_local,
+            shard_offset=args.shard_offset,
+        )
+        print(json.dumps(stats), flush=True)
     elif args.command == "augment-noise":
         tok = IndonesianBPETokenizer(args.tokenizer) if args.tokenizer else None
         uploader = _maybe_create_uploader(
@@ -888,6 +953,42 @@ def main() -> None:
             tokenizer=tok,
             filter_ctc_invalid=args.filter_ctc_invalid,
             seed=args.seed,
+            uploader=uploader,
+            keep_cuts_local=args.keep_cuts_local,
+            shard_offset=args.shard_offset,
+        )
+        print(json.dumps(stats), flush=True)
+    elif args.command == "prepare-stage2":
+        tok = IndonesianBPETokenizer(args.tokenizer) if args.tokenizer else None
+        uploader = _maybe_create_uploader(
+            hf_repo=args.hf_repo,
+            output_dir=args.output_dir,
+            hf_path_prefix=args.hf_path_prefix,
+            delete_after_upload=(not args.no_delete_after_upload),
+            max_pending_uploads=args.max_pending_uploads,
+        )
+        stats = prepare_stage2_shar(
+            shar_dir=args.shar_dir,
+            cuts_path=args.cuts,
+            output_dir=args.output_dir,
+            audio_format=args.audio_format,
+            shard_size=args.shard_size,
+            max_hours=args.max_hours,
+            max_samples=args.max_samples,
+            min_duration_sec=args.min_duration,
+            max_duration_sec=args.max_duration,
+            min_words=args.min_words,
+            max_consecutive_repeats=args.max_consecutive_repeats,
+            max_word_dominance=args.max_word_dominance,
+            min_dnsmos=args.min_dnsmos,
+            dnsmos_field=args.dnsmos_field,
+            text_mode=args.text_mode,
+            numbers_to_words=(False if args.no_numbers_to_words else None),
+            tokenizer=tok,
+            filter_ctc_invalid=args.filter_ctc_invalid,
+            shuffle_shards=(not args.no_shuffle_shards),
+            balance_alpha=args.balance_alpha,
+            corpus_weights=args.corpus_weights,
             uploader=uploader,
             keep_cuts_local=args.keep_cuts_local,
             shard_offset=args.shard_offset,

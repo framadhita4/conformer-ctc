@@ -443,7 +443,8 @@ class TestTrainingDistillFinetune(unittest.TestCase):
         self.assertEqual(captured["distill_cfg"].teacher_vocab_size, 151_936)
         self.assertEqual(captured["distill_cfg"].teacher_hidden_size, 2048)
         self.assertEqual(captured["distill_cfg"].decoder_dim, 512)
-        self.assertEqual(captured["distill_cfg"].max_batch_duration_sec, 120.0)
+        self.assertEqual(captured["distill_cfg"].max_batch_duration_sec, 240.0)
+        self.assertEqual(captured["distill_cfg"].epochs, 3)
         self.assertEqual(captured["distill_cfg"].grad_accum_steps, 2)
 
     def test_fabric_precision_resolution_and_grad_accum_resume(self):

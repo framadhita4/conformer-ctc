@@ -2440,6 +2440,96 @@ class TestLhotseIntegration(unittest.TestCase):
             self.assertGreaterEqual(payload["kept_cuts"], 2)
             self.assertTrue(any(f.startswith("cuts.") for f in os.listdir(out_dir)))
 
+    def test_prepare_stage2_shar_filters_text_and_dnsmos(self):
+        import contextlib
+        import io
+        import sys
+        from turboctc.prepare.lhotse import cli as lhotse_cli
+        from turboctc.prepare.lhotse import stage2 as stage2_prep
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manifest_path = os.path.join(tmpdir, "src.jsonl")
+            rows = []
+            # 1) Good utterance (>= 2s, >= 5 words, good DNSMOS)
+            p_good = os.path.join(tmpdir, "good.wav")
+            _write_sine_wav(p_good, 2.5, sr=16000)
+            rows.append({"id": "good_1", "audio_path": p_good, "text": "Saya pergi ke pasar pagi ini bersama ibu.", "duration": 2.5})
+
+            # 2) Short text (< 5 words) -> dropped by text clean filter
+            p_short_txt = os.path.join(tmpdir, "short_txt.wav")
+            _write_sine_wav(p_short_txt, 2.5, sr=16000)
+            rows.append({"id": "short_txt_1", "audio_path": p_short_txt, "text": "Halo semua.", "duration": 2.5})
+
+            # 3) Good text, low DNSMOS -> dropped by DNSMOS filter
+            p_noisy = os.path.join(tmpdir, "noisy.wav")
+            _write_sine_wav(p_noisy, 2.5, sr=16000)
+            rows.append({"id": "noisy_1", "audio_path": p_noisy, "text": "Cuaca hari ini sangat cerah sekali ya.", "duration": 2.5})
+
+            with open(manifest_path, "w", encoding="utf-8") as fh:
+                for row in rows:
+                    fh.write(json.dumps(row) + "\n")
+
+            cuts_path = os.path.join(tmpdir, "src_cuts.jsonl.gz")
+            convert_manifest_to_lhotse_cuts(manifest_path, cuts_path)
+            shar_in = os.path.join(tmpdir, "shar_in")
+            export_lhotse_shar(
+                load_lhotse_cuts(cuts_path=cuts_path),
+                output_dir=shar_in,
+                audio_format="flac",
+                shard_size=10,
+            )
+
+            # Call CLI without DNSMOS (should keep good_1 and noisy_1, drop short_txt_1)
+            out_no_dnsmos = os.path.join(tmpdir, "stage2_no_dnsmos")
+            buf = io.StringIO()
+            with mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "turboctc.prepare.lhotse",
+                    "prepare-stage2",
+                    "--shar_dir",
+                    shar_in,
+                    "--output_dir",
+                    out_no_dnsmos,
+                    "--min_duration",
+                    "2.0",
+                    "--min_words",
+                    "5",
+                    "--text_mode",
+                    "pnc",
+                ],
+            ), contextlib.redirect_stdout(buf):
+                lhotse_cli.main()
+            res1 = json.loads(buf.getvalue().strip())
+            self.assertEqual(res1["kept_cuts"], 2)
+            self.assertEqual(res1["dropped_text_clean"], 1)
+            self.assertEqual(res1["dropped_dnsmos"], 0)
+            self.assertTrue(os.path.exists(os.path.join(out_no_dnsmos, "shar_index.json")))
+
+            # Call with mocked DNSMOS scorer (drops noisy_1 based on call order or energy; here alternate scores)
+            out_dnsmos = os.path.join(tmpdir, "stage2_dnsmos")
+            fake_scores = iter([{"OVRL": 3.5}, {"OVRL": 1.8}])
+
+            class _FakeDnsmos:
+                @staticmethod
+                def run(audio, sr=16000):
+                    return next(fake_scores)
+
+            with mock.patch.object(stage2_prep, "_load_dnsmos_scorer", return_value=_FakeDnsmos()):
+                res2 = stage2_prep.prepare_stage2_shar(
+                    shar_dir=shar_in,
+                    output_dir=out_dnsmos,
+                    min_duration_sec=2.0,
+                    min_words=5,
+                    min_dnsmos=2.5,
+                    dnsmos_field="OVRL",
+                    shuffle_shards=False,
+                )
+            self.assertEqual(res2["kept_cuts"], 1)
+            self.assertEqual(res2["dropped_text_clean"], 1)
+            self.assertEqual(res2["dropped_dnsmos"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

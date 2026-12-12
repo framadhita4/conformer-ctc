@@ -1,0 +1,212 @@
+"""Curate and filter Lhotse Shar/CutSet datasets for Stage 2 LLM distillation."""
+
+import os
+from typing import Any, Dict, Optional, Sequence, Union
+
+from turboctc.data.lhotse import (
+    _extract_cut_text,
+    _require_lhotse,
+    filter_cuts_for_ctc,
+    load_lhotse_cuts,
+)
+from turboctc.prepare.io import HFShardUploader
+from turboctc.prepare.lhotse.export_hf import _write_cut_bytes_to_shar
+from turboctc.prepare.lhotse.shar import (
+    _SharUploadTracker,
+    _write_shar_index_file,
+    encode_waveform_bytes,
+)
+from turboctc.prepare.sources import is_stage2_text_clean
+from turboctc.preprocessing.text import IndonesianBPETokenizer, normalize_text_for_mode
+
+
+def _load_dnsmos_scorer():
+    """Lazily import `speechmos.dnsmos` when DNSMOS filtering is enabled."""
+    try:
+        from speechmos import dnsmos
+    except ImportError as exc:
+        raise ImportError(
+            "DNSMOS filtering requires `speechmos`. Install it with `pip install speechmos`."
+        ) from exc
+    return dnsmos
+
+
+def prepare_stage2_shar(
+    *,
+    shar_dir: Optional[str] = None,
+    cuts_path: Optional[str] = None,
+    recordings_path: Optional[str] = None,
+    supervisions_path: Optional[str] = None,
+    output_dir: str,
+    audio_format: str = "flac",
+    shard_size: int = 1000,
+    max_hours: Optional[float] = 2000.0,
+    max_samples: Optional[int] = None,
+    min_duration_sec: float = 2.0,
+    max_duration_sec: float = 20.0,
+    min_words: int = 5,
+    max_consecutive_repeats: int = 3,
+    max_word_dominance: float = 0.6,
+    min_dnsmos: Optional[float] = None,
+    dnsmos_field: str = "OVRL",
+    text_mode: str = "pnc",
+    numbers_to_words: Optional[bool] = None,
+    tokenizer: Optional[IndonesianBPETokenizer] = None,
+    filter_ctc_invalid: bool = True,
+    frame_rate_hz: float = 12.5,
+    max_ctc_length_ratio: float = 0.75,
+    shuffle_shards: bool = True,
+    balance_alpha: Optional[float] = 0.8,
+    corpus_weights: Optional[Union[str, Sequence[float]]] = None,
+    uploader: Optional[HFShardUploader] = None,
+    keep_cuts_local: bool = False,
+    shard_offset: int = 0,
+    log_every: int = 1000,
+) -> Dict[str, Any]:
+    """Filter Lhotse cuts for Stage 2 (duration, text quality, optional DNSMOS) and export Shar."""
+    if min_duration_sec < 0.0 or max_duration_sec < min_duration_sec:
+        raise ValueError(
+            f"Expected 0 <= min_duration_sec <= max_duration_sec, got ({min_duration_sec}, {max_duration_sec})."
+        )
+    if max_hours is not None and max_hours <= 0.0:
+        raise ValueError(f"max_hours must be > 0 when set, got {max_hours}.")
+    if max_samples is not None and max_samples <= 0:
+        raise ValueError(f"max_samples must be > 0 when set, got {max_samples}.")
+
+    dnsmos_mod = _load_dnsmos_scorer() if min_dnsmos is not None else None
+
+    lhotse, _ = _require_lhotse()
+    from lhotse.shar import SharWriter
+
+    cuts = load_lhotse_cuts(
+        cuts_path=cuts_path,
+        recordings_path=recordings_path,
+        supervisions_path=supervisions_path,
+        shar_dir=shar_dir,
+        shuffle_shards=shuffle_shards,
+        balance_alpha=balance_alpha,
+        corpus_weights=corpus_weights,
+    )
+    filtered = filter_cuts_for_ctc(
+        cuts,
+        min_duration_sec=min_duration_sec,
+        max_duration_sec=max_duration_sec,
+        tokenizer=tokenizer,
+        filter_ctc_invalid=filter_ctc_invalid and (tokenizer is not None),
+        frame_rate_hz=frame_rate_hz,
+        max_ctc_length_ratio=max_ctc_length_ratio,
+        text_mode=text_mode,
+        numbers_to_words=numbers_to_words,
+    )
+
+    os.makedirs(output_dir, exist_ok=True)
+    max_sec = float(max_hours) * 3600.0 if max_hours is not None else float("inf")
+
+    seen_cuts = 0
+    kept_cuts = 0
+    kept_sec = 0.0
+    dropped_text_clean = 0
+    dropped_dnsmos = 0
+    index_path: Optional[str] = None
+
+    with SharWriter(
+        output_dir=output_dir,
+        fields={"recording": audio_format},
+        shard_size=shard_size,
+        shard_offset=int(shard_offset),
+    ) as writer:
+        tracker = _SharUploadTracker(
+            writer=writer,
+            output_dir=output_dir,
+            audio_format=audio_format,
+            uploader=uploader,
+            keep_cuts_local=keep_cuts_local,
+            shard_offset=shard_offset,
+        )
+
+        for cut in filtered:
+            if max_samples is not None and kept_cuts >= max_samples:
+                break
+            dur = float(cut.duration)
+            if kept_cuts > 0 and kept_sec + dur > max_sec:
+                break
+            if kept_cuts == 0 and dur > max_sec:
+                continue
+
+            seen_cuts += 1
+            raw_text = _extract_cut_text(cut)
+            norm_text = normalize_text_for_mode(
+                raw_text,
+                text_mode=text_mode,
+                numbers_to_words=numbers_to_words,
+            )
+            if not is_stage2_text_clean(
+                norm_text,
+                min_words=min_words,
+                max_consecutive_repeats=max_consecutive_repeats,
+                max_word_dominance=max_word_dominance,
+            ):
+                dropped_text_clean += 1
+                continue
+
+            audio = cut.load_audio()
+            if audio.ndim > 1:
+                audio = audio.mean(axis=0)
+            sr = int(getattr(cut, "sampling_rate", 16000) or 16000)
+
+            if dnsmos_mod is not None and min_dnsmos is not None:
+                scores = dnsmos_mod.run(audio, sr=sr)
+                score = float(scores.get(dnsmos_field, 0.0))
+                if score < float(min_dnsmos):
+                    dropped_dnsmos += 1
+                    continue
+
+            audio_bytes = encode_waveform_bytes(audio, sr, audio_format)
+            raw_custom = getattr(cut, "custom", None) or {}
+            clean_custom = {
+                k: v for k, v in raw_custom.items() if k not in ("shard_origin", "shar_epoch")
+            }
+            if text_mode == "pnc":
+                clean_custom["pnc_text"] = norm_text
+            _write_cut_bytes_to_shar(
+                lhotse,
+                writer,
+                utt_id=str(cut.id),
+                dur=dur,
+                supervisions=list(getattr(cut, "supervisions", None) or []),
+                custom=clean_custom,
+                audio_bytes=audio_bytes,
+                audio_format=audio_format,
+                sample_rate=sr,
+            )
+            kept_cuts += 1
+            kept_sec += dur
+            tracker.enqueue_closed()
+
+            if log_every > 0 and kept_cuts % log_every == 0:
+                print(
+                    f"[Stage2 Prep] kept={kept_cuts} ({kept_sec / 3600.0:.2f}h) "
+                    f"dropped_text={dropped_text_clean} dropped_dnsmos={dropped_dnsmos}",
+                    flush=True,
+                )
+
+    tracker.finalize(kept_cuts, kept_sec)
+    index_path = _write_shar_index_file(
+        output_dir=output_dir,
+        audio_format=audio_format,
+        kept_cuts=kept_cuts,
+        kept_sec=kept_sec,
+        cut_names=tracker.cut_names,
+        rec_names=tracker.rec_names,
+        shard_offset=int(shard_offset),
+    )
+
+    return {
+        "output_dir": output_dir,
+        "shar_index": index_path,
+        "seen_cuts": seen_cuts,
+        "kept_cuts": kept_cuts,
+        "kept_hours": round(kept_sec / 3600.0, 4),
+        "dropped_text_clean": dropped_text_clean,
+        "dropped_dnsmos": dropped_dnsmos,
+    }

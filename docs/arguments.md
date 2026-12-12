@@ -76,7 +76,7 @@ Entrypoint terpadu: `python -m turboctc.train` (atau langsung pada modul `stage1
 **`distill=` (`configs/distill/`)**
 
 - `default`: konfigurasi Stage 2 standar (`decoder_dim=1024`, `max_batch_duration_sec=448.0`).
-- `indonesian_colab_t4`: Stage 2 T4 preset (`resume_from=auto`, `max_batch_duration_sec=120.0`, `grad_accum_steps=4`, `num_workers=2`, `decoder_dim=512`, `encoder_dim=512`, `teacher_hidden_size=2048`, `encoder_max_lr=1e-5`, `grad_clip_norm=5.0`, `save_every_steps=250`).
+- `indonesian_colab_t4`: Stage 2 T4 preset (`resume_from=auto`, `max_batch_duration_sec=240.0`, `grad_accum_steps=2`, `epochs=3`, `num_workers=2`, `decoder_dim=512`, `encoder_dim=512`, `teacher_hidden_size=2048`, `encoder_max_lr=1e-5`, `grad_clip_norm=5.0`, `save_every_steps=250`).
 
 **`data@<target>=` (`configs/data/`, target = `train` | `distill` | `robust`)**
 
