@@ -118,6 +118,11 @@ def prepare_stage2_shar(
 
     os.makedirs(output_dir, exist_ok=True)
     max_sec = float(max_hours) * 3600.0 if max_hours is not None else float("inf")
+    print(
+        "[Stage2 Prep] Input CutSet ready; opening SharWriter and iterating cuts...",
+        file=sys.stderr,
+        flush=True,
+    )
 
     seen_cuts = 0
     kept_cuts = 0
@@ -151,6 +156,19 @@ def prepare_stage2_shar(
                 continue
 
             seen_cuts += 1
+            if seen_cuts == 1:
+                print(
+                    f"[Stage2 Prep] First cut received (id={getattr(cut, 'id', '?')}, dur={dur:.2f}s).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            elif log_every > 0 and seen_cuts % log_every == 0:
+                print(
+                    f"[Stage2 Prep] Progress: seen={seen_cuts} kept={kept_cuts} ({kept_sec / 3600.0:.2f}h) "
+                    f"dropped_text={dropped_text_clean} dropped_dnsmos={dropped_dnsmos}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             raw_text = _extract_cut_text(cut)
             norm_text = normalize_text_for_mode(
                 raw_text,
@@ -210,7 +228,7 @@ def prepare_stage2_shar(
                     flush=True,
                 )
 
-            if log_every > 0 and kept_cuts % log_every == 0:
+            if log_every > 0 and kept_cuts % log_every == 0 and seen_cuts % log_every != 0:
                 print(
                     f"[Stage2 Prep] seen={seen_cuts} kept={kept_cuts} ({kept_sec / 3600.0:.2f}h) "
                     f"dropped_text={dropped_text_clean} dropped_dnsmos={dropped_dnsmos}",

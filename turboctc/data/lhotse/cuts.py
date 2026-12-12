@@ -3,6 +3,7 @@
 import glob
 import inspect
 import os
+import sys
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from turboctc.data.lhotse.common import (
@@ -60,6 +61,12 @@ def inspect_shar_stats(shar_dir: str) -> Tuple[int, float]:
             raise FileNotFoundError(f"No Lhotse Shar cut manifests found in: {shar_dir}")
     count = 0
     total_sec = 0.0
+    if len(shar_cuts) > 1:
+        print(
+            f"[Lhotse] Inspecting {len(shar_cuts)} cut manifest(s) in {shar_dir}...",
+            file=sys.stderr,
+            flush=True,
+        )
     for manifest_file in shar_cuts:
         for cut in lhotse.CutSet.from_jsonl_lazy(manifest_file):
             count += 1
@@ -288,9 +295,27 @@ def load_lhotse_cuts(
             if len(shar_dirs) == 1:
                 cuts = _open_single_shar(shar_dirs[0])
             else:
+                print(
+                    f"[Lhotse] Opening {len(shar_dirs)} Shar corpora (balance_corpora={balance_corpora})...",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 cut_sets = [_open_single_shar(d) for d in shar_dirs]
                 if balance_corpora:
-                    stats = [inspect_shar_stats(d) for d in shar_dirs]
+                    stats = []
+                    for idx, d in enumerate(shar_dirs, start=1):
+                        print(
+                            f"[Lhotse] Inspecting corpus [{idx}/{len(shar_dirs)}]: {d}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        c_count, c_sec = inspect_shar_stats(d)
+                        print(
+                            f"[Lhotse] Corpus [{idx}/{len(shar_dirs)}] -> cuts={c_count}, hours={c_sec / 3600.0:.2f}h",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        stats.append((c_count, c_sec))
                     counts = [s[0] for s in stats]
                     durations = [s[1] for s in stats]
                     cuts = _build_balanced_muxed_cuts(
