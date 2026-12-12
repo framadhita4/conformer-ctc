@@ -322,7 +322,28 @@ def load_teacher_model_and_tokenizer(
     load_in_8bit: bool = False,
 ):
     """Load HuggingFace causal LM teacher + tokenizer safely for T4/A100/CPU."""
+    import importlib.util
     from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "0"
+    try:
+        import huggingface_hub as hf_hub
+
+        enable_fn = getattr(getattr(hf_hub, "utils", None), "enable_progress_bars", None)
+        if callable(enable_fn):
+            enable_fn()
+    except Exception:
+        pass
+
+    has_hf_transfer = importlib.util.find_spec("hf_transfer") is not None
+    if has_hf_transfer:
+        os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+        print("[Teacher Extract] hf_transfer=enabled (fast parallel HF download).", flush=True)
+    else:
+        print(
+            "[Teacher Extract] hf_transfer=not installed (install `hf_transfer` for 100+ MB/s HF downloads).",
+            flush=True,
+        )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch_dtype = _resolve_torch_dtype(dtype, device)

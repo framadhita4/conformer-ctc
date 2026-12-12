@@ -334,25 +334,44 @@ def download_hf_shar_cuts_only(
         return idx, local_cached, out_path
 
     ordered_pairs: List[Optional[Tuple[str, str]]] = [None] * total
+    t_dl = time.monotonic()
+    last_log = t_dl
+    done = 0
+    total_bytes = 0
+    log_step = max(1, total // 10)
     if workers == 1:
         for i, rel in enumerate(scoped_cuts):
             _, local_cached, out_path = _download_one((i, rel))
             ordered_pairs[i] = (local_cached, out_path)
+            done += 1
+            if os.path.exists(local_cached):
+                total_bytes += os.path.getsize(local_cached)
+            now = time.monotonic()
+            if done == total or done % log_step == 0 or (now - last_log) >= 5.0:
+                elapsed = max(1e-3, now - t_dl)
+                mb = total_bytes / (1024.0 * 1024.0)
+                print(
+                    f"[HF Shar] Downloaded {done}/{total} cut manifest(s) "
+                    f"({mb:.1f} MB in {elapsed:.1f}s, {mb / elapsed:.1f} MB/s)",
+                    flush=True,
+                )
+                last_log = now
     else:
-        t_dl = time.monotonic()
-        last_log = t_dl
-        done = 0
-        log_step = max(1, total // 10)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(_download_one, (i, rel)) for i, rel in enumerate(scoped_cuts)]
             for fut in as_completed(futures):
                 idx, local_cached, out_path = fut.result()
                 ordered_pairs[idx] = (local_cached, out_path)
                 done += 1
+                if os.path.exists(local_cached):
+                    total_bytes += os.path.getsize(local_cached)
                 now = time.monotonic()
                 if done == total or done % log_step == 0 or (now - last_log) >= 5.0:
+                    elapsed = max(1e-3, now - t_dl)
+                    mb = total_bytes / (1024.0 * 1024.0)
                     print(
-                        f"[HF Shar] Downloaded {done}/{total} cut manifest(s) ({now - t_dl:.1f}s)",
+                        f"[HF Shar] Downloaded {done}/{total} cut manifest(s) "
+                        f"({mb:.1f} MB in {elapsed:.1f}s, {mb / elapsed:.1f} MB/s)",
                         flush=True,
                     )
                     last_log = now
