@@ -2,6 +2,7 @@
 
 import glob
 import os
+import tempfile
 from typing import Any, Iterable, Iterator, Optional, Sequence, Tuple
 
 from turboctc.data.lhotse import (
@@ -11,16 +12,20 @@ from turboctc.data.lhotse import (
     _resolve_shar_dirs,
     is_hf_shar_uri,
     load_lhotse_cuts,
-    resolve_hf_shar_fields,
 )
+from turboctc.data.lhotse.hf_source import download_hf_shar_cuts_only
 from turboctc.preprocessing.text import IndonesianBPETokenizer, normalize_text_for_mode
 
 
 def _iter_shar_cut_entries(shar_dir: str) -> Iterator[Any]:
     lhotse, _ = _require_lhotse()
     if is_hf_shar_uri(shar_dir):
-        fields, _ = resolve_hf_shar_fields(shar_dir)
-        shar_cuts = fields["cuts"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manifest_pairs, _ = download_hf_shar_cuts_only(shar_dir, dest_dir=tmpdir, max_workers=8)
+            shar_cuts = [local_cached for local_cached, _ in manifest_pairs]
+            for manifest_file in shar_cuts:
+                yield from lhotse.CutSet.from_jsonl_lazy(manifest_file)
+        return
     else:
         shar_cuts = sorted(glob.glob(os.path.join(shar_dir, "cuts*.jsonl*")))
         if not shar_cuts:
