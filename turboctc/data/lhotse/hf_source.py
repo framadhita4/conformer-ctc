@@ -14,6 +14,7 @@ from turboctc.data.lhotse.common import (
     _extract_shar_shard_key,
     _suppress_hf_hub_output,
     parse_hf_shar_uri,
+    parse_hf_shar_uri_with_slice,
 )
 
 
@@ -135,7 +136,7 @@ def resolve_hf_shar_fields(uri: str) -> Tuple[Dict[str, List[str]], Optional[Dic
         ) from exc
     _suppress_hf_hub_output(hf_hub)
 
-    repo_id, subdir, revision = parse_hf_shar_uri(uri)
+    repo_id, subdir, revision, shard_slice = parse_hf_shar_uri_with_slice(uri)
     api = hf_hub.HfApi()
     needs_auth = False
     try:
@@ -202,6 +203,10 @@ def resolve_hf_shar_fields(uri: str) -> Tuple[Dict[str, List[str]], Optional[Dic
                 ]
                 index_meta = fallback_meta
 
+    if shard_slice is not None:
+        cut_rels = cut_rels[shard_slice]
+        rec_rels = rec_rels[shard_slice]
+
     if not cut_rels or not rec_rels:
         raise FileNotFoundError(
             f"No paired Lhotse Shar `cuts.*.jsonl*` and `recording.*.tar` files found at: {uri}"
@@ -255,7 +260,7 @@ def download_hf_shar_cuts_only(
             "`huggingface_hub` is required to download Lhotse Shar cuts from `hf://` URIs."
         ) from exc
 
-    repo_id, subdir, revision = parse_hf_shar_uri(uri)
+    repo_id, subdir, revision, shard_slice = parse_hf_shar_uri_with_slice(uri)
     api = hf_hub.HfApi()
     scope_label = f"{repo_id}/{subdir}" if subdir else repo_id
     print(f"[HF Shar] Listing files in {scope_label}...", flush=True)
@@ -271,6 +276,11 @@ def download_hf_shar_cuts_only(
         for rel in all_files
         if posixpath.dirname(rel) == subdir and _extract_shar_shard_key(rel, "recording") is not None
     )
+
+    if shard_slice is not None:
+        scoped_cuts = scoped_cuts[shard_slice]
+        if scoped_recs:
+            scoped_recs = scoped_recs[shard_slice]
 
     if not scoped_cuts:
         default_idx_rel = posixpath.join(subdir, _HF_SHAR_INDEX_FILENAME) if subdir else _HF_SHAR_INDEX_FILENAME
@@ -294,6 +304,11 @@ def download_hf_shar_cuts_only(
                     posixpath.join(subdir, str(name)) if subdir and "/" not in str(name) else str(name)
                     for name in raw_recs
                 ]
+
+    if shard_slice is not None:
+        scoped_cuts = scoped_cuts[shard_slice]
+        if scoped_recs:
+            scoped_recs = scoped_recs[shard_slice]
 
     if not scoped_cuts:
         raise FileNotFoundError(f"No Lhotse Shar `cuts.*.jsonl*` files found at: {uri}")

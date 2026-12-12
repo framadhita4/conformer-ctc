@@ -3,6 +3,7 @@
 import glob
 import os
 import posixpath
+import re
 from typing import Any, List, Optional, Tuple
 
 _HF_SHAR_INDEX_FILENAME = "shar_index.json"
@@ -51,9 +52,30 @@ def is_hf_shar_uri(spec: Optional[str]) -> bool:
     return bool(spec and str(spec).strip().startswith("hf://"))
 
 
+_HF_SHAR_SLICE_RE = re.compile(r"\[(\d*):(\d*)\]$")
+
+
+def parse_hf_shar_uri_with_slice(uri: str) -> Tuple[str, str, str, Optional[slice]]:
+    """Parse `hf://owner/repo[@revision][/subdir][start:end]` into `(repo_id, subdir, revision, slice)`."""
+    raw = str(uri).strip()
+    shard_slice: Optional[slice] = None
+    m = _HF_SHAR_SLICE_RE.search(raw)
+    if m:
+        start_s, end_s = m.group(1), m.group(2)
+        start = int(start_s) if start_s else None
+        end = int(end_s) if end_s else None
+        shard_slice = slice(start, end)
+        raw = raw[: m.start()].rstrip("/")
+    repo_id, subdir, revision = parse_hf_shar_uri(raw)
+    return repo_id, subdir, revision, shard_slice
+
+
 def parse_hf_shar_uri(uri: str) -> Tuple[str, str, str]:
     """Parse `hf://owner/repo[@revision][/subdir]` into `(repo_id, subdir, revision)`."""
     raw = str(uri).strip()
+    m = _HF_SHAR_SLICE_RE.search(raw)
+    if m:
+        raw = raw[: m.start()].rstrip("/")
     if not raw.startswith("hf://"):
         raise ValueError(f"Expected hf:// URI, got: {uri}")
     body = raw[len("hf://") :].strip("/")

@@ -2530,6 +2530,37 @@ class TestLhotseIntegration(unittest.TestCase):
             self.assertEqual(res2["dropped_text_clean"], 1)
             self.assertEqual(res2["dropped_dnsmos"], 1)
 
+    def test_hf_shar_uri_shard_range_slicing(self):
+        import sys
+        from turboctc.data.lhotse.common import parse_hf_shar_uri, parse_hf_shar_uri_with_slice
+        from turboctc.data.lhotse.hf_source import resolve_hf_shar_fields
+
+        repo, sub, rev, slc = parse_hf_shar_uri_with_slice("hf://framadhita/indo-asr-shar/gs2[10:30]")
+        self.assertEqual((repo, sub, rev), ("framadhita/indo-asr-shar", "gs2", "main"))
+        self.assertEqual(slc, slice(10, 30))
+        self.assertEqual(
+            parse_hf_shar_uri("hf://framadhita/indo-asr-shar/gs2[:5]"),
+            ("framadhita/indo-asr-shar", "gs2", "main"),
+        )
+
+        fake_files = [
+            f"gs2/cuts.{i:06d}.jsonl.gz" for i in range(6)
+        ] + [
+            f"gs2/recording.{i:06d}.tar" for i in range(6)
+        ]
+        fake_api = mock.MagicMock()
+        fake_api.list_repo_files.return_value = fake_files
+        fake_hf = mock.MagicMock()
+        fake_hf.HfApi.return_value = fake_api
+        fake_hf.hf_hub_url.side_effect = lambda repo_id, filename, repo_type, revision: f"https://hf/{filename}"
+
+        with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf}):
+            sources, _ = resolve_hf_shar_fields("hf://framadhita/indo-asr-shar/gs2[1:4]")
+        self.assertEqual(len(sources["cuts"]), 3)
+        self.assertEqual(len(sources["recording"]), 3)
+        self.assertIn("cuts.000001.jsonl.gz", sources["cuts"][0])
+        self.assertIn("cuts.000003.jsonl.gz", sources["cuts"][-1])
+
 
 if __name__ == "__main__":
     unittest.main()
