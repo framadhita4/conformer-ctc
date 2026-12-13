@@ -32,8 +32,10 @@ class TeacherTopKStore:
     def _get_conn(self) -> sqlite3.Connection:
         if self._conn is None:
             if self.read_only:
+                wal_exists = os.path.exists(f"{self.db_path}-wal")
+                uri_flags = "mode=ro" if wal_exists else "mode=ro&immutable=1"
                 self._conn = sqlite3.connect(
-                    f"file:{self.db_path}?mode=ro&immutable=1",
+                    f"file:{self.db_path}?{uri_flags}",
                     uri=True,
                     check_same_thread=False,
                 )
@@ -146,5 +148,10 @@ class TeacherTopKStore:
 
     def close(self) -> None:
         if self._conn is not None:
+            if not self.read_only:
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except sqlite3.DatabaseError:
+                    pass
             self._conn.close()
             self._conn = None

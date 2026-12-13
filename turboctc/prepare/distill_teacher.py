@@ -454,7 +454,7 @@ def main() -> None:
     )
     skip_existing = bool(args.resume or (not args.no_skip_existing))
     if skip_existing and os.path.exists(args.output_db):
-        check_store = TeacherTopKStore(args.output_db, read_only=True)
+        check_store = TeacherTopKStore(args.output_db, read_only=False)
         try:
             existing_ids = check_store.existing_ids()
         finally:
