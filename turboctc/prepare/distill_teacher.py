@@ -389,7 +389,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--max_samples", type=int, default=None)
     parser.add_argument("--normalize_indonesian", action="store_true")
     parser.add_argument("--text_mode", choices=["lowercase", "pnc"], default="lowercase")
+    parser.add_argument("--resume", action="store_true", help="Resume from existing output_db by skipping already-stored utterance IDs (default unless --no_skip_existing)")
     parser.add_argument("--no_skip_existing", action="store_true")
+    parser.add_argument("--commit_every_batches", type=int, default=10, help="SQLite commit interval in batches (set 1 to commit every batch)")
     return parser.parse_args()
 
 
@@ -446,6 +448,27 @@ def main() -> None:
         f"[Teacher Extract] Loaded {len(items)} utterance transcripts in {_format_seconds(time.monotonic() - t_data)}.",
         flush=True,
     )
+    head_path = args.head_output or os.path.join(
+        os.path.dirname(os.path.abspath(args.output_db)),
+        "teacher_head.pt",
+    )
+    skip_existing = bool(args.resume or (not args.no_skip_existing))
+    if skip_existing and os.path.exists(args.output_db):
+        check_store = TeacherTopKStore(args.output_db, read_only=True)
+        try:
+            existing_ids = check_store.existing_ids()
+        finally:
+            check_store.close()
+        pending_count = sum(1 for uid, _ in items if uid not in existing_ids)
+        print(
+            f"[Teacher Extract] Resume check: {len(existing_ids)} existing in DB, "
+            f"{pending_count}/{len(items)} pending.",
+            flush=True,
+        )
+        if pending_count == 0 and os.path.exists(head_path):
+            print("[Teacher Extract] All utterances already extracted; skipping model load.", flush=True)
+            return
+
     t_model = time.monotonic()
     print(
         f"[Teacher Extract] Loading teacher model={args.model_name} "
@@ -463,10 +486,6 @@ def main() -> None:
         flush=True,
     )
 
-    head_path = args.head_output or os.path.join(
-        os.path.dirname(os.path.abspath(args.output_db)),
-        "teacher_head.pt",
-    )
     head_meta = save_teacher_head(model, tokenizer, args.model_name, head_path)
     print(
         f"[Teacher Extract] Saved frozen head ({head_meta['vocab_size']}x{head_meta['hidden_size']}, "
@@ -496,7 +515,8 @@ def main() -> None:
             batch_size=args.batch_size,
             max_length=args.max_length,
             device=device,
-            skip_existing=not args.no_skip_existing,
+            skip_existing=skip_existing,
+            commit_every_batches=max(1, int(args.commit_every_batches)),
         )
         print(f"[Teacher Extract] Done. Newly stored {written} utterances in {args.output_db}", flush=True)
     finally:
