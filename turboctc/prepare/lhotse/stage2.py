@@ -1,8 +1,9 @@
 """Curate and filter Lhotse Shar/CutSet datasets for Stage 2 LLM distillation."""
 
+import json
 import os
 import sys
-from typing import Any, Dict, Optional, Sequence, Union
+from typing import Any, Dict, Optional, Sequence, Set, Union
 
 from turboctc.data.lhotse import (
     _extract_cut_text,
@@ -82,6 +83,7 @@ def prepare_stage2_shar(
     uploader: Optional[HFShardUploader] = None,
     keep_cuts_local: bool = False,
     shard_offset: int = 0,
+    resume: bool = False,
     log_every: int = 1000,
 ) -> Dict[str, Any]:
     """Filter Lhotse cuts for Stage 2 (duration, text quality, optional DNSMOS) and export Shar."""
@@ -144,18 +146,79 @@ def prepare_stage2_shar(
         flush=True,
     )
 
+    state_path = os.path.join(output_dir, "stage2_state.json")
+    seen_ids_path = os.path.join(output_dir, "stage2_seen_ids.txt")
     seen_cuts = 0
     kept_cuts = 0
     kept_sec = 0.0
     dropped_text_clean = 0
     dropped_dnsmos = 0
+    effective_shard_offset = int(shard_offset)
+    seen_ids: Set[str] = set()
     index_path: Optional[str] = None
 
+    if resume and os.path.exists(state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as sf:
+                saved = json.load(sf)
+            seen_cuts = int(saved.get("seen_cuts", 0))
+            kept_cuts = int(saved.get("kept_cuts", 0))
+            kept_sec = float(saved.get("kept_sec", 0.0))
+            dropped_text_clean = int(saved.get("dropped_text_clean", 0))
+            dropped_dnsmos = int(saved.get("dropped_dnsmos", 0))
+            effective_shard_offset = max(effective_shard_offset, int(saved.get("next_shard_offset", 0)))
+            if os.path.exists(seen_ids_path):
+                with open(seen_ids_path, "r", encoding="utf-8") as idf:
+                    seen_ids = {line.strip() for line in idf if line.strip()}
+            print(
+                f"[Stage2 Prep] Resuming from kept={kept_cuts} ({kept_sec / 3600.0:.2f}h), "
+                f"seen={seen_cuts}, shard_offset={effective_shard_offset}",
+                file=sys.stderr,
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[Stage2 Prep] Warning: failed to load {state_path}: {exc}", file=sys.stderr, flush=True)
+
+    def _save_state(next_offset: int, new_ids: Sequence[str]) -> None:
+        if new_ids:
+            with open(seen_ids_path, "a", encoding="utf-8") as idf:
+                for uid in new_ids:
+                    idf.write(f"{uid}\n")
+        tmp_path = f"{state_path}.tmp"
+        payload = {
+            "seen_cuts": seen_cuts,
+            "kept_cuts": kept_cuts,
+            "kept_sec": kept_sec,
+            "dropped_text_clean": dropped_text_clean,
+            "dropped_dnsmos": dropped_dnsmos,
+            "next_shard_offset": next_offset,
+        }
+        with open(tmp_path, "w", encoding="utf-8") as sf:
+            json.dump(payload, sf)
+        os.replace(tmp_path, state_path)
+
+    if resume and ((max_samples is not None and kept_cuts >= max_samples) or kept_sec >= max_sec):
+        print(
+            f"[Stage2 Prep] Target already reached ({kept_cuts} cuts, {kept_sec / 3600.0:.2f}h); skipping.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return {
+            "output_dir": output_dir,
+            "shar_index": os.path.join(output_dir, "shar_index.json"),
+            "seen_cuts": seen_cuts,
+            "kept_cuts": kept_cuts,
+            "kept_hours": round(kept_sec / 3600.0, 4),
+            "dropped_text_clean": dropped_text_clean,
+            "dropped_dnsmos": dropped_dnsmos,
+        }
+
+    pending_seen_ids = []
     with SharWriter(
         output_dir=output_dir,
         fields={"recording": audio_format},
         shard_size=shard_size,
-        shard_offset=int(shard_offset),
+        shard_offset=effective_shard_offset,
     ) as writer:
         tracker = _SharUploadTracker(
             writer=writer,
@@ -163,10 +226,13 @@ def prepare_stage2_shar(
             audio_format=audio_format,
             uploader=uploader,
             keep_cuts_local=keep_cuts_local,
-            shard_offset=shard_offset,
+            shard_offset=effective_shard_offset,
         )
 
         for cut in filtered:
+            cut_id = str(cut.id)
+            if cut_id in seen_ids:
+                continue
             if max_samples is not None and kept_cuts >= max_samples:
                 break
             dur = float(cut.duration)
@@ -176,6 +242,8 @@ def prepare_stage2_shar(
                 continue
 
             seen_cuts += 1
+            seen_ids.add(cut_id)
+            pending_seen_ids.append(cut_id)
             if seen_cuts == 1:
                 print(
                     f"[Stage2 Prep] First cut received (id={getattr(cut, 'id', '?')}, dur={dur:.2f}s).",
@@ -244,6 +312,9 @@ def prepare_stage2_shar(
             kept_sec += dur
             prev_shards = len(tracker.cut_names)
             tracker.enqueue_closed()
+            if len(tracker.cut_names) > prev_shards:
+                _save_state(effective_shard_offset + len(tracker.cut_names), pending_seen_ids)
+                pending_seen_ids.clear()
             for idx in range(prev_shards, len(tracker.cut_names)):
                 print(
                     f"[Stage2 Prep] Completed shard #{idx + 1}: "
@@ -255,6 +326,8 @@ def prepare_stage2_shar(
                 )
 
             if log_every > 0 and kept_cuts % log_every == 0 and seen_cuts % log_every != 0:
+                _save_state(effective_shard_offset + len(tracker.cut_names), pending_seen_ids)
+                pending_seen_ids.clear()
                 print(
                     f"[Stage2 Prep] seen={seen_cuts} kept={kept_cuts} ({kept_sec / 3600.0:.2f}h) "
                     f"dropped_text={dropped_text_clean} dropped_dnsmos={dropped_dnsmos}",
@@ -264,6 +337,8 @@ def prepare_stage2_shar(
 
     prev_shards = len(tracker.cut_names)
     tracker.finalize(kept_cuts, kept_sec)
+    _save_state(effective_shard_offset + len(tracker.cut_names), pending_seen_ids)
+    pending_seen_ids.clear()
     for idx in range(prev_shards, len(tracker.cut_names)):
         print(
             f"[Stage2 Prep] Completed final shard #{idx + 1}: "
@@ -278,7 +353,7 @@ def prepare_stage2_shar(
         kept_sec=kept_sec,
         cut_names=tracker.cut_names,
         rec_names=tracker.rec_names,
-        shard_offset=int(shard_offset),
+        shard_offset=effective_shard_offset,
     )
     print(
         f"[Stage2 Prep] Done: shards={len(tracker.cut_names)} seen={seen_cuts} "

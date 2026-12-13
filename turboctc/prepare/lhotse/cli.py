@@ -303,6 +303,7 @@ def _parse_args() -> argparse.Namespace:
     p_s2.add_argument("--no_shuffle_shards", action="store_true")
     p_s2.add_argument("--balance_alpha", type=float, default=0.8)
     p_s2.add_argument("--corpus_weights", type=str, default=None)
+    p_s2.add_argument("--resume", action="store_true", help="Resume prepare-stage2 from stage2_state.json in output_dir")
     _add_hf_upload_args(p_s2)
 
     return parser.parse_args()
@@ -915,6 +916,7 @@ def main() -> None:
             uploader=uploader,
             keep_cuts_local=args.keep_cuts_local,
             shard_offset=args.shard_offset,
+            resume=args.resume,
         )
         print(json.dumps(stats), flush=True)
     elif args.command == "augment-noise":
@@ -992,6 +994,7 @@ def main() -> None:
             uploader=uploader,
             keep_cuts_local=args.keep_cuts_local,
             shard_offset=args.shard_offset,
+            resume=args.resume,
         )
         print(json.dumps(stats), flush=True)
 

@@ -2561,6 +2561,65 @@ class TestLhotseIntegration(unittest.TestCase):
         self.assertIn("cuts.000001.jsonl.gz", sources["cuts"][0])
         self.assertIn("cuts.000003.jsonl.gz", sources["cuts"][-1])
 
+    def test_prepare_stage2_shar_resume(self):
+        from turboctc.prepare.lhotse import stage2 as stage2_prep
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manifest_path = os.path.join(tmpdir, "src.jsonl")
+            rows = []
+            for idx in range(2):
+                wav_p = os.path.join(tmpdir, f"utt_{idx}.wav")
+                _write_sine_wav(wav_p, 2.5, sr=16000)
+                rows.append(
+                    {
+                        "id": f"utt_{idx}",
+                        "audio_path": wav_p,
+                        "text": f"Kalimat uji coba nomor {idx} untuk stage dua.",
+                        "duration": 2.5,
+                    }
+                )
+            with open(manifest_path, "w", encoding="utf-8") as fh:
+                for row in rows:
+                    fh.write(json.dumps(row) + "\n")
+
+            cuts_path = os.path.join(tmpdir, "src_cuts.jsonl.gz")
+            convert_manifest_to_lhotse_cuts(manifest_path, cuts_path)
+            shar_in = os.path.join(tmpdir, "shar_in")
+            export_lhotse_shar(
+                load_lhotse_cuts(cuts_path=cuts_path),
+                output_dir=shar_in,
+                audio_format="flac",
+                shard_size=10,
+            )
+
+            out_dir = os.path.join(tmpdir, "stage2_resume_out")
+            res1 = stage2_prep.prepare_stage2_shar(
+                shar_dir=shar_in,
+                output_dir=out_dir,
+                max_samples=1,
+                min_duration_sec=2.0,
+                min_words=5,
+                shuffle_shards=False,
+                shard_size=1,
+            )
+            self.assertEqual(res1["kept_cuts"], 1)
+            self.assertTrue(os.path.exists(os.path.join(out_dir, "stage2_state.json")))
+
+            res2 = stage2_prep.prepare_stage2_shar(
+                shar_dir=shar_in,
+                output_dir=out_dir,
+                max_samples=2,
+                min_duration_sec=2.0,
+                min_words=5,
+                shuffle_shards=False,
+                shard_size=1,
+                resume=True,
+            )
+            self.assertEqual(res2["kept_cuts"], 2)
+            # Second run should have written shard 000001 without overwriting 000000
+            self.assertTrue(os.path.exists(os.path.join(out_dir, "cuts.000000.jsonl.gz")))
+            self.assertTrue(os.path.exists(os.path.join(out_dir, "cuts.000001.jsonl.gz")))
+
 
 if __name__ == "__main__":
     unittest.main()
