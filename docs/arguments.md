@@ -296,20 +296,25 @@ Sumber: [config.py](file:///home/framadhita/Documents/Projects/personal/conforme
 | :-------------------------------- | :-------------------- | :-------------------------- | :---------------------------------------------------------------------------- |
 | `robust.stage2_ckpt`              | `Optional[str]`       | `None`                      | Path checkpoint Stage 2 ($\theta_0$).                                         |
 | `robust.manifest_path`            | `Optional[str]`       | `None`                      | Path manifest JSONL Stage 3.                                                  |
+| `robust.val_manifest_path`        | `Optional[str]`       | `None`                      | Path manifest JSONL validasi Stage 3.                                         |
+| `robust.val_shard_urls`           | `Optional[str]`       | `None`                      | URL/glob tar shard validasi Stage 3.                                          |
 | `robust.lhotse_cuts_path`         | `Optional[str]`       | `None`                      | Path/glob Lhotse CutSet Stage 3.                                              |
 | `robust.lhotse_recordings_path`   | `Optional[str]`       | `None`                      | Path Lhotse RecordingSet Stage 3.                                             |
 | `robust.lhotse_supervisions_path` | `Optional[str]`       | `None`                      | Path Lhotse SupervisionSet Stage 3.                                           |
 | `robust.lhotse_shar_dir`          | `Optional[str]`       | `None`                      | Direktori Lhotse Shar Stage 3.                                                |
+| `robust.val_lhotse_cuts_path`     | `Optional[str]`       | `None`                      | Path CutSet validasi Stage 3.                                                 |
+| `robust.val_lhotse_shar_dir`      | `Optional[str]`       | `None`                      | Direktori Lhotse Shar validasi Stage 3.                                       |
 | `robust.tokenizer_path`           | `Optional[str]`       | `None`                      | Path SentencePiece `.model` (opsional jika manifest sudah punya `token_ids`). |
 | `robust.noise_bank_path`          | `Optional[str]`       | `None`                      | Path bank noise (`.pt`, `.jsonl`, atau folder audio).                         |
 | `robust.rir_bank_path`            | `Optional[str]`       | `None`                      | Path bank RIR (`.pt`, `.jsonl`, atau folder audio).                           |
-| `robust.output_dir`               | `str`                 | `"checkpoints/stage3"`      | Direktori output `stage3_robust_interp.pt`.                                   |
+| `robust.output_dir`               | `str`                 | `"checkpoints/stage3"`      | Direktori output `stage3_robust_raw.pt`, `stage3_robust_interp.pt`, `best_wer.pt`, `last.pt`. |
 | `robust.total_steps`              | `Optional[int]`       | `None`                      | Batas step per epoch (opsional).                                              |
 | `robust.use_amp`                  | `bool`                | `True`                      | Aktifkan AMP.                                                                 |
 | `robust.amp_dtype`                | `str`                 | `"auto"`                    | Presisi AMP (`"auto"`, `"fp16"`, `"bf16"`, `"fp32"`).                         |
 | `robust.device`                   | `Optional[str]`       | `None`                      | Device target.                                                                |
 | `robust.strategy`                 | `str`                 | `"auto"`                    | Strategi Lightning Fabric (`"auto"`, `"ddp"`, dll.).                          |
 | `robust.smoke_test`               | `bool`                | `False`                     | Gunakan `SyntheticSmokeDataset`.                                              |
+| `robust.resume_from`              | `Optional[str]`       | `None`                      | `None`, `"auto"` (`output_dir/last.pt`), atau path checkpoint eksplisit.      |
 | `robust.epochs`                   | `int`                 | `1`                         | Jumlah epoch robust fine-tuning.                                              |
 | `robust.initial_lr`               | `float`               | `1e-5`                      | Learning rate awal/plateau.                                                   |
 | `robust.final_lr`                 | `float`               | `1e-7`                      | Learning rate akhir.                                                          |
@@ -320,7 +325,8 @@ Sumber: [config.py](file:///home/framadhita/Documents/Projects/personal/conforme
 | `robust.max_duration_sec`         | `float`               | `25.0`                      | Durasi audio maksimum untuk filter Lhotse.                                    |
 | `robust.filter_ctc_invalid`       | `bool`                | `True`                      | Filter panjang CTC pada Lhotse.                                               |
 | `robust.ctc_max_length_ratio`     | `float`               | `0.75`                      | Rasio panjang CTC maks.                                                       |
-| `robust.num_workers`              | `int`                 | `0`                         | Jumlah worker DataLoader Lhotse.                                              |
+| `robust.num_workers`              | `int`                 | `0`                         | Jumlah worker DataLoader.                                                     |
+| `robust.pin_memory`               | `bool`                | `True`                      | Gunakan pinned memory pada GPU.                                               |
 | `robust.lhotse_num_buckets`       | `int`                 | `10`                        | Jumlah bucket Lhotse `DynamicBucketingSampler`.                               |
 | `robust.lhotse_buffer_size`       | `int`                 | `20000`                     | Buffer `DynamicBucketingSampler`.                                             |
 | `robust.lhotse_shuffle_shards`    | `bool`                | `True`                      | Acak shard Lhotse.                                                            |
@@ -339,6 +345,15 @@ Sumber: [config.py](file:///home/framadhita/Documents/Projects/personal/conforme
 | `robust.grad_clip_norm`           | `float`               | `10.0`                      | Batas gradient clipping.                                                      |
 | `robust.adamw_betas`              | `Tuple[float, float]` | `(0.9, 0.95)`               | Koefisien beta AdamW.                                                         |
 | `robust.adamw_eps`                | `float`               | `1e-8`                      | Epsilon AdamW.                                                                |
+| `robust.log_every_steps`          | `int`                 | `50`                        | Interval logging metrik training.                                             |
+| `robust.eval_every_steps`         | `int`                 | `250`                       | Interval evaluasi validasi (CER/WER/loss).                                    |
+| `robust.save_every_steps`         | `int`                 | `500`                       | Interval penyimpanan resume checkpoint (`last.pt`).                           |
+| `robust.num_fixed_dev_samples`    | `int`                 | `3`                         | Jumlah contoh dev tetap yang dicetak saat evaluasi.                           |
+| `robust.use_tensorboard`          | `bool`                | `False`                     | Aktifkan TensorBoard logging.                                                 |
+| `robust.use_comet`                | `bool`                | `False`                     | Aktifkan Comet ML logging.                                                    |
+| `robust.comet_project`            | `str`                 | `"turboctc-id"`             | Nama project Comet ML.                                                        |
+| `robust.comet_workspace`          | `Optional[str]`       | `None`                      | Nama workspace Comet ML.                                                      |
+| `robust.comet_experiment_key`     | `Optional[str]`       | `None`                      | Experiment key Comet ML untuk melanjutkan eksperimen.                         |
 
 > Stage 3 juga memuat `base` (`BaseTrainConfig`) untuk pengaturan front-end akustik dan SpecAugment.
 

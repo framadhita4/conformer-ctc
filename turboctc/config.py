@@ -232,6 +232,17 @@ class BaseTrainConfig:
     muon_adjust_lr: str = "match_rms_adamw"
     muon_weight_decay: Optional[float] = None
 
+    # Monitoring, evaluation, & checkpointing
+    log_every_steps: int = 50
+    eval_every_steps: int = 250
+    save_every_steps: int = 500
+    num_fixed_dev_samples: int = 3
+    use_tensorboard: bool = False
+    use_comet: bool = False
+    comet_project: str = "turboctc-id"
+    comet_workspace: Optional[str] = None
+    comet_experiment_key: Optional[str] = None
+
     # SpecAugment (Section 3.1)
     spec_augment_enabled: bool = True
     spec_augment_warmup_steps: int = 0
@@ -487,6 +498,17 @@ class DistillTrainConfig:
     comet_workspace: Optional[str] = None
     comet_experiment_key: Optional[str] = None
 
+    # Monitoring, evaluation, & checkpointing
+    log_every_steps: int = 50
+    eval_every_steps: int = 250
+    save_every_steps: int = 500
+    num_fixed_dev_samples: int = 3
+    use_tensorboard: bool = False
+    use_comet: bool = False
+    comet_project: str = "turboctc-id"
+    comet_workspace: Optional[str] = None
+    comet_experiment_key: Optional[str] = None
+
     @classmethod
     def indonesian_colab_t4(cls, **overrides) -> "DistillTrainConfig":
         """Stage 2 preset tuned for Indonesian Conformer-CTC + Qwen3-1.7B teacher on Colab/Kaggle T4."""
@@ -527,10 +549,14 @@ class RobustTrainConfig:
     # Paths & execution
     stage2_ckpt: Optional[str] = None
     manifest_path: Optional[str] = None
+    val_manifest_path: Optional[str] = None
+    val_shard_urls: Optional[str] = None
     lhotse_cuts_path: Optional[str] = None
     lhotse_recordings_path: Optional[str] = None
     lhotse_supervisions_path: Optional[str] = None
     lhotse_shar_dir: Optional[str] = None
+    val_lhotse_cuts_path: Optional[str] = None
+    val_lhotse_shar_dir: Optional[str] = None
     tokenizer_path: Optional[str] = None
     noise_bank_path: Optional[str] = None
     rir_bank_path: Optional[str] = None
@@ -541,6 +567,7 @@ class RobustTrainConfig:
     device: Optional[str] = None
     strategy: str = "auto"  # Lightning Fabric strategy ("auto", "ddp", etc.)
     smoke_test: bool = False
+    resume_from: Optional[str] = None  # None, "auto" (output_dir/last.pt), or explicit checkpoint path
 
     epochs: int = 1
     initial_lr: float = 1e-5
@@ -553,6 +580,7 @@ class RobustTrainConfig:
     filter_ctc_invalid: bool = True
     ctc_max_length_ratio: float = 0.75
     num_workers: int = 0
+    pin_memory: bool = True
     lhotse_num_buckets: int = 10
     lhotse_buffer_size: int = 20000
     lhotse_shuffle_shards: bool = True
@@ -584,3 +612,14 @@ class RobustTrainConfig:
     muon_polar_express_steps: int = 5
     muon_adjust_lr: str = "match_rms_adamw"
     muon_weight_decay: Optional[float] = None
+
+    # Monitoring, evaluation, & checkpointing
+    log_every_steps: int = 50
+    eval_every_steps: int = 250
+    save_every_steps: int = 500
+    num_fixed_dev_samples: int = 3
+    use_tensorboard: bool = False
+    use_comet: bool = False
+    comet_project: str = "turboctc-id"
+    comet_workspace: Optional[str] = None
+    comet_experiment_key: Optional[str] = None

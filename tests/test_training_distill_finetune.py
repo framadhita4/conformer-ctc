@@ -701,21 +701,42 @@ class TestTrainingDistillFinetune(unittest.TestCase):
                     base_cfg=BaseTrainConfig(use_amp=False, device="cpu"),
                 )
 
-                # Stage 3 initial load from Stage 2 succeeds
-                s3_ckpt = train_stage3(
+                # Stage 3 initial load from Stage 2 + Stage 3 resume succeed
+                s3_dir = os.path.join(tmpdir, "s3")
+                train_stage3(
                     model_cfg=model_cfg,
                     robust_cfg=RobustTrainConfig(
                         stage2_ckpt=s2_ckpt,
-                        output_dir=os.path.join(tmpdir, "s3"),
+                        output_dir=s3_dir,
+                        epochs=1,
                         total_steps=2,
                         max_batch_duration_sec=10.0,
                         use_amp=False,
                         device="cpu",
                         smoke_test=True,
+                        save_every_steps=1,
+                    ),
+                    base_cfg=BaseTrainConfig(use_amp=False, device="cpu"),
+                )
+                s3_ckpt = train_stage3(
+                    model_cfg=model_cfg,
+                    robust_cfg=RobustTrainConfig(
+                        stage2_ckpt=s2_ckpt,
+                        output_dir=s3_dir,
+                        epochs=2,
+                        total_steps=2,
+                        max_batch_duration_sec=10.0,
+                        use_amp=False,
+                        device="cpu",
+                        smoke_test=True,
+                        save_every_steps=1,
+                        resume_from="auto",
                     ),
                     base_cfg=BaseTrainConfig(use_amp=False, device="cpu"),
                 )
                 self.assertTrue(os.path.exists(s3_ckpt))
+                self.assertTrue(os.path.exists(os.path.join(s3_dir, "stage3_robust_raw.pt")))
+                self.assertTrue(os.path.exists(os.path.join(s3_dir, "last.pt")))
 
     def test_stage2_and_stage3_inherit_pnc_text_mode_from_checkpoint(self):
         from turboctc.training.runtime import resolve_text_mode_from_checkpoint
@@ -748,6 +769,153 @@ class TestTrainingDistillFinetune(unittest.TestCase):
                 "lowercase",
             )
             self.assertTrue(any("WARNING" in call.args[0] for call in mock_log.call_args_list))
+
+    def test_stage3_validation_logging_theta_r_and_resume(self):
+        import numpy as np
+        import soundfile as sf
+
+        model_cfg = TurboCTCConfig(
+            hidden_dim=32,
+            num_layers=4,
+            num_heads=2,
+            head_dim=16,
+            intermediate_layer_idx=1,
+            vocab_size=64,
+            attention_block_size=16,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s2_model = GraniteTurboCTC(model_cfg)
+            s2_ckpt = os.path.join(tmpdir, "stage2_distilled.pt")
+            torch.save(
+                {
+                    "model_state_dict": s2_model.state_dict(),
+                    "model_config": model_cfg,
+                    "distill_config": DistillTrainConfig(text_mode="pnc", numbers_to_words=True),
+                    "global_step": 10,
+                    "best_val_wer": 0.42,
+                },
+                s2_ckpt,
+            )
+            theta_0 = {k: v.detach().cpu().clone() for k, v in s2_model.state_dict().items()}
+
+            val_wav = os.path.join(tmpdir, "val.wav")
+            sf.write(val_wav, np.zeros(16000, dtype=np.float32), 16000)
+            val_manifest = os.path.join(tmpdir, "val.jsonl")
+            with open(val_manifest, "w", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "id": "val_0",
+                            "audio_path": val_wav,
+                            "duration": 1.0,
+                            "text": "halo dunia",
+                            "token_ids": [1, 2, 3],
+                        }
+                    )
+                    + "\n"
+                )
+
+            s3_dir = os.path.join(tmpdir, "s3")
+            s3_interp_ckpt = train_stage3(
+                model_cfg=model_cfg,
+                robust_cfg=RobustTrainConfig(
+                    stage2_ckpt=s2_ckpt,
+                    val_manifest_path=val_manifest,
+                    output_dir=s3_dir,
+                    epochs=1,
+                    total_steps=2,
+                    max_batch_duration_sec=10.0,
+                    use_amp=False,
+                    device="cpu",
+                    smoke_test=True,
+                    log_every_steps=1,
+                    eval_every_steps=2,
+                    save_every_steps=1,
+                    interpolation_gamma=0.4,
+                    initial_lr=1e-3,
+                    final_lr=1e-4,
+                ),
+                base_cfg=BaseTrainConfig(use_amp=False, device="cpu"),
+            )
+
+            raw_path = os.path.join(s3_dir, "stage3_robust_raw.pt")
+            best_path = os.path.join(s3_dir, "best_wer.pt")
+            last_path = os.path.join(s3_dir, "last.pt")
+            metrics_path = os.path.join(s3_dir, "metrics.jsonl")
+            for p in (s3_interp_ckpt, raw_path, best_path, last_path, metrics_path):
+                self.assertTrue(os.path.exists(p), f"Missing expected artifact: {p}")
+
+            raw_payload = torch.load(raw_path, map_location="cpu", weights_only=False)
+            interp_payload = torch.load(s3_interp_ckpt, map_location="cpu", weights_only=False)
+            last_payload = torch.load(last_path, map_location="cpu", weights_only=False)
+
+            self.assertEqual(last_payload["global_step"], 2)
+            self.assertEqual(last_payload["epoch"], 1)
+            self.assertIn("theta_0_state_dict", last_payload)
+            self.assertEqual(interp_payload["interpolation_gamma"], 0.4)
+
+            expected_interp = interpolate_state_dicts(
+                theta_0, raw_payload["model_state_dict"], gamma=0.4
+            )
+            for key, exp_val in expected_interp.items():
+                self.assertTrue(
+                    torch.allclose(interp_payload["model_state_dict"][key], exp_val, atol=1e-6),
+                    f"Interpolated tensor mismatch on {key}",
+                )
+
+            with open(metrics_path, "r", encoding="utf-8") as fh:
+                records = [json.loads(line) for line in fh if line.strip()]
+            logged_keys = {k for rec in records for k in rec}
+            for expected_key in (
+                "train/robust_loss",
+                "train/loss_clean",
+                "train/loss_dist",
+                "train/blank_ratio_clean",
+                "train/blank_ratio_dist",
+                "train/grad_norm",
+                "val/wer",
+                "val/loss",
+                "val_interp/wer",
+                "val_interp/loss",
+            ):
+                self.assertIn(expected_key, logged_keys)
+
+            # Resume for epoch 2 and verify theta_0 stays anchored to original stage2_ckpt
+            train_stage3(
+                model_cfg=model_cfg,
+                robust_cfg=RobustTrainConfig(
+                    stage2_ckpt=s2_ckpt,
+                    val_manifest_path=val_manifest,
+                    output_dir=s3_dir,
+                    epochs=2,
+                    total_steps=2,
+                    max_batch_duration_sec=10.0,
+                    use_amp=False,
+                    device="cpu",
+                    smoke_test=True,
+                    log_every_steps=1,
+                    eval_every_steps=2,
+                    save_every_steps=1,
+                    interpolation_gamma=0.4,
+                    initial_lr=1e-3,
+                    final_lr=1e-4,
+                    resume_from="auto",
+                ),
+                base_cfg=BaseTrainConfig(use_amp=False, device="cpu"),
+            )
+            resumed_last = torch.load(last_path, map_location="cpu", weights_only=False)
+            resumed_raw = torch.load(raw_path, map_location="cpu", weights_only=False)
+            resumed_interp = torch.load(s3_interp_ckpt, map_location="cpu", weights_only=False)
+            self.assertEqual(resumed_last["global_step"], 4)
+            self.assertEqual(resumed_last["epoch"], 2)
+            expected_resumed_interp = interpolate_state_dicts(
+                theta_0, resumed_raw["model_state_dict"], gamma=0.4
+            )
+            for key, exp_val in expected_resumed_interp.items():
+                self.assertTrue(
+                    torch.allclose(resumed_interp["model_state_dict"][key], exp_val, atol=1e-6),
+                    f"Resumed interpolated tensor mismatch on {key}",
+                )
 
 
 if __name__ == "__main__":
