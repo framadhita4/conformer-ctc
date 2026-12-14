@@ -34,6 +34,7 @@ from turboctc.training.runtime import (
     enable_line_buffering,
     launch_fabric,
     log,
+    resolve_text_mode_from_checkpoint,
     unwrap_module,
 )
 
@@ -67,13 +68,21 @@ def train_stage3(
             os.makedirs(robust_cfg.output_dir, exist_ok=True)
         fabric.barrier()
 
+        stage2_payload = None
         if robust_cfg.stage2_ckpt is not None and os.path.exists(robust_cfg.stage2_ckpt):
-            ckpt = load_checkpoint(fabric, robust_cfg.stage2_ckpt)
-            model_cfg = copy.deepcopy(ckpt.get("model_config", model_cfg))
+            stage2_payload = load_checkpoint(fabric, robust_cfg.stage2_ckpt)
+            model_cfg = copy.deepcopy(stage2_payload.get("model_config", model_cfg))
             raw_model = GraniteTurboCTC(model_cfg)
-            raw_model.load_state_dict(ckpt["model_state_dict"])
+            raw_model.load_state_dict(stage2_payload["model_state_dict"])
         else:
             raw_model = GraniteTurboCTC(model_cfg)
+
+        resolve_text_mode_from_checkpoint(
+            robust_cfg,
+            stage2_payload,
+            stage_label="Stage 3",
+            is_main=is_main,
+        )
 
         theta_0 = copy.deepcopy(raw_model.state_dict())
 

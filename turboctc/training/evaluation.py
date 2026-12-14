@@ -46,6 +46,8 @@ def build_val_batches(
 ) -> List[Dict[str, Any]]:
     """Pre-materialize validation batches so fixed dev samples remain identical across evals."""
     text_mode = getattr(train_cfg, "text_mode", "lowercase")
+    if text_mode == "auto":
+        text_mode = "lowercase"
     numbers_to_words = getattr(train_cfg, "numbers_to_words", None)
     if has_lhotse_source(train_cfg, val=True):
         val_loader, _ = build_lhotse_dataloader(

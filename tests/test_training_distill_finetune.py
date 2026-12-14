@@ -446,6 +446,8 @@ class TestTrainingDistillFinetune(unittest.TestCase):
         self.assertEqual(captured["distill_cfg"].max_batch_duration_sec, 240.0)
         self.assertEqual(captured["distill_cfg"].epochs, 3)
         self.assertEqual(captured["distill_cfg"].grad_accum_steps, 2)
+        self.assertEqual(captured["distill_cfg"].text_mode, "pnc")
+        self.assertTrue(captured["distill_cfg"].numbers_to_words)
 
     def test_fabric_precision_resolution_and_grad_accum_resume(self):
         self.assertEqual(resolve_fabric_precision("cpu", True, "fp16"), "32-true")
@@ -714,6 +716,38 @@ class TestTrainingDistillFinetune(unittest.TestCase):
                     base_cfg=BaseTrainConfig(use_amp=False, device="cpu"),
                 )
                 self.assertTrue(os.path.exists(s3_ckpt))
+
+    def test_stage2_and_stage3_inherit_pnc_text_mode_from_checkpoint(self):
+        from turboctc.training.runtime import resolve_text_mode_from_checkpoint
+
+        s1_ckpt = {"train_config": BaseTrainConfig(text_mode="pnc", numbers_to_words=True)}
+        d_cfg = DistillTrainConfig()
+        self.assertEqual(d_cfg.text_mode, "auto")
+        resolved_s2 = resolve_text_mode_from_checkpoint(d_cfg, s1_ckpt, "Stage 2", is_main=False)
+        self.assertEqual(resolved_s2, "pnc")
+        self.assertEqual(d_cfg.text_mode, "pnc")
+        self.assertTrue(d_cfg.numbers_to_words)
+
+        s2_ckpt = {"distill_config": d_cfg}
+        r_cfg = RobustTrainConfig()
+        self.assertEqual(r_cfg.text_mode, "auto")
+        resolved_s3 = resolve_text_mode_from_checkpoint(r_cfg, s2_ckpt, "Stage 3", is_main=False)
+        self.assertEqual(resolved_s3, "pnc")
+        self.assertEqual(r_cfg.text_mode, "pnc")
+        self.assertTrue(r_cfg.numbers_to_words)
+
+        # Fallback to lowercase when no checkpoint config is provided
+        d_no_ckpt = DistillTrainConfig()
+        self.assertEqual(resolve_text_mode_from_checkpoint(d_no_ckpt, None, "Stage 2", is_main=False), "lowercase")
+
+        # Explicit mismatch emits a warning without overriding explicit setting
+        d_explicit = DistillTrainConfig(text_mode="lowercase")
+        with mock.patch("turboctc.training.runtime.log") as mock_log:
+            self.assertEqual(
+                resolve_text_mode_from_checkpoint(d_explicit, s1_ckpt, "Stage 2", is_main=True),
+                "lowercase",
+            )
+            self.assertTrue(any("WARNING" in call.args[0] for call in mock_log.call_args_list))
 
 
 if __name__ == "__main__":

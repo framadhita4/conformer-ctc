@@ -504,6 +504,8 @@ def main() -> None:
                 "bos_token_id": head_meta["bos_token_id"],
                 "pad_token_id": head_meta["pad_token_id"],
                 "top_k": args.top_k,
+                "text_mode": args.text_mode,
+                "normalize_indonesian": bool(args.normalize_indonesian),
             }
         )
         written = extract_topk_from_causal_lm(

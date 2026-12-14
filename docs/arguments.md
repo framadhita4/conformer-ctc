@@ -76,7 +76,7 @@ Entrypoint terpadu: `python -m turboctc.train` (atau langsung pada modul `stage1
 **`distill=` (`configs/distill/`)**
 
 - `default`: konfigurasi Stage 2 standar (`decoder_dim=1024`, `max_batch_duration_sec=448.0`).
-- `indonesian_colab_t4`: Stage 2 T4 preset (`resume_from=auto`, `max_batch_duration_sec=240.0`, `grad_accum_steps=2`, `epochs=3`, `num_workers=2`, `decoder_dim=512`, `encoder_dim=512`, `teacher_hidden_size=2048`, `encoder_max_lr=1e-5`, `grad_clip_norm=5.0`, `save_every_steps=250`).
+- `indonesian_colab_t4`: Stage 2 T4 preset (`resume_from=auto`, `max_batch_duration_sec=240.0`, `grad_accum_steps=2`, `epochs=3`, `num_workers=2`, `decoder_dim=512`, `encoder_dim=512`, `teacher_hidden_size=2048`, `encoder_max_lr=1e-5`, `grad_clip_norm=5.0`, `save_every_steps=250`, `text_mode=pnc`, `numbers_to_words=true`).
 
 **`data@<target>=` (`configs/data/`, target = `train` | `distill` | `robust`)**
 
@@ -261,6 +261,8 @@ Field khusus Stage 2:
 | `distill.strategy`            | `str`                 | `"auto"`                            | Strategi Lightning Fabric (`"auto"`, `"ddp"`, dll.).                |
 | `distill.smoke_test`          | `bool`                | `False`                             | Gunakan dataset sintetis distilasi.                                 |
 | `distill.resume_from`         | `Optional[str]`       | `None`                              | `None`, `"auto"`, atau path checkpoint resume.                      |
+| `distill.text_mode`           | `str`                 | `"auto"`                            | `"auto"` (warisi dari `stage1_ckpt`, fallback `"lowercase"`), `"lowercase"`, atau `"pnc"`. |
+| `distill.numbers_to_words`    | `Optional[bool]`      | `None`                              | Ekspansi digit ke kata Indonesia (`None` -> warisi / `True` untuk `"pnc"`). |
 | `distill.decoder_layers`      | `int`                 | `4`                                 | Jumlah layer `AuxiliaryAEDDecoder`.                                 |
 | `distill.decoder_dim`         | `int`                 | `1024`                              | Dimensi tersembunyi AED decoder.                                    |
 | `distill.decoder_heads`       | `int`                 | `8`                                 | Jumlah attention heads AED decoder.                                 |
@@ -322,6 +324,8 @@ Sumber: [config.py](file:///home/framadhita/Documents/Projects/personal/conforme
 | `robust.lhotse_num_buckets`       | `int`                 | `10`                        | Jumlah bucket Lhotse `DynamicBucketingSampler`.                               |
 | `robust.lhotse_buffer_size`       | `int`                 | `20000`                     | Buffer `DynamicBucketingSampler`.                                             |
 | `robust.lhotse_shuffle_shards`    | `bool`                | `True`                      | Acak shard Lhotse.                                                            |
+| `robust.text_mode`                | `str`                 | `"auto"`                    | `"auto"` (warisi dari `stage2_ckpt`, fallback `"lowercase"`), `"lowercase"`, atau `"pnc"`. |
+| `robust.numbers_to_words`         | `Optional[bool]`      | `None`                      | Ekspansi digit ke kata Indonesia (`None` -> warisi / `True` untuk `"pnc"`). |
 | `robust.distorted_loss_weight`    | `float`               | `0.5`                       | Bobot $w$ untuk loss terdistorsi `(1-w)*clean + w*dist`.                      |
 | `robust.interpolation_gamma`      | `float`               | `0.4`                       | Bobot $\gamma$ interpolasi parameter `(1-γ)*θ_0 + γ*θ_r`.                     |
 | `robust.speed_factors`            | `Tuple[float, ...]`   | `(0.8, 0.9, 1.0, 1.1, 1.2)` | Pilihan faktor speed perturbation.                                            |

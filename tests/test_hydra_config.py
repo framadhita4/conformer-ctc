@@ -125,6 +125,8 @@ class TestHydraConfig(unittest.TestCase):
         self.assertEqual(d2.teacher_vocab_size, 151_936)
         self.assertEqual(d2.lhotse_cuts_path, "data/lhotse_gs2/proxy_150h_cuts.jsonl.gz")
         self.assertEqual(d2.max_batch_duration_sec, 180.0)
+        self.assertEqual(d2.text_mode, "pnc")
+        self.assertTrue(d2.numbers_to_words)
 
         cfg3 = compose_hydra_config("stage3", ["data@robust=lhotse_cuts"])
         r3 = to_dataclass(cfg3.robust, RobustTrainConfig)

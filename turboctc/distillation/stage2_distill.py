@@ -51,6 +51,7 @@ from turboctc.training.runtime import (
     launch_fabric,
     log,
     resolve_resume_path,
+    resolve_text_mode_from_checkpoint,
     unwrap_module,
 )
 
@@ -302,14 +303,15 @@ def train_stage2(
             os.makedirs(distill_cfg.output_dir, exist_ok=True)
         fabric.barrier()
 
+        stage1_payload: Optional[Dict[str, Any]] = None
         if distill_cfg.stage1_ckpt is not None and os.path.exists(distill_cfg.stage1_ckpt):
-            ckpt = load_checkpoint(fabric, distill_cfg.stage1_ckpt)
-            model_cfg = copy.deepcopy(ckpt.get("model_config", model_cfg))
+            stage1_payload = load_checkpoint(fabric, distill_cfg.stage1_ckpt)
+            model_cfg = copy.deepcopy(stage1_payload.get("model_config", model_cfg))
             encoder = GraniteTurboCTC(model_cfg)
-            encoder.load_state_dict(ckpt["model_state_dict"])
+            encoder.load_state_dict(stage1_payload["model_state_dict"])
             if is_main:
-                s1_step = ckpt.get("global_step", "?")
-                s1_wer = ckpt.get("best_val_wer")
+                s1_step = stage1_payload.get("global_step", "?")
+                s1_wer = stage1_payload.get("best_val_wer")
                 s1_wer_str = f"{float(s1_wer):.4f}" if isinstance(s1_wer, (int, float)) and math.isfinite(s1_wer) else "N/A"
                 log(
                     f"[Stage 2] Loaded Stage 1 encoder from {distill_cfg.stage1_ckpt} "
@@ -325,6 +327,13 @@ def train_stage2(
                     )
                 else:
                     log("[Stage 2] No stage1_ckpt provided; initializing encoder from scratch.")
+
+        resolve_text_mode_from_checkpoint(
+            distill_cfg,
+            stage1_payload,
+            stage_label="Stage 2",
+            is_main=is_main,
+        )
 
         tokenizer: Optional[IndonesianBPETokenizer] = None
         if distill_cfg.tokenizer_path:
@@ -390,11 +399,19 @@ def train_stage2(
                     meta_parts.append(f"model={t_meta['model_name']}")
                 if t_meta.get("top_k"):
                     meta_parts.append(f"top_k={t_meta['top_k']}")
+                if t_meta.get("text_mode"):
+                    meta_parts.append(f"text_mode={t_meta['text_mode']}")
                 meta_suffix = f", {', '.join(meta_parts)}" if meta_parts else ""
                 log(
                     f"[Stage 2] Opened teacher top-K DB: {distill_cfg.teacher_topk_path} "
                     f"({t_count} utterances{meta_suffix})"
                 )
+                db_text_mode = t_meta.get("text_mode")
+                if db_text_mode in ("lowercase", "pnc") and db_text_mode != distill_cfg.text_mode:
+                    log(
+                        f"[Stage 2 WARNING] Teacher top-K DB was extracted with text_mode={db_text_mode!r}, "
+                        f"but Stage 2 is configured with text_mode={distill_cfg.text_mode!r}."
+                    )
             else:
                 log("[Stage 2] No teacher_topk_path provided (using synthetic/inline teacher targets).")
 
@@ -542,7 +559,8 @@ def train_stage2(
             )
             log(
                 f"[Stage 2] Runtime: device={device}, world_size={world_size}, "
-                f"precision={fabric.strategy.precision.precision}, output_dir={distill_cfg.output_dir}"
+                f"precision={fabric.strategy.precision.precision}, text_mode={distill_cfg.text_mode}, "
+                f"numbers_to_words={distill_cfg.numbers_to_words}, output_dir={distill_cfg.output_dir}"
             )
             est_tag = " (estimated)" if (is_stream and not distill_cfg.steps_per_epoch) else ""
             log(

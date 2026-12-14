@@ -443,7 +443,7 @@ class DistillTrainConfig:
     lhotse_buffer_size: int = 20000
     lhotse_shuffle_shards: bool = True
     lhotse_corpus_weights: Optional[str] = None
-    text_mode: str = "lowercase"
+    text_mode: str = "auto"  # "auto" (inherit from stage1_ckpt, else "lowercase"), "lowercase", or "pnc"
     numbers_to_words: Optional[bool] = None
 
     # Auxiliary AED Transformer decoder & teacher dimensions
@@ -512,6 +512,8 @@ class DistillTrainConfig:
             log_every_steps=50,
             eval_every_steps=250,
             save_every_steps=250,
+            text_mode="pnc",
+            numbers_to_words=True,
         )
         for k, v in overrides.items():
             setattr(cfg, k, v)
@@ -555,7 +557,7 @@ class RobustTrainConfig:
     lhotse_buffer_size: int = 20000
     lhotse_shuffle_shards: bool = True
     lhotse_corpus_weights: Optional[str] = None
-    text_mode: str = "lowercase"
+    text_mode: str = "auto"  # "auto" (inherit from stage2_ckpt, else "lowercase"), "lowercase", or "pnc"
     numbers_to_words: Optional[bool] = None
 
     # Paired clean/distorted loss weight & parameter interpolation
