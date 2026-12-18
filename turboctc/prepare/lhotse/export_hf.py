@@ -355,8 +355,14 @@ def export_samples_to_lhotse_shar(
                 shard_offset=effective_shard_offset,
             )
             prev_closed_shards = 0
+            resume_log_every = max(log_every * 10, 5000) if log_every > 0 else 5000
             for idx, sample in enumerate(_iter_prefetched_queue(sample_queue)):
                 if idx < resume_seen:
+                    if (idx + 1) % resume_log_every == 0 or (idx + 1) == resume_seen:
+                        print(
+                            f"[Lhotse Shar Export] Resume catch-up: skipped {idx + 1:,}/{resume_seen:,} samples",
+                            flush=True,
+                        )
                     continue
                 if stop_requested:
                     stop_prefetch.set()

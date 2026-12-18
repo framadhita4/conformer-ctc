@@ -517,7 +517,7 @@ def _iter_yodas3_samples(
 
         if paired_shards:
             meta_url = hf_hub_url(repo_id, meta_by_shard[shard_key], repo_type="dataset")
-            meta_ds = load_dataset("parquet", data_files=meta_url, split="train", streaming=False)
+            meta_ds = load_dataset("parquet", data_files=meta_url, split="train", streaming=True)
             shard_meta = _extract_yodas3_transcripts(meta_ds)
         else:
             assert global_meta is not None
