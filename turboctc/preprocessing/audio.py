@@ -120,6 +120,12 @@ def _decode_with_av_or_ffmpeg(raw_bytes_or_path: Any, target_sr: Optional[int] =
 
 def decode_audio_to_float32_mono(raw_bytes_or_path: Any) -> Tuple[np.ndarray, int, float]:
     """Decode local audio path or raw bytes into `(1D float32 numpy array, sample_rate, duration_sec)`."""
+    if isinstance(raw_bytes_or_path, (bytes, bytearray)):
+        head = raw_bytes_or_path[:12]
+        # WebM/Matroska (EBML) or MP4/M4A (ftyp) are unsupported by soundfile; decode directly with PyAV/ffmpeg.
+        if head.startswith(b"\x1a\x45\xdf\xa3") or head[4:8] == b"ftyp":
+            arr, sr_int = _decode_with_av_or_ffmpeg(raw_bytes_or_path, target_sr=16000)
+            return arr, sr_int, float(len(arr) / float(sr_int)) if sr_int > 0 else 0.0
     try:
         import soundfile as sf
 
