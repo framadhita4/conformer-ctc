@@ -5,7 +5,7 @@ import csv
 import json
 import os
 import re
-from typing import Any, Dict, Iterator, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from turboctc.data.streaming import open_tar_stream, resolve_shard_urls
 from turboctc.prepare.hf_gs2 import build_sample_from_extracted_audio
@@ -219,6 +219,140 @@ def is_yodas_text_clean(
     return True
 
 
+def _is_dataset_script_unsupported_error(exc: BaseException) -> bool:
+    return "dataset scripts are no longer supported" in str(exc).lower()
+
+
+def _split_name_aliases(split: str) -> Tuple[str, ...]:
+    s = split.strip().lower()
+    if s in ("val", "dev", "validation"):
+        return ("validation", "val", "dev")
+    return (s,)
+
+
+def _match_parquet_files(
+    files: Sequence[str],
+    cfg_clean: Optional[str],
+    split: str,
+) -> List[str]:
+    parquets = [f for f in files if f.lower().endswith(".parquet")]
+    if not parquets:
+        return []
+
+    if cfg_clean:
+        cfg_lower = cfg_clean.lower()
+        cfg_matches = [
+            f for f in parquets
+            if f"/{cfg_lower}/" in f"/{f.lower()}"
+        ]
+        if not cfg_matches and cfg_lower != "default":
+            cfg_matches = [f for f in parquets if "/default/" in f"/{f.lower()}"]
+        if cfg_matches:
+            parquets = cfg_matches
+
+    aliases = _split_name_aliases(split)
+    split_matches = [
+        f for f in parquets
+        if any(
+            f"/{alias}/" in f"/{f.lower()}"
+            or os.path.basename(f.lower()).startswith(f"{alias}-")
+            or os.path.basename(f.lower()).startswith(f"{alias}.")
+            for alias in aliases
+        )
+    ]
+    return sorted(split_matches) if split_matches else []
+
+
+def _load_hf_parquet_fallback(
+    repo_id: str,
+    cfg_clean: Optional[str],
+    split: str,
+    streaming: bool,
+) -> Any:
+    """Fall back to Parquet files on `main` or `refs/convert/parquet` when `datasets>=4` rejects `.py` scripts."""
+    from datasets import load_dataset
+    from huggingface_hub import HfApi, hf_hub_url
+
+    api = HfApi()
+    candidates = [("main", api.list_repo_files(repo_id, repo_type="dataset"))]
+    try:
+        pq_files = api.list_repo_files(repo_id, repo_type="dataset", revision="refs/convert/parquet")
+        candidates.append(("refs/convert/parquet", pq_files))
+    except Exception:
+        pass
+
+    for rev, repo_files in candidates:
+        matched = _match_parquet_files(repo_files, cfg_clean=cfg_clean, split=split)
+        if matched:
+            urls = [
+                hf_hub_url(repo_id, path, repo_type="dataset", revision=rev)
+                for path in matched
+            ]
+            return load_dataset("parquet", data_files={"train": urls}, split="train", streaming=streaming)
+
+    raise RuntimeError(
+        f"Dataset `{repo_id}` (config={cfg_clean!r}, split={split!r}) relies on a Python loading script "
+        f"that `datasets>=4.0` no longer supports and has no matching Parquet files on `main` or "
+        f"`refs/convert/parquet`. Install `datasets<4.0.0` (e.g., `pip install 'datasets<4.0.0'`) to load it."
+    )
+
+
+def _iter_yodas_direct_rows(repo_id: str, cfg_name: str) -> Iterator[Dict[str, Any]]:
+    """Stream `espnet/yodas` `data/{cfg}/text/*.txt` + `audio/*.tar.gz` directly without `yodas.py`."""
+    from huggingface_hub import HfApi, hf_hub_download, hf_hub_url
+
+    api = HfApi()
+    repo_files = api.list_repo_files(repo_id, repo_type="dataset")
+    text_prefix = f"data/{cfg_name}/text/"
+    audio_prefix = f"data/{cfg_name}/audio/"
+
+    text_by_shard = {
+        f[len(text_prefix):-4]: f
+        for f in repo_files
+        if f.startswith(text_prefix) and f.endswith(".txt")
+    }
+    audio_by_shard = {
+        f[len(audio_prefix):-7]: f
+        for f in repo_files
+        if f.startswith(audio_prefix) and f.endswith(".tar.gz")
+    }
+    shard_keys = sorted(set(text_by_shard) & set(audio_by_shard))
+    if not shard_keys:
+        raise FileNotFoundError(
+            f"No matching `{text_prefix}*.txt` and `{audio_prefix}*.tar.gz` shards found in `{repo_id}`."
+        )
+
+    for shard_key in shard_keys:
+        local_txt = hf_hub_download(repo_id, text_by_shard[shard_key], repo_type="dataset")
+        utt2text: Dict[str, str] = {}
+        with open(local_txt, "r", encoding="utf-8") as tf:
+            for line in tf:
+                parts = line.strip().split(maxsplit=1)
+                if len(parts) == 2:
+                    utt2text[parts[0]] = parts[1]
+        if not utt2text:
+            continue
+
+        tar_url = hf_hub_url(repo_id, audio_by_shard[shard_key], repo_type="dataset")
+        with open_tar_stream(tar_url) as archive:
+            for member in archive:
+                if not member.isfile():
+                    continue
+                utt_id = os.path.splitext(os.path.basename(member.name))[0]
+                text = utt2text.get(utt_id)
+                if not text:
+                    continue
+                fobj = archive.extractfile(member)
+                if fobj is None:
+                    continue
+                yield {
+                    "id": utt_id,
+                    "utt_id": utt_id,
+                    "text": text,
+                    "audio": {"bytes": fobj.read(), "path": member.name},
+                }
+
+
 def iter_common_voice_hf(
     repo_id: str = "fsicoli/common_voice_17_0",
     config_name: str = "id",
@@ -233,7 +367,12 @@ def iter_common_voice_hf(
     """Stream Indonesian clips from a Hugging Face Common Voice dataset."""
     from datasets import load_dataset
 
-    ds = load_dataset(repo_id, config_name, split=split, streaming=streaming)
+    try:
+        ds = load_dataset(repo_id, config_name, split=split, streaming=streaming)
+    except RuntimeError as exc:
+        if not _is_dataset_script_unsupported_error(exc):
+            raise
+        ds = _load_hf_parquet_fallback(repo_id, config_name, split=split, streaming=streaming)
     ds = cast_hf_audio_column(ds, decode=True, sampling_rate=16000)
 
     max_sec = max_hours * 3600.0 if max_hours is not None else float("inf")
@@ -289,8 +428,13 @@ def iter_yodas_hf(
     slice_idx, num_slices = hf_slice if hf_slice is not None else (0, 1)
 
     for cfg_name in configs:
-        ds = load_dataset(repo_id, cfg_name, split=split, streaming=streaming, trust_remote_code=True)
-        ds = cast_hf_audio_column(ds, decode=True, sampling_rate=16000)
+        try:
+            ds = load_dataset(repo_id, cfg_name, split=split, streaming=streaming, trust_remote_code=True)
+            ds = cast_hf_audio_column(ds, decode=True, sampling_rate=16000)
+        except RuntimeError as exc:
+            if not _is_dataset_script_unsupported_error(exc):
+                raise
+            ds = _iter_yodas_direct_rows(repo_id, cfg_name)
         for idx, row in enumerate(ds):
             if num_slices > 1 and (idx % num_slices) != slice_idx:
                 continue
@@ -365,10 +509,15 @@ def iter_hf_asr_dataset(
         load_kwargs["trust_remote_code"] = True
 
     cfg_clean = config_name.strip() if isinstance(config_name, str) and config_name.strip() else None
-    if cfg_clean is not None:
-        ds = load_dataset(repo_id, cfg_clean, **load_kwargs)
-    else:
-        ds = load_dataset(repo_id, **load_kwargs)
+    try:
+        if cfg_clean is not None:
+            ds = load_dataset(repo_id, cfg_clean, **load_kwargs)
+        else:
+            ds = load_dataset(repo_id, **load_kwargs)
+    except RuntimeError as exc:
+        if not _is_dataset_script_unsupported_error(exc):
+            raise
+        ds = _load_hf_parquet_fallback(repo_id, cfg_clean, split=split, streaming=streaming)
 
     audio_col = audio_column.strip() if isinstance(audio_column, str) and audio_column.strip() else None
     if audio_col and audio_col not in ("audio", "wav"):
