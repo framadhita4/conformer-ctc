@@ -599,6 +599,111 @@ class TestPrepareDatasets(unittest.TestCase):
                 pnc_samples = list(iter_yodas_hf(config_names="id", require_pnc=True))
                 self.assertEqual([s["id"] for s in pnc_samples], ["yodas3_abc123_0000"])
 
+    def test_open_tar_stream_resumes_http_range_on_mid_stream_drop(self):
+        import http.client
+        import io
+        import tarfile
+        import urllib.request
+        from turboctc.data.streaming import open_tar_stream
+
+        tar_buf = io.BytesIO()
+        payload = b"hello-resumable-tar-stream-" * 200
+        with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+            info = tarfile.TarInfo("sample.txt")
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+        full_bytes = tar_buf.getvalue()
+        split_at = len(full_bytes) // 2
+        seen_ranges = []
+
+        class _FakeHTTPResp:
+            def __init__(self, data, total_len, status=200, raise_incomplete=False):
+                self._buf = io.BytesIO(data)
+                self.headers = {"Content-Length": str(total_len)}
+                self.status = status
+                self._raise_incomplete = raise_incomplete
+
+            def read(self, size=-1):
+                chunk = self._buf.read(size)
+                if not chunk and self._raise_incomplete:
+                    self._raise_incomplete = False
+                    raise http.client.IncompleteRead(b"")
+                return chunk
+
+            def close(self):
+                self._buf.close()
+
+        def _fake_urlopen(req, timeout=60):
+            range_hdr = req.headers.get("Range")
+            seen_ranges.append(range_hdr)
+            if range_hdr is None:
+                return _FakeHTTPResp(full_bytes[:split_at], len(full_bytes), status=200, raise_incomplete=True)
+            offset = int(range_hdr.split("=")[1].rstrip("-"))
+            return _FakeHTTPResp(full_bytes[offset:], len(full_bytes), status=206)
+
+        with mock.patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen):
+            with open_tar_stream("https://example.com/shard.tar") as tf:
+                members = [(m.name, tf.extractfile(m).read()) for m in tf if m.isfile()]
+
+        self.assertEqual(seen_ranges, [None, f"bytes={split_at}-"])
+        self.assertEqual(members, [("sample.txt", payload)])
+
+    def test_yodas3_shard_retries_and_skips_truncated_tar_without_crashing(self):
+        import contextlib
+        import io
+        import json
+        import tarfile
+        import wave
+        from turboctc.prepare.sources import _iter_yodas3_shard_samples
+
+        def _make_wav_bytes(num_samples: int = 16000, sr: int = 16000) -> bytes:
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(b"\x01\x00" * num_samples)
+            return buf.getvalue()
+
+        tar_buf = io.BytesIO()
+        wav_bytes = _make_wav_bytes(16000, 16000)
+        with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+            for key in ("u1", "u2"):
+                info = tarfile.TarInfo(f"{key}.webm")
+                info.size = len(wav_bytes)
+                tf.addfile(info, io.BytesIO(wav_bytes))
+        # Truncate inside the second member so tarfile raises ReadError("unexpected end of data")
+        truncated_bytes = tar_buf.getvalue()[:-10000]
+        shard_meta = {
+            "u1": json.dumps([{"start": 0, "duration": 900, "text": "Selamat pagi dunia"}]),
+            "u2": json.dumps([{"start": 0, "duration": 900, "text": "Halo Jakarta sore"}]),
+        }
+
+        @contextlib.contextmanager
+        def _fake_open_tar_stream(_uri):
+            with tarfile.open(fileobj=io.BytesIO(truncated_bytes), mode="r|*") as tf:
+                yield tf
+
+        with mock.patch("turboctc.prepare.sources.open_tar_stream", side_effect=_fake_open_tar_stream), \
+             mock.patch("turboctc.prepare.sources.time.sleep"):
+            with self.assertWarns(RuntimeWarning):
+                samples = list(
+                    _iter_yodas3_shard_samples(
+                        tar_url="https://example.com/0000.tar",
+                        shard_meta=shard_meta,
+                        lang="id",
+                        min_words=2,
+                        require_pnc=False,
+                        slice_idx=0,
+                        num_slices=1,
+                        shard_level_slice=True,
+                        row_counter=[0],
+                    )
+                )
+
+        # u1 was yielded once (not duplicated across retries), and truncated u2 did not crash
+        self.assertEqual([s["id"] for s in samples], ["yodas3_u1_0000"])
+
 
 if __name__ == "__main__":
     unittest.main()

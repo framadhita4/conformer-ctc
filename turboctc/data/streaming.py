@@ -59,18 +59,132 @@ def resolve_shard_urls(shard_spec: str) -> List[str]:
     return [spec] if os.path.exists(spec) else []
 
 
+class _ResumableHTTPStream:
+    """Sequential binary stream over HTTP/HTTPS that resumes via Range on mid-stream drops."""
+
+    _NON_RETRYABLE_HTTP_CODES = frozenset({400, 401, 403, 404, 410})
+
+    def __init__(self, uri: str, timeout: float = 60.0, max_retries: int = 5) -> None:
+        self._uri = uri
+        self._timeout = float(timeout)
+        self._max_retries = max(0, int(max_retries))
+        self._pos = 0
+        self._total_size: Optional[int] = None
+        self._closed = False
+        self._resp = self._open_response(0)
+
+    def _open_response(self, offset: int):
+        import urllib.error
+        import urllib.request
+
+        headers = {"Range": f"bytes={offset}-"} if offset > 0 else {}
+        req = urllib.request.Request(self._uri, headers=headers)
+        try:
+            resp = urllib.request.urlopen(req, timeout=self._timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416 and offset > 0:
+                return None
+            raise
+
+        if offset == 0:
+            resp_headers = getattr(resp, "headers", None)
+            raw_len = resp_headers.get("Content-Length") if resp_headers is not None else None
+            if raw_len is not None and str(raw_len).strip().isdigit():
+                self._total_size = int(str(raw_len).strip())
+        elif getattr(resp, "status", None) == 200:
+            remaining = offset
+            while remaining > 0:
+                discarded = resp.read(min(1024 * 1024, remaining))
+                if not discarded:
+                    resp.close()
+                    raise EOFError(f"HTTP stream ended while fast-forwarding to byte {offset} for {self._uri}")
+                remaining -= len(discarded)
+        return resp
+
+    def _close_resp(self) -> None:
+        if self._resp is not None:
+            try:
+                self._resp.close()
+            except Exception:
+                pass
+            self._resp = None
+
+    def read(self, size: int = -1) -> bytes:
+        import urllib.error
+
+        if self._closed:
+            return b""
+
+        attempt = 0
+        while True:
+            if self._resp is None:
+                try:
+                    self._resp = self._open_response(self._pos)
+                    if self._resp is None:
+                        return b""
+                except urllib.error.HTTPError as exc:
+                    if exc.code in self._NON_RETRYABLE_HTTP_CODES or attempt >= self._max_retries:
+                        raise
+                    attempt += 1
+                    time.sleep(min(0.5 * (2 ** (attempt - 1)), 8.0))
+                    continue
+                except (OSError, http.client.HTTPException, urllib.error.URLError):
+                    if attempt >= self._max_retries:
+                        raise
+                    attempt += 1
+                    time.sleep(min(0.5 * (2 ** (attempt - 1)), 8.0))
+                    continue
+
+            try:
+                chunk = self._resp.read(size)
+            except http.client.IncompleteRead as exc:
+                self._close_resp()
+                if exc.partial:
+                    self._pos += len(exc.partial)
+                    return exc.partial
+                if attempt >= self._max_retries:
+                    raise
+                attempt += 1
+                time.sleep(min(0.5 * (2 ** (attempt - 1)), 8.0))
+                continue
+            except (OSError, http.client.HTTPException, urllib.error.URLError):
+                self._close_resp()
+                if attempt >= self._max_retries:
+                    raise
+                attempt += 1
+                time.sleep(min(0.5 * (2 ** (attempt - 1)), 8.0))
+                continue
+
+            if chunk:
+                self._pos += len(chunk)
+                return chunk
+
+            if self._total_size is None or self._pos >= self._total_size:
+                return b""
+
+            self._close_resp()
+            if attempt >= self._max_retries:
+                raise EOFError(
+                    f"HTTP stream interrupted at byte {self._pos}/{self._total_size} for {self._uri}"
+                )
+            attempt += 1
+            time.sleep(min(0.5 * (2 ** (attempt - 1)), 8.0))
+
+    def close(self) -> None:
+        self._closed = True
+        self._close_resp()
+
+
 @contextlib.contextmanager
 def open_tar_stream(uri: str):
     """Open a local or HTTP/HTTPS `.tar` stream safely as a context manager."""
     if "://" in uri:
-        import urllib.request
-
-        resp = urllib.request.urlopen(uri, timeout=60)
+        stream = _ResumableHTTPStream(uri, timeout=60.0)
         try:
-            with tarfile.open(fileobj=resp, mode="r|*") as tf:
+            with tarfile.open(fileobj=stream, mode="r|*") as tf:
                 yield tf
         finally:
-            resp.close()
+            stream.close()
     else:
         with tarfile.open(uri, mode="r|*") as tf:
             yield tf

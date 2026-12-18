@@ -5,9 +5,11 @@ import csv
 import json
 import os
 import re
+import time
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
+import warnings
 
-from turboctc.data.streaming import open_tar_stream, resolve_shard_urls
+from turboctc.data.streaming import _STREAM_READ_ERRORS, open_tar_stream, resolve_shard_urls
 from turboctc.prepare.hf_gs2 import build_sample_from_extracted_audio
 from turboctc.prepare.io import cast_hf_audio_column, extract_hf_audio
 from turboctc.prepare.pnc import has_pnc_formatting
@@ -380,67 +382,90 @@ def _iter_yodas3_shard_samples(
     row_counter: List[int],
 ) -> Iterator[Dict[str, Any]]:
     """Stream segment dicts from one YODAS v3 `.tar` shard."""
-    with open_tar_stream(tar_url) as archive:
-        for member in archive:
-            if not member.isfile():
-                continue
-            key = os.path.splitext(os.path.basename(member.name))[0]
-            raw_transcript = shard_meta.get(key)
-            if not raw_transcript:
-                continue
-            try:
-                segments = json.loads(raw_transcript) if isinstance(raw_transcript, str) else raw_transcript
-            except Exception:
-                continue
-            if not isinstance(segments, list) or not segments:
-                continue
+    is_remote = "://" in tar_url
+    max_attempts = 3 if is_remote else 1
+    completed_keys = set()
 
-            fobj = archive.extractfile(member)
-            if fobj is None:
-                continue
-            raw_bytes = fobj.read()
-            if not raw_bytes:
-                continue
-            try:
-                arr, sr, _ = decode_audio_to_float32_mono(raw_bytes)
-            except Exception:
-                continue
-            mono_16k = arr if sr == 16000 else resample_audio_array_mono(arr, sr, target_sr=16000)
-            if len(mono_16k) == 0:
-                continue
+    for attempt in range(max_attempts):
+        try:
+            with open_tar_stream(tar_url) as archive:
+                for member in archive:
+                    if not member.isfile():
+                        continue
+                    key = os.path.splitext(os.path.basename(member.name))[0]
+                    if key in completed_keys:
+                        continue
+                    raw_transcript = shard_meta.get(key)
+                    if not raw_transcript:
+                        continue
+                    try:
+                        segments = json.loads(raw_transcript) if isinstance(raw_transcript, str) else raw_transcript
+                    except Exception:
+                        continue
+                    if not isinstance(segments, list) or not segments:
+                        continue
 
-            for seg_idx, seg in enumerate(segments):
-                if not isinstance(seg, dict):
-                    continue
-                if not shard_level_slice and num_slices > 1 and (row_counter[0] % num_slices) != slice_idx:
-                    row_counter[0] += 1
-                    continue
-                row_counter[0] += 1
+                    fobj = archive.extractfile(member)
+                    if fobj is None:
+                        continue
+                    raw_bytes = fobj.read()
+                    if not raw_bytes:
+                        continue
+                    try:
+                        arr, sr, _ = decode_audio_to_float32_mono(raw_bytes)
+                    except Exception:
+                        completed_keys.add(key)
+                        continue
+                    mono_16k = arr if sr == 16000 else resample_audio_array_mono(arr, sr, target_sr=16000)
+                    if len(mono_16k) == 0:
+                        completed_keys.add(key)
+                        continue
 
-                text = str(seg.get("text") or "").strip()
-                if not is_yodas_text_clean(text, min_words=min_words):
-                    continue
-                if require_pnc and not has_pnc_formatting(text):
-                    continue
+                    for seg_idx, seg in enumerate(segments):
+                        if not isinstance(seg, dict):
+                            continue
+                        if not shard_level_slice and num_slices > 1 and (row_counter[0] % num_slices) != slice_idx:
+                            row_counter[0] += 1
+                            continue
+                        row_counter[0] += 1
 
-                start_ms = float(seg.get("start") or 0.0)
-                dur_ms = float(seg.get("duration") or 0.0)
-                if dur_ms <= 0.0:
-                    continue
-                start_i = max(0, int(round((start_ms / 1000.0) * 16000.0)))
-                end_i = min(len(mono_16k), int(round(((start_ms + dur_ms) / 1000.0) * 16000.0)))
-                seg_wav = mono_16k[start_i:end_i]
-                if len(seg_wav) == 0:
-                    continue
+                        text = str(seg.get("text") or "").strip()
+                        if not is_yodas_text_clean(text, min_words=min_words):
+                            continue
+                        if require_pnc and not has_pnc_formatting(text):
+                            continue
 
-                yield {
-                    "id": f"yodas3_{key}_{seg_idx:04d}",
-                    "dataset": f"yodas3_{lang}",
-                    "text": text,
-                    "duration": float(len(seg_wav) / 16000.0),
-                    "audio_array": seg_wav,
-                    "sample_rate": 16000,
-                }
+                        start_ms = float(seg.get("start") or 0.0)
+                        dur_ms = float(seg.get("duration") or 0.0)
+                        if dur_ms <= 0.0:
+                            continue
+                        start_i = max(0, int(round((start_ms / 1000.0) * 16000.0)))
+                        end_i = min(len(mono_16k), int(round(((start_ms + dur_ms) / 1000.0) * 16000.0)))
+                        seg_wav = mono_16k[start_i:end_i]
+                        if len(seg_wav) == 0:
+                            continue
+
+                        yield {
+                            "id": f"yodas3_{key}_{seg_idx:04d}",
+                            "dataset": f"yodas3_{lang}",
+                            "text": text,
+                            "duration": float(len(seg_wav) / 16000.0),
+                            "audio_array": seg_wav,
+                            "sample_rate": 16000,
+                        }
+                    completed_keys.add(key)
+            return
+        except _STREAM_READ_ERRORS as exc:
+            if attempt + 1 < max_attempts:
+                time.sleep(min(2.0 * (attempt + 1), 10.0))
+                continue
+            warnings.warn(
+                f"Skipping remainder of truncated/corrupt YODAS shard '{tar_url}' "
+                f"after {max_attempts} attempt(s): {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return
 
 
 def _iter_yodas3_samples(
