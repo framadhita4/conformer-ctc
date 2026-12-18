@@ -65,6 +65,59 @@ def load_audio_bytes_mono(raw_bytes: bytes, target_sr: int = 16000) -> torch.Ten
         return resample_waveform(wav, int(sr), target_sr)
 
 
+def _decode_with_av_or_ffmpeg(raw_bytes_or_path: Any, target_sr: Optional[int] = None) -> Tuple[np.ndarray, int]:
+    """Fallback decoder for WebM/Opus containers using PyAV (`av`) or `ffmpeg` CLI."""
+    try:
+        import av
+
+        src_av = (
+            io.BytesIO(raw_bytes_or_path)
+            if isinstance(raw_bytes_or_path, (bytes, bytearray))
+            else str(raw_bytes_or_path)
+        )
+        with av.open(src_av) as container:
+            stream = container.streams.audio[0]
+            out_sr = int(target_sr or stream.rate or 16000)
+            resampler = av.AudioResampler(format="flt", layout="mono", rate=out_sr)
+            chunks: List[np.ndarray] = []
+            for frame in container.decode(stream):
+                for resampled in resampler.resample(frame):
+                    chunks.append(resampled.to_ndarray().reshape(-1))
+            for resampled in resampler.resample(None):
+                chunks.append(resampled.to_ndarray().reshape(-1))
+        arr = np.concatenate(chunks).astype(np.float32, copy=False) if chunks else np.zeros(0, dtype=np.float32)
+        return arr, out_sr
+    except Exception:
+        import subprocess
+
+        out_sr = int(target_sr or 16000)
+        is_bytes = isinstance(raw_bytes_or_path, (bytes, bytearray))
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0" if is_bytes else str(raw_bytes_or_path),
+            "-f",
+            "f32le",
+            "-ac",
+            "1",
+            "-ar",
+            str(out_sr),
+            "pipe:1",
+        ]
+        proc = subprocess.run(
+            cmd,
+            input=(bytes(raw_bytes_or_path) if is_bytes else None),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        arr = np.frombuffer(proc.stdout, dtype=np.float32).copy()
+        return arr, out_sr
+
+
 def decode_audio_to_float32_mono(raw_bytes_or_path: Any) -> Tuple[np.ndarray, int, float]:
     """Decode local audio path or raw bytes into `(1D float32 numpy array, sample_rate, duration_sec)`."""
     try:
@@ -81,15 +134,19 @@ def decode_audio_to_float32_mono(raw_bytes_or_path: Any) -> Tuple[np.ndarray, in
         sr_int = int(sr)
         return arr, sr_int, float(len(arr) / float(sr_int))
     except Exception:
-        import torchaudio
+        try:
+            import torchaudio
 
-        src = io.BytesIO(raw_bytes_or_path) if isinstance(raw_bytes_or_path, (bytes, bytearray)) else str(raw_bytes_or_path)
-        wav, sr = torchaudio.load(src)
-        if wav.ndim > 1:
-            wav = wav.mean(dim=0)
-        arr = wav.detach().cpu().numpy().astype(np.float32)
-        sr_int = int(sr)
-        return arr, sr_int, float(len(arr) / float(sr_int))
+            src = io.BytesIO(raw_bytes_or_path) if isinstance(raw_bytes_or_path, (bytes, bytearray)) else str(raw_bytes_or_path)
+            wav, sr = torchaudio.load(src)
+            if wav.ndim > 1:
+                wav = wav.mean(dim=0)
+            arr = wav.detach().cpu().numpy().astype(np.float32)
+            sr_int = int(sr)
+            return arr, sr_int, float(len(arr) / float(sr_int))
+        except Exception:
+            arr, sr_int = _decode_with_av_or_ffmpeg(raw_bytes_or_path, target_sr=16000)
+            return arr, sr_int, float(len(arr) / float(sr_int))
 
 
 def probe_audio_bytes_info(raw_bytes: bytes) -> Tuple[Optional[int], Optional[int], Optional[float]]:

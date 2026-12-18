@@ -378,45 +378,6 @@ class TestPrepareDatasets(unittest.TestCase):
             self.assertEqual(second, ["Selamat pagi."])
             cache.close()
 
-        # Verify YODAS HF streaming filter & slicing
-        class _FakeYodasDS(list):
-            column_names = ["id", "utt_id", "audio", "text"]
-
-            def cast_column(self, col, feat):
-                return self
-
-        fake_rows = _FakeYodasDS(
-            [
-                {
-                    "id": "0",
-                    "utt_id": "yt_0",
-                    "audio": {"array": np.ones(16000, dtype=np.float32) * 0.1, "sampling_rate": 16000},
-                    "text": "[Musik]",
-                },
-                {
-                    "id": "1",
-                    "utt_id": "yt_1",
-                    "audio": {"array": np.ones(16000, dtype=np.float32) * 0.1, "sampling_rate": 16000},
-                    "text": "selamat pagi semua",
-                },
-                {
-                    "id": "2",
-                    "utt_id": "yt_2",
-                    "audio": {"array": np.ones(16000, dtype=np.float32) * 0.1, "sampling_rate": 16000},
-                    "text": "Selamat pagi, Indonesia!",
-                },
-            ]
-        )
-        fake_datasets = types.ModuleType("datasets")
-        fake_datasets.Audio = lambda sampling_rate=16000, decode=True: ("Audio", sampling_rate, decode)
-        fake_datasets.load_dataset = lambda *args, **kwargs: fake_rows
-
-        with mock.patch.dict(sys.modules, {"datasets": fake_datasets}):
-            all_y = list(iter_yodas_hf(config_names="id000", require_pnc=False))
-            self.assertEqual([r["id"] for r in all_y], ["yodas_yt_1", "yodas_yt_2"])
-            pnc_only = list(iter_yodas_hf(config_names="id000", require_pnc=True))
-            self.assertEqual([r["id"] for r in pnc_only], ["yodas_yt_2"])
-
     def test_iter_hf_asr_dataset_generic_columns_and_flags(self):
         class _FakeHFDS(list):
             def __init__(self, rows, cols):
@@ -510,12 +471,69 @@ class TestPrepareDatasets(unittest.TestCase):
                 {"split": "train", "streaming": False, "trust_remote_code": True},
             )
 
-    def test_datasets_v4_script_error_fallbacks_for_yodas_and_hf_parquet(self):
+    def test_datasets_v4_script_error_fallbacks_for_hf_parquet(self):
+        class _FakeParquetDS(list):
+            column_names = ["id", "audio", "raw_transcription"]
+
+            def cast_column(self, col, feat):
+                return self
+
+        fake_pq_rows = _FakeParquetDS(
+            [
+                {
+                    "id": "fl_1",
+                    "audio": {"array": np.ones(8000, dtype=np.float32) * 0.1, "sampling_rate": 16000},
+                    "raw_transcription": "Podcast teknologi Jakarta",
+                }
+            ]
+        )
+
+        load_calls = []
+
+        def _fake_load_dataset(*args, **kwargs):
+            load_calls.append((args, kwargs))
+            if args[0] == "parquet":
+                return fake_pq_rows
+            raise RuntimeError("Dataset scripts are no longer supported, but found dataset.py")
+
+        fake_datasets = types.ModuleType("datasets")
+        fake_datasets.Audio = lambda sampling_rate=16000, decode=True: ("Audio", sampling_rate, decode)
+        fake_datasets.load_dataset = _fake_load_dataset
+
+        class _FakeHfApi:
+            def list_repo_files(self, repo_id, repo_type="dataset", revision="main"):
+                if repo_id == "google/fleurs" and revision == "main":
+                    return ["parquet-data/id_id/train-00000-of-00001.parquet"]
+                return ["README.md", "script.py"]
+
+        fake_hf_hub = types.ModuleType("huggingface_hub")
+        fake_hf_hub.HfApi = _FakeHfApi
+        fake_hf_hub.hf_hub_url = (
+            lambda repo_id, path, repo_type="dataset", revision="main": f"https://hf/{repo_id}/{revision}/{path}"
+        )
+
+        with mock.patch.dict(sys.modules, {"datasets": fake_datasets, "huggingface_hub": fake_hf_hub}):
+            fleurs_samples = list(
+                iter_hf_asr_dataset(
+                    repo_id="google/fleurs",
+                    config_name="id_id",
+                    split="train",
+                    text_column="raw_transcription",
+                )
+            )
+            self.assertEqual([s["id"] for s in fleurs_samples], ["fleurs_id_id_fl_1"])
+            self.assertEqual(load_calls[-1][0], ("parquet",))
+
+            with self.assertRaisesRegex(RuntimeError, "datasets<4.0.0"):
+                list(iter_hf_asr_dataset(repo_id="SEACrowd/indspeech_news_lvcsr", split="train"))
+
+    def test_yodas3_1_parquet_metadata_and_tar_slicing(self):
         import io
+        import json
         import tarfile
         import wave
 
-        def _make_wav_bytes(num_samples: int = 8000, sr: int = 16000) -> bytes:
+        def _make_wav_bytes(num_samples: int = 32000, sr: int = 16000) -> bytes:
             buf = io.BytesIO()
             with wave.open(buf, "wb") as wf:
                 wf.setnchannels(1)
@@ -525,86 +543,61 @@ class TestPrepareDatasets(unittest.TestCase):
             return buf.getvalue()
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            txt_path = os.path.join(tmpdir, "00000000.txt")
-            with open(txt_path, "w", encoding="utf-8") as f:
-                f.write("utt_a Halo podcast Indonesia\n")
-                f.write("utt_b [Musik]\n")
+            tar_path = os.path.join(tmpdir, "0000.tar")
+            wav_bytes = _make_wav_bytes(32000, 16000)
+            with tarfile.open(tar_path, "w") as tf:
+                info = tarfile.TarInfo("abc123.webm")
+                info.size = len(wav_bytes)
+                tf.addfile(info, io.BytesIO(wav_bytes))
 
-            tar_path = os.path.join(tmpdir, "00000000.tar.gz")
-            wav_bytes = _make_wav_bytes()
-            with tarfile.open(tar_path, "w:gz") as tf:
-                info_a = tarfile.TarInfo("00000000/utt_a.wav")
-                info_a.size = len(wav_bytes)
-                tf.addfile(info_a, io.BytesIO(wav_bytes))
-                info_b = tarfile.TarInfo("00000000/utt_b.wav")
-                info_b.size = len(wav_bytes)
-                tf.addfile(info_b, io.BytesIO(wav_bytes))
-
-            class _FakeParquetDS(list):
-                column_names = ["id", "audio", "raw_transcription"]
-
-                def cast_column(self, col, feat):
-                    return self
-
-            fake_pq_rows = _FakeParquetDS(
+            transcript_segments = json.dumps(
                 [
-                    {
-                        "id": "fl_1",
-                        "audio": {"array": np.ones(8000, dtype=np.float32) * 0.1, "sampling_rate": 16000},
-                        "raw_transcription": "Podcast teknologi Jakarta",
-                    }
+                    {"start": 0, "duration": 1000, "text": "Selamat pagi, podcast!"},
+                    {"start": 1000, "duration": 500, "text": "[Musik]"},
+                    {"start": 1200, "duration": 800, "text": "halo dunia baru"},
                 ]
             )
-
+            fake_meta_rows = [
+                {"id": "abc123", "shard": "0000", "transcript": transcript_segments},
+            ]
             load_calls = []
 
             def _fake_load_dataset(*args, **kwargs):
                 load_calls.append((args, kwargs))
-                if args[0] == "parquet":
-                    return fake_pq_rows
-                if args[0] == "espnet/yodas":
-                    raise RuntimeError("Dataset scripts are no longer supported, but found yodas.py")
-                raise RuntimeError("Dataset scripts are no longer supported, but found dataset.py")
+                self.assertNotIn("trust_remote_code", kwargs)
+                return fake_meta_rows
 
             fake_datasets = types.ModuleType("datasets")
-            fake_datasets.Audio = lambda sampling_rate=16000, decode=True: ("Audio", sampling_rate, decode)
             fake_datasets.load_dataset = _fake_load_dataset
 
             class _FakeHfApi:
                 def list_repo_files(self, repo_id, repo_type="dataset", revision="main"):
-                    if repo_id == "espnet/yodas":
-                        return ["data/id000/text/00000000.txt", "data/id000/audio/00000000.tar.gz"]
-                    if repo_id == "google/fleurs" and revision == "main":
-                        return ["parquet-data/id_id/train-00000-of-00001.parquet"]
-                    return ["README.md", "script.py"]
+                    self.repo_id = repo_id
+                    return [
+                        "data/id/metadata/0000.parquet",
+                        "data/id/audio/0000.tar",
+                    ]
 
             fake_hf_hub = types.ModuleType("huggingface_hub")
             fake_hf_hub.HfApi = _FakeHfApi
-            fake_hf_hub.hf_hub_download = lambda repo_id, path, repo_type="dataset": txt_path
             fake_hf_hub.hf_hub_url = (
                 lambda repo_id, path, repo_type="dataset", revision="main": (
-                    tar_path if path.endswith(".tar.gz") else f"https://hf/{repo_id}/{revision}/{path}"
+                    tar_path if path.endswith(".tar") else f"https://hf/{repo_id}/{path}"
                 )
             )
 
             with mock.patch.dict(sys.modules, {"datasets": fake_datasets, "huggingface_hub": fake_hf_hub}):
-                yodas_samples = list(iter_yodas_hf(config_names="id000"))
-                self.assertEqual([s["id"] for s in yodas_samples], ["yodas_utt_a"])
-                self.assertEqual(yodas_samples[0]["text"], "Halo podcast Indonesia")
+                samples = list(iter_yodas_hf(config_names="id", require_pnc=False))
+                self.assertEqual(len(samples), 2)
+                self.assertEqual(samples[0]["id"], "yodas3_abc123_0000")
+                self.assertEqual(samples[0]["dataset"], "yodas3_id")
+                self.assertAlmostEqual(samples[0]["duration"], 1.0, places=2)
+                self.assertEqual(samples[1]["id"], "yodas3_abc123_0002")
+                self.assertAlmostEqual(samples[1]["duration"], 0.8, places=2)
+                self.assertEqual(load_calls[0][0], ("parquet",))
 
-                fleurs_samples = list(
-                    iter_hf_asr_dataset(
-                        repo_id="google/fleurs",
-                        config_name="id_id",
-                        split="train",
-                        text_column="raw_transcription",
-                    )
-                )
-                self.assertEqual([s["id"] for s in fleurs_samples], ["fleurs_id_id_fl_1"])
-                self.assertEqual(load_calls[-1][0], ("parquet",))
-
-                with self.assertRaisesRegex(RuntimeError, "datasets<4.0.0"):
-                    list(iter_hf_asr_dataset(repo_id="SEACrowd/indspeech_news_lvcsr", split="train"))
+                pnc_samples = list(iter_yodas_hf(config_names="id", require_pnc=True))
+                self.assertEqual([s["id"] for s in pnc_samples], ["yodas3_abc123_0000"])
 
 
 if __name__ == "__main__":

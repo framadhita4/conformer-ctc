@@ -55,7 +55,8 @@ class LhotsePrepConfig:
     split: Optional[str] = None
     hf_slice: Optional[str] = None
     max_samples: Optional[int] = None
-    yodas_config: str = "id000"
+    yodas_repo: str = "espnet/yodas3.1"
+    yodas_config: str = "id"
     yodas_require_pnc: bool = False
     cv_source: str = "hf"
     cv_dir: Optional[str] = None

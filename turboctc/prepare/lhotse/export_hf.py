@@ -445,7 +445,8 @@ def _build_hf_sample_iterator(
     split: Optional[str] = None,
     max_samples: Optional[int] = None,
     hf_slice_spec: Optional[str] = None,
-    yodas_config: str = "id000",
+    yodas_repo: str = "espnet/yodas3.1",
+    yodas_config: str = "id",
     yodas_require_pnc: bool = False,
     cv_source: str = "hf",
     cv_dir: Optional[str] = None,
@@ -508,15 +509,17 @@ def _build_hf_sample_iterator(
         )
     if src == "yodas":
         resolved_split = split or "train"
+        cfg_tag = yodas_config.split(",")[0].strip()
         return (
             iter_yodas_hf(
+                repo_id=yodas_repo,
                 config_names=yodas_config,
                 split=resolved_split,
                 require_pnc=yodas_require_pnc,
                 max_samples=max_samples,
                 hf_slice=hf_slice,
             ),
-            f"yodas_{yodas_config.split(',')[0].strip()}",
+            f"yodas3_{cfg_tag}",
         )
     if src == "hf":
         if not hf_dataset or not str(hf_dataset).strip():

@@ -1,11 +1,11 @@
-"""Shared speech corpus iterators (GigaSpeech 2, Common Voice, YODAS) for Stage 1 prep."""
+"""Shared speech corpus iterators (GigaSpeech 2, Common Voice, YODAS v3, generic HF) for Stage 1 prep."""
 
 from collections import Counter
 import csv
 import json
 import os
 import re
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 
 from turboctc.data.streaming import open_tar_stream, resolve_shard_urls
 from turboctc.prepare.hf_gs2 import build_sample_from_extracted_audio
@@ -15,11 +15,50 @@ from turboctc.preprocessing.audio import (
     AUDIO_EXT_SET,
     decode_audio_to_float32_mono,
     probe_audio_bytes_info,
+    resample_audio_array_mono,
 )
 from turboctc.preprocessing.text import normalize_indonesian_text
 
 _ANNOTATION_ONLY_RE = re.compile(r"(\[[^\]]*\]|<[^>]*>|\([^)]*\))")
 _MULTI_SPACE_RE = re.compile(r"\s+")
+_DEFAULT_HF_TEXT_COLUMNS = (
+    "raw_transcription",
+    "sentence",
+    "text",
+    "transcription",
+    "transcript",
+)
+
+
+def _limit_samples(
+    samples: Iterable[Dict[str, Any]],
+    max_hours: Optional[float] = None,
+    max_samples: Optional[int] = None,
+) -> Iterator[Dict[str, Any]]:
+    """Yield samples up to `max_hours` total duration and/or `max_samples` count."""
+    if max_samples is not None and max_samples <= 0:
+        return
+    max_sec = max_hours * 3600.0 if max_hours is not None else float("inf")
+    seen_sec = 0.0
+    yielded = 0
+    for sample in samples:
+        yield sample
+        seen_sec += float(sample.get("duration") or 0.0)
+        yielded += 1
+        if seen_sec >= max_sec or (max_samples is not None and yielded >= max_samples):
+            return
+
+
+def _iter_hf_sliced(
+    ds: Iterable[Dict[str, Any]],
+    hf_slice: Optional[Tuple[int, int]],
+) -> Iterator[Tuple[int, Dict[str, Any]]]:
+    """Yield `(idx, row)` pairs matching `hf_slice = (slice_idx, num_slices)`."""
+    slice_idx, num_slices = hf_slice if hf_slice is not None else (0, 1)
+    for idx, row in enumerate(ds):
+        if num_slices > 1 and (idx % num_slices) != slice_idx:
+            continue
+        yield idx, row
 
 
 def iter_gigaspeech2_shards(
@@ -32,64 +71,54 @@ def iter_gigaspeech2_shards(
     if not shards:
         raise FileNotFoundError(f"No tar shards matched: {shard_urls}")
 
-    max_sec = max_hours * 3600.0 if max_hours is not None else float("inf")
-    seen_sec = 0.0
-    yielded = 0
+    def _generate() -> Iterator[Dict[str, Any]]:
+        for shard_uri in shards:
+            grouped: Dict[str, Dict[str, bytes]] = {}
+            with open_tar_stream(shard_uri) as tf:
+                for member in tf:
+                    if not member.isfile():
+                        continue
+                    fobj = tf.extractfile(member)
+                    if fobj is None:
+                        continue
+                    stem, ext = os.path.splitext(member.name)
+                    bucket = grouped.setdefault(stem, {})
+                    bucket[ext.lower()] = fobj.read()
 
-    for shard_uri in shards:
-        grouped: Dict[str, Dict[str, bytes]] = {}
-        with open_tar_stream(shard_uri) as tf:
-            for member in tf:
-                if not member.isfile():
-                    continue
-                fobj = tf.extractfile(member)
-                if fobj is None:
-                    continue
-                data = fobj.read()
-                stem, ext = os.path.splitext(member.name)
-                ext = ext.lower()
-                bucket = grouped.setdefault(stem, {})
-                bucket[ext] = data
+                    audio_ext = next((e for e in AUDIO_EXT_SET if e in bucket), None)
+                    meta_ext = ".json" if ".json" in bucket else (".txt" if ".txt" in bucket else None)
+                    if audio_ext is None or meta_ext is None:
+                        continue
 
-                audio_ext = next((e for e in AUDIO_EXT_SET if e in bucket), None)
-                meta_ext = ".json" if ".json" in bucket else (".txt" if ".txt" in bucket else None)
-                if audio_ext is None or meta_ext is None:
-                    continue
+                    sample_files = grouped.pop(stem)
+                    meta = (
+                        json.loads(sample_files[".json"].decode("utf-8"))
+                        if meta_ext == ".json"
+                        else {"text": sample_files[".txt"].decode("utf-8")}
+                    )
+                    text = str(meta.get("text") or "").strip()
+                    if not text:
+                        continue
 
-                sample_files = grouped.pop(stem)
-                if meta_ext == ".json":
-                    meta = json.loads(sample_files[".json"].decode("utf-8"))
-                else:
-                    meta = {"text": sample_files[".txt"].decode("utf-8")}
+                    raw_audio = sample_files[audio_ext]
+                    sr, channels, probed_dur = probe_audio_bytes_info(raw_audio)
+                    dur = meta.get("duration", probed_dur)
+                    if dur is None or float(dur) <= 0.0:
+                        _, _, dur = decode_audio_to_float32_mono(raw_audio)
 
-                text = str(meta.get("text") or "").strip()
-                if not text:
-                    continue
+                    raw_id = str(meta.get("id") or os.path.basename(stem))
+                    yield {
+                        "id": raw_id if raw_id.startswith("gs2_") else f"gs2_{raw_id}",
+                        "dataset": str(meta.get("dataset") or "gigaspeech2_id"),
+                        "text": text,
+                        "duration": float(dur),
+                        "audio_bytes": raw_audio,
+                        "audio_ext": audio_ext.lstrip("."),
+                        "sample_rate": sr or 0,
+                        "channels": channels or 0,
+                    }
 
-                raw_audio = sample_files[audio_ext]
-                sr, channels, probed_dur = probe_audio_bytes_info(raw_audio)
-                dur = meta.get("duration", probed_dur)
-                if dur is None or float(dur) <= 0.0:
-                    _, _, dur = decode_audio_to_float32_mono(raw_audio)
-                dur = float(dur)
-
-                raw_id = str(meta.get("id") or os.path.basename(stem))
-                utt_id = raw_id if raw_id.startswith("gs2_") else f"gs2_{raw_id}"
-
-                yield {
-                    "id": utt_id,
-                    "dataset": str(meta.get("dataset") or "gigaspeech2_id"),
-                    "text": text,
-                    "duration": dur,
-                    "audio_bytes": raw_audio,
-                    "audio_ext": audio_ext.lstrip("."),
-                    "sample_rate": sr or 0,
-                    "channels": channels or 0,
-                }
-                seen_sec += dur
-                yielded += 1
-                if seen_sec >= max_sec or (max_samples is not None and yielded >= max_samples):
-                    return
+    yield from _limit_samples(_generate(), max_hours=max_hours, max_samples=max_samples)
 
 
 def iter_gigaspeech2_manifest(
@@ -98,35 +127,29 @@ def iter_gigaspeech2_manifest(
     max_samples: Optional[int] = None,
 ) -> Iterator[Dict[str, Any]]:
     """Stream samples from an existing JSONL manifest pointing to local audio files."""
-    max_sec = max_hours * 3600.0 if max_hours is not None else float("inf")
-    seen_sec = 0.0
-    yielded = 0
 
-    with open(manifest_path, "r", encoding="utf-8") as f:
-        for idx, line in enumerate(f):
-            line = line.strip()
-            if not line:
-                continue
-            obj = json.loads(line)
-            audio_path = str(obj.get("audio_path") or "")
-            text = str(obj.get("text") or "").strip()
-            if not audio_path or not os.path.exists(audio_path) or not text:
-                continue
-            dur = float(obj.get("duration") or 0.0)
-            raw_id = str(obj.get("id") or os.path.splitext(os.path.basename(audio_path))[0] or f"row_{idx}")
-            utt_id = raw_id if raw_id.startswith("gs2_") else f"gs2_{raw_id}"
-            yield {
-                "id": utt_id,
-                "dataset": str(obj.get("dataset") or "gigaspeech2_id"),
-                "text": text,
-                "duration": dur if dur > 0.0 else None,
-                "audio_path": audio_path,
-            }
-            if dur > 0.0:
-                seen_sec += dur
-            yielded += 1
-            if seen_sec >= max_sec or (max_samples is not None and yielded >= max_samples):
-                return
+    def _generate() -> Iterator[Dict[str, Any]]:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            for idx, line in enumerate(f):
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                audio_path = str(obj.get("audio_path") or "")
+                text = str(obj.get("text") or "").strip()
+                if not audio_path or not os.path.exists(audio_path) or not text:
+                    continue
+                dur = float(obj.get("duration") or 0.0)
+                raw_id = str(obj.get("id") or os.path.splitext(os.path.basename(audio_path))[0] or f"row_{idx}")
+                yield {
+                    "id": raw_id if raw_id.startswith("gs2_") else f"gs2_{raw_id}",
+                    "dataset": str(obj.get("dataset") or "gigaspeech2_id"),
+                    "text": text,
+                    "duration": dur if dur > 0.0 else None,
+                    "audio_path": audio_path,
+                }
+
+    yield from _limit_samples(_generate(), max_hours=max_hours, max_samples=max_samples)
 
 
 def _votes_pass(row: Dict[str, Any], min_up_votes: int, max_down_votes: int) -> bool:
@@ -153,43 +176,39 @@ def iter_common_voice_tsv(
         raise FileNotFoundError(f"Common Voice TSV not found: {tsv_path}")
 
     clips_dir = os.path.join(cv_dir, "clips")
-    max_sec = max_hours * 3600.0 if max_hours is not None else float("inf")
-    seen_sec = 0.0
-    yielded = 0
 
-    with open(tsv_path, "r", encoding="utf-8", newline="") as f:
-        for idx, row in enumerate(csv.DictReader(f, delimiter="\t")):
-            text = str(row.get("sentence") or row.get("text") or "").strip()
-            rel_path = str(row.get("path") or "").strip()
-            if not text or not rel_path or not _votes_pass(row, min_up_votes, max_down_votes):
-                continue
-
-            clip_path = rel_path if os.path.isabs(rel_path) else os.path.join(clips_dir, rel_path)
-            if not os.path.exists(clip_path):
-                clip_path = os.path.join(cv_dir, rel_path)
-                if not os.path.exists(clip_path):
+    def _generate() -> Iterator[Dict[str, Any]]:
+        with open(tsv_path, "r", encoding="utf-8", newline="") as f:
+            for idx, row in enumerate(csv.DictReader(f, delimiter="\t")):
+                text = str(row.get("sentence") or row.get("text") or "").strip()
+                rel_path = str(row.get("path") or "").strip()
+                if not text or not rel_path or not _votes_pass(row, min_up_votes, max_down_votes):
                     continue
 
-            try:
-                arr, sr, dur = decode_audio_to_float32_mono(clip_path)
-            except Exception:
-                continue
-            if dur <= 0.0 or sr <= 0:
-                continue
+                clip_path = rel_path if os.path.isabs(rel_path) else os.path.join(clips_dir, rel_path)
+                if not os.path.exists(clip_path):
+                    clip_path = os.path.join(cv_dir, rel_path)
+                    if not os.path.exists(clip_path):
+                        continue
 
-            stem = os.path.splitext(os.path.basename(rel_path))[0] or f"utt_{idx}"
-            yield {
-                "id": f"cv_{stem}",
-                "dataset": "common_voice_id",
-                "text": text,
-                "duration": dur,
-                "audio_array": arr,
-                "sample_rate": sr,
-            }
-            seen_sec += dur
-            yielded += 1
-            if seen_sec >= max_sec or (max_samples is not None and yielded >= max_samples):
-                return
+                try:
+                    arr, sr, dur = decode_audio_to_float32_mono(clip_path)
+                except Exception:
+                    continue
+                if dur <= 0.0 or sr <= 0:
+                    continue
+
+                stem = os.path.splitext(os.path.basename(rel_path))[0] or f"utt_{idx}"
+                yield {
+                    "id": f"cv_{stem}",
+                    "dataset": "common_voice_id",
+                    "text": text,
+                    "duration": dur,
+                    "audio_array": arr,
+                    "sample_rate": sr,
+                }
+
+    yield from _limit_samples(_generate(), max_hours=max_hours, max_samples=max_samples)
 
 
 def is_yodas_text_clean(
@@ -219,10 +238,6 @@ def is_yodas_text_clean(
     return True
 
 
-def _is_dataset_script_unsupported_error(exc: BaseException) -> bool:
-    return "dataset scripts are no longer supported" in str(exc).lower()
-
-
 def _split_name_aliases(split: str) -> Tuple[str, ...]:
     s = split.strip().lower()
     if s in ("val", "dev", "validation"):
@@ -241,10 +256,7 @@ def _match_parquet_files(
 
     if cfg_clean:
         cfg_lower = cfg_clean.lower()
-        cfg_matches = [
-            f for f in parquets
-            if f"/{cfg_lower}/" in f"/{f.lower()}"
-        ]
+        cfg_matches = [f for f in parquets if f"/{cfg_lower}/" in f"/{f.lower()}"]
         if not cfg_matches and cfg_lower != "default":
             cfg_matches = [f for f in parquets if "/default/" in f"/{f.lower()}"]
         if cfg_matches:
@@ -252,7 +264,8 @@ def _match_parquet_files(
 
     aliases = _split_name_aliases(split)
     split_matches = [
-        f for f in parquets
+        f
+        for f in parquets
         if any(
             f"/{alias}/" in f"/{f.lower()}"
             or os.path.basename(f.lower()).startswith(f"{alias}-")
@@ -260,7 +273,7 @@ def _match_parquet_files(
             for alias in aliases
         )
     ]
-    return sorted(split_matches) if split_matches else []
+    return sorted(split_matches)
 
 
 def _load_hf_parquet_fallback(
@@ -284,10 +297,7 @@ def _load_hf_parquet_fallback(
     for rev, repo_files in candidates:
         matched = _match_parquet_files(repo_files, cfg_clean=cfg_clean, split=split)
         if matched:
-            urls = [
-                hf_hub_url(repo_id, path, repo_type="dataset", revision=rev)
-                for path in matched
-            ]
+            urls = [hf_hub_url(repo_id, path, repo_type="dataset", revision=rev) for path in matched]
             return load_dataset("parquet", data_files={"train": urls}, split="train", streaming=streaming)
 
     raise RuntimeError(
@@ -297,60 +307,27 @@ def _load_hf_parquet_fallback(
     )
 
 
-def _iter_yodas_direct_rows(repo_id: str, cfg_name: str) -> Iterator[Dict[str, Any]]:
-    """Stream `espnet/yodas` `data/{cfg}/text/*.txt` + `audio/*.tar.gz` directly without `yodas.py`."""
-    from huggingface_hub import HfApi, hf_hub_download, hf_hub_url
+def _load_hf_dataset(
+    repo_id: str,
+    config_name: Optional[str],
+    split: str,
+    streaming: bool,
+    trust_remote_code: bool = False,
+) -> Any:
+    from datasets import load_dataset
 
-    api = HfApi()
-    repo_files = api.list_repo_files(repo_id, repo_type="dataset")
-    text_prefix = f"data/{cfg_name}/text/"
-    audio_prefix = f"data/{cfg_name}/audio/"
+    load_kwargs: Dict[str, Any] = {"split": split, "streaming": streaming}
+    if trust_remote_code:
+        load_kwargs["trust_remote_code"] = True
 
-    text_by_shard = {
-        f[len(text_prefix):-4]: f
-        for f in repo_files
-        if f.startswith(text_prefix) and f.endswith(".txt")
-    }
-    audio_by_shard = {
-        f[len(audio_prefix):-7]: f
-        for f in repo_files
-        if f.startswith(audio_prefix) and f.endswith(".tar.gz")
-    }
-    shard_keys = sorted(set(text_by_shard) & set(audio_by_shard))
-    if not shard_keys:
-        raise FileNotFoundError(
-            f"No matching `{text_prefix}*.txt` and `{audio_prefix}*.tar.gz` shards found in `{repo_id}`."
-        )
-
-    for shard_key in shard_keys:
-        local_txt = hf_hub_download(repo_id, text_by_shard[shard_key], repo_type="dataset")
-        utt2text: Dict[str, str] = {}
-        with open(local_txt, "r", encoding="utf-8") as tf:
-            for line in tf:
-                parts = line.strip().split(maxsplit=1)
-                if len(parts) == 2:
-                    utt2text[parts[0]] = parts[1]
-        if not utt2text:
-            continue
-
-        tar_url = hf_hub_url(repo_id, audio_by_shard[shard_key], repo_type="dataset")
-        with open_tar_stream(tar_url) as archive:
-            for member in archive:
-                if not member.isfile():
-                    continue
-                utt_id = os.path.splitext(os.path.basename(member.name))[0]
-                text = utt2text.get(utt_id)
-                if not text:
-                    continue
-                fobj = archive.extractfile(member)
-                if fobj is None:
-                    continue
-                yield {
-                    "id": utt_id,
-                    "utt_id": utt_id,
-                    "text": text,
-                    "audio": {"bytes": fobj.read(), "path": member.name},
-                }
+    try:
+        if config_name is not None:
+            return load_dataset(repo_id, config_name, **load_kwargs)
+        return load_dataset(repo_id, **load_kwargs)
+    except RuntimeError as exc:
+        if "dataset scripts are no longer supported" not in str(exc).lower():
+            raise
+        return _load_hf_parquet_fallback(repo_id, config_name, split=split, streaming=streaming)
 
 
 def iter_common_voice_hf(
@@ -365,45 +342,182 @@ def iter_common_voice_hf(
     streaming: bool = True,
 ) -> Iterator[Dict[str, Any]]:
     """Stream Indonesian clips from a Hugging Face Common Voice dataset."""
-    from datasets import load_dataset
-
-    try:
-        ds = load_dataset(repo_id, config_name, split=split, streaming=streaming)
-    except RuntimeError as exc:
-        if not _is_dataset_script_unsupported_error(exc):
-            raise
-        ds = _load_hf_parquet_fallback(repo_id, config_name, split=split, streaming=streaming)
+    ds = _load_hf_dataset(repo_id, config_name, split=split, streaming=streaming)
     ds = cast_hf_audio_column(ds, decode=True, sampling_rate=16000)
 
-    max_sec = max_hours * 3600.0 if max_hours is not None else float("inf")
-    seen_sec = 0.0
-    yielded = 0
+    def _generate() -> Iterator[Dict[str, Any]]:
+        for idx, row in _iter_hf_sliced(ds, hf_slice):
+            text = str(row.get("sentence") or row.get("text") or "").strip()
+            if not text or not _votes_pass(row, min_up_votes, max_down_votes):
+                continue
+            audio_info = extract_hf_audio(row)
+            if audio_info is None:
+                continue
+            raw_path = str(audio_info.get("path") or row.get("path") or "")
+            stem = os.path.splitext(os.path.basename(raw_path))[0] if raw_path else f"hf_{idx}"
+            yield build_sample_from_extracted_audio(f"cv_{stem}", "common_voice_id", text, audio_info)
+
+    yield from _limit_samples(_generate(), max_hours=max_hours, max_samples=max_samples)
+
+
+def _extract_yodas3_transcripts(meta_ds: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
+    return {
+        str(r["id"]): r["transcript"]
+        for r in meta_ds
+        if r.get("id") is not None and r.get("transcript")
+    }
+
+
+def _iter_yodas3_shard_samples(
+    tar_url: str,
+    shard_meta: Dict[str, Any],
+    lang: str,
+    min_words: int,
+    require_pnc: bool,
+    slice_idx: int,
+    num_slices: int,
+    shard_level_slice: bool,
+    row_counter: List[int],
+) -> Iterator[Dict[str, Any]]:
+    """Stream segment dicts from one YODAS v3 `.tar` shard."""
+    with open_tar_stream(tar_url) as archive:
+        for member in archive:
+            if not member.isfile():
+                continue
+            key = os.path.splitext(os.path.basename(member.name))[0]
+            raw_transcript = shard_meta.get(key)
+            if not raw_transcript:
+                continue
+            try:
+                segments = json.loads(raw_transcript) if isinstance(raw_transcript, str) else raw_transcript
+            except Exception:
+                continue
+            if not isinstance(segments, list) or not segments:
+                continue
+
+            fobj = archive.extractfile(member)
+            if fobj is None:
+                continue
+            raw_bytes = fobj.read()
+            if not raw_bytes:
+                continue
+            try:
+                arr, sr, _ = decode_audio_to_float32_mono(raw_bytes)
+            except Exception:
+                continue
+            mono_16k = arr if sr == 16000 else resample_audio_array_mono(arr, sr, target_sr=16000)
+            if len(mono_16k) == 0:
+                continue
+
+            for seg_idx, seg in enumerate(segments):
+                if not isinstance(seg, dict):
+                    continue
+                if not shard_level_slice and num_slices > 1 and (row_counter[0] % num_slices) != slice_idx:
+                    row_counter[0] += 1
+                    continue
+                row_counter[0] += 1
+
+                text = str(seg.get("text") or "").strip()
+                if not is_yodas_text_clean(text, min_words=min_words):
+                    continue
+                if require_pnc and not has_pnc_formatting(text):
+                    continue
+
+                start_ms = float(seg.get("start") or 0.0)
+                dur_ms = float(seg.get("duration") or 0.0)
+                if dur_ms <= 0.0:
+                    continue
+                start_i = max(0, int(round((start_ms / 1000.0) * 16000.0)))
+                end_i = min(len(mono_16k), int(round(((start_ms + dur_ms) / 1000.0) * 16000.0)))
+                seg_wav = mono_16k[start_i:end_i]
+                if len(seg_wav) == 0:
+                    continue
+
+                yield {
+                    "id": f"yodas3_{key}_{seg_idx:04d}",
+                    "dataset": f"yodas3_{lang}",
+                    "text": text,
+                    "duration": float(len(seg_wav) / 16000.0),
+                    "audio_array": seg_wav,
+                    "sample_rate": 16000,
+                }
+
+
+def _iter_yodas3_samples(
+    repo_id: str,
+    lang: str,
+    split: str = "train",
+    min_words: int = 2,
+    require_pnc: bool = False,
+    hf_slice: Optional[Tuple[int, int]] = None,
+    streaming: bool = True,
+) -> Iterator[Dict[str, Any]]:
+    """Stream YODAS v3 (`espnet/yodas3.1`) Parquet metadata + WebDataset `.tar` audio shards."""
+    from datasets import load_dataset
+    from huggingface_hub import HfApi, hf_hub_url
+
+    repo_files = HfApi().list_repo_files(repo_id, repo_type="dataset")
+    audio_prefix = f"data/{lang}/audio/"
+    meta_prefix = f"data/{lang}/metadata/"
+
+    audio_by_shard = {
+        f[len(audio_prefix) : -4]: f
+        for f in repo_files
+        if f.startswith(audio_prefix) and f.endswith(".tar")
+    }
+    meta_by_shard = {
+        f[len(meta_prefix) : -8]: f
+        for f in repo_files
+        if f.startswith(meta_prefix) and f.endswith(".parquet")
+    }
+    if not audio_by_shard:
+        raise FileNotFoundError(
+            f"No `{audio_prefix}*.tar` shards found in `{repo_id}` for language {lang!r}."
+        )
+
+    paired_shards = sorted(set(audio_by_shard) & set(meta_by_shard))
+    all_shards = paired_shards or sorted(audio_by_shard)
     slice_idx, num_slices = hf_slice if hf_slice is not None else (0, 1)
+    shard_level_slice = num_slices > 1 and len(all_shards) >= num_slices
 
-    for idx, row in enumerate(ds):
-        if num_slices > 1 and (idx % num_slices) != slice_idx:
-            continue
-        text = str(row.get("sentence") or row.get("text") or "").strip()
-        if not text or not _votes_pass(row, min_up_votes, max_down_votes):
+    global_meta: Optional[Dict[str, Any]] = None
+    if not paired_shards:
+        meta_ds = load_dataset(repo_id, f"{lang}_metadata", split=split, streaming=streaming)
+        global_meta = _extract_yodas3_transcripts(meta_ds)
+
+    row_counter = [0]
+    for s_idx, shard_key in enumerate(all_shards):
+        if shard_level_slice and (s_idx % num_slices) != slice_idx:
             continue
 
-        audio_info = extract_hf_audio(row)
-        if audio_info is None:
+        if paired_shards:
+            meta_url = hf_hub_url(repo_id, meta_by_shard[shard_key], repo_type="dataset")
+            meta_ds = load_dataset("parquet", data_files=meta_url, split="train", streaming=False)
+            shard_meta = _extract_yodas3_transcripts(meta_ds)
+        else:
+            assert global_meta is not None
+            shard_meta = global_meta
+
+        if not shard_meta:
             continue
 
-        raw_path = str(audio_info.get("path") or row.get("path") or "")
-        stem = os.path.splitext(os.path.basename(raw_path))[0] if raw_path else f"hf_{idx}"
-        sample = build_sample_from_extracted_audio(f"cv_{stem}", "common_voice_id", text, audio_info)
-        yield sample
-        seen_sec += float(sample["duration"])
-        yielded += 1
-        if seen_sec >= max_sec or (max_samples is not None and yielded >= max_samples):
-            return
+        tar_url = hf_hub_url(repo_id, audio_by_shard[shard_key], repo_type="dataset")
+        yield from _iter_yodas3_shard_samples(
+            tar_url=tar_url,
+            shard_meta=shard_meta,
+            lang=lang,
+            min_words=min_words,
+            require_pnc=require_pnc,
+            slice_idx=slice_idx,
+            num_slices=num_slices,
+            shard_level_slice=shard_level_slice,
+            row_counter=row_counter,
+        )
 
 
 def iter_yodas_hf(
-    repo_id: str = "espnet/yodas",
-    config_names: Union[str, Sequence[str]] = ("id000",),
+    repo_id: str = "espnet/yodas3.1",
+    config_names: Union[str, Sequence[str]] = ("id",),
     split: str = "train",
     min_words: int = 2,
     require_pnc: bool = False,
@@ -412,61 +526,26 @@ def iter_yodas_hf(
     hf_slice: Optional[Tuple[int, int]] = None,
     streaming: bool = True,
 ) -> Iterator[Dict[str, Any]]:
-    """Stream Indonesian speech utterances from Hugging Face `espnet/yodas` (`id000`, `id100`, etc.)."""
-    from datasets import load_dataset
-
-    if isinstance(config_names, str):
-        configs = [c.strip() for c in config_names.split(",") if c.strip()]
-    else:
-        configs = [str(c).strip() for c in config_names if str(c).strip()]
+    """Stream speech utterances from Hugging Face YODAS v3 (`espnet/yodas3.1`, e.g. `id`, `en`)."""
+    raw_configs = config_names.split(",") if isinstance(config_names, str) else config_names
+    configs = [str(c).strip() for c in raw_configs if str(c).strip()]
     if not configs:
-        raise ValueError("Provide at least one YODAS config name (e.g. 'id000').")
+        raise ValueError("Provide at least one YODAS v3 language config (e.g. 'id').")
 
-    max_sec = max_hours * 3600.0 if max_hours is not None else float("inf")
-    seen_sec = 0.0
-    yielded = 0
-    slice_idx, num_slices = hf_slice if hf_slice is not None else (0, 1)
-
-    for cfg_name in configs:
-        try:
-            ds = load_dataset(repo_id, cfg_name, split=split, streaming=streaming, trust_remote_code=True)
-            ds = cast_hf_audio_column(ds, decode=True, sampling_rate=16000)
-        except RuntimeError as exc:
-            if not _is_dataset_script_unsupported_error(exc):
-                raise
-            ds = _iter_yodas_direct_rows(repo_id, cfg_name)
-        for idx, row in enumerate(ds):
-            if num_slices > 1 and (idx % num_slices) != slice_idx:
-                continue
-            text = str(row.get("text") or row.get("sentence") or "").strip()
-            if not is_yodas_text_clean(text, min_words=min_words):
-                continue
-            if require_pnc and not has_pnc_formatting(text):
-                continue
-
-            audio_info = extract_hf_audio(row)
-            if audio_info is None:
-                continue
-
-            raw_id = str(row.get("utt_id") or row.get("id") or f"{cfg_name}_{idx:08d}").strip()
-            utt_id = raw_id if raw_id.startswith("yodas_") else f"yodas_{raw_id}"
-            sample = build_sample_from_extracted_audio(
-                utt_id.replace("/", "_"), f"yodas_{cfg_name}", text, audio_info
+    def _generate() -> Iterator[Dict[str, Any]]:
+        for cfg_name in configs:
+            lang = cfg_name[: -len("_metadata")] if cfg_name.endswith("_metadata") else cfg_name
+            yield from _iter_yodas3_samples(
+                repo_id=repo_id,
+                lang=lang,
+                split=split,
+                min_words=min_words,
+                require_pnc=require_pnc,
+                hf_slice=hf_slice,
+                streaming=streaming,
             )
-            yield sample
-            seen_sec += float(sample["duration"])
-            yielded += 1
-            if seen_sec >= max_sec or (max_samples is not None and yielded >= max_samples):
-                return
 
-
-_DEFAULT_HF_TEXT_COLUMNS = (
-    "raw_transcription",
-    "sentence",
-    "text",
-    "transcription",
-    "transcript",
-)
+    yield from _limit_samples(_generate(), max_hours=max_hours, max_samples=max_samples)
 
 
 def _resolve_hf_row_text(row: Dict[str, Any], text_column: Optional[str]) -> str:
@@ -499,25 +578,19 @@ def iter_hf_asr_dataset(
     streaming: bool = True,
 ) -> Iterator[Dict[str, Any]]:
     """Stream any Hugging Face ASR dataset (`fleurs`, `librivox`, `indocsc`, etc.) into canonical sample dicts."""
-    from datasets import Audio, load_dataset
+    from datasets import Audio
 
     if not repo_id or not str(repo_id).strip():
         raise ValueError("`repo_id` must be a non-empty Hugging Face dataset repository ID.")
 
-    load_kwargs: Dict[str, Any] = {"split": split, "streaming": streaming}
-    if trust_remote_code:
-        load_kwargs["trust_remote_code"] = True
-
     cfg_clean = config_name.strip() if isinstance(config_name, str) and config_name.strip() else None
-    try:
-        if cfg_clean is not None:
-            ds = load_dataset(repo_id, cfg_clean, **load_kwargs)
-        else:
-            ds = load_dataset(repo_id, **load_kwargs)
-    except RuntimeError as exc:
-        if not _is_dataset_script_unsupported_error(exc):
-            raise
-        ds = _load_hf_parquet_fallback(repo_id, cfg_clean, split=split, streaming=streaming)
+    ds = _load_hf_dataset(
+        repo_id,
+        cfg_clean,
+        split=split,
+        streaming=streaming,
+        trust_remote_code=trust_remote_code,
+    )
 
     audio_col = audio_column.strip() if isinstance(audio_column, str) and audio_column.strip() else None
     if audio_col and audio_col not in ("audio", "wav"):
@@ -538,35 +611,26 @@ def iter_hf_asr_dataset(
         )
     prefix = _sanitize_dataset_tag(id_prefix) if id_prefix else resolved_dataset
 
-    max_sec = max_hours * 3600.0 if max_hours is not None else float("inf")
-    seen_sec = 0.0
-    yielded = 0
-    slice_idx, num_slices = hf_slice if hf_slice is not None else (0, 1)
+    def _generate() -> Iterator[Dict[str, Any]]:
+        for idx, row in _iter_hf_sliced(ds, hf_slice):
+            text = _resolve_hf_row_text(row, text_column)
+            if not text:
+                continue
 
-    for idx, row in enumerate(ds):
-        if num_slices > 1 and (idx % num_slices) != slice_idx:
-            continue
-        text = _resolve_hf_row_text(row, text_column)
-        if not text:
-            continue
+            audio_row = {"audio": row.get(audio_col)} if (audio_col and audio_col not in ("audio", "wav")) else row
+            audio_info = extract_hf_audio(audio_row)
+            if audio_info is None:
+                continue
 
-        audio_row = {"audio": row.get(audio_col)} if (audio_col and audio_col not in ("audio", "wav")) else row
-        audio_info = extract_hf_audio(audio_row)
-        if audio_info is None:
-            continue
+            raw_id = str(
+                row.get("utt_id")
+                or row.get("segment_id")
+                or row.get("id")
+                or os.path.splitext(os.path.basename(str(audio_info.get("path") or "")))[0]
+                or f"{idx:08d}"
+            ).strip()
+            clean_id = raw_id.replace("/", "_")
+            utt_id = clean_id if clean_id.startswith(f"{prefix}_") else f"{prefix}_{clean_id}"
+            yield build_sample_from_extracted_audio(utt_id, resolved_dataset, text, audio_info)
 
-        raw_id = str(
-            row.get("utt_id")
-            or row.get("segment_id")
-            or row.get("id")
-            or os.path.splitext(os.path.basename(str(audio_info.get("path") or "")))[0]
-            or f"{idx:08d}"
-        ).strip()
-        clean_id = raw_id.replace("/", "_")
-        utt_id = clean_id if clean_id.startswith(f"{prefix}_") else f"{prefix}_{clean_id}"
-        sample = build_sample_from_extracted_audio(utt_id, resolved_dataset, text, audio_info)
-        yield sample
-        seen_sec += float(sample["duration"])
-        yielded += 1
-        if seen_sec >= max_sec or (max_samples is not None and yielded >= max_samples):
-            return
+    yield from _limit_samples(_generate(), max_hours=max_hours, max_samples=max_samples)
