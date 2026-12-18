@@ -137,47 +137,6 @@ def resolve_resume_path(output_dir: str, resume_from: Optional[str]) -> Optional
     return resume_from
 
 
-def resolve_text_mode_from_checkpoint(
-    cfg: Any,
-    ckpt: Optional[dict],
-    stage_label: str,
-    is_main: bool = True,
-) -> str:
-    """Resolve `cfg.text_mode` (`'auto'` inherits from upstream checkpoint) and warn on mismatch."""
-    ckpt_cfg = None
-    if ckpt is not None:
-        ckpt_cfg = ckpt.get("train_config") or ckpt.get("distill_config") or ckpt.get("robust_config")
-    ckpt_mode = getattr(ckpt_cfg, "text_mode", None) if ckpt_cfg is not None else None
-    ckpt_num_to_words = getattr(ckpt_cfg, "numbers_to_words", None) if ckpt_cfg is not None else None
-
-    raw_mode = getattr(cfg, "text_mode", "auto")
-    mode = str(raw_mode or "auto").strip().lower()
-    if mode == "auto":
-        if ckpt_mode in ("lowercase", "pnc"):
-            cfg.text_mode = ckpt_mode
-            if getattr(cfg, "numbers_to_words", None) is None:
-                cfg.numbers_to_words = ckpt_num_to_words
-            if is_main:
-                log(
-                    f"[{stage_label}] Inherited text_mode={cfg.text_mode!r}, "
-                    f"numbers_to_words={getattr(cfg, 'numbers_to_words', None)!r} from upstream checkpoint."
-                )
-        else:
-            cfg.text_mode = "lowercase"
-    else:
-        if mode not in ("lowercase", "pnc"):
-            raise ValueError(
-                f"Unsupported text_mode={raw_mode!r}; expected 'auto', 'lowercase', or 'pnc'."
-            )
-        cfg.text_mode = mode
-        if ckpt_mode in ("lowercase", "pnc") and ckpt_mode != mode and is_main:
-            log(
-                f"[{stage_label} WARNING] Upstream checkpoint used text_mode={ckpt_mode!r}, "
-                f"but {stage_label} is configured with text_mode={mode!r}."
-            )
-    return str(cfg.text_mode)
-
-
 def build_frontend(
     model_cfg: TurboCTCConfig,
     base_cfg: BaseTrainConfig,

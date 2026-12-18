@@ -7,16 +7,14 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from turboctc.augmentation.waveform import RobustDistortionPipeline, add_background_noise
-from turboctc.data.collate import collate_ctc_batch, collate_robust_pair_batch
+from turboctc.augmentation.waveform import add_background_noise
+from turboctc.data.collate import collate_ctc_batch
 from turboctc.data.lhotse.common import (
     _extract_cut_text,
-    _extract_cut_utt_id,
     _require_lhotse,
 )
 from turboctc.data.lhotse.cuts import filter_cuts_for_ctc, load_lhotse_cuts
-from turboctc.data.teacher_store import TeacherTopKStore
-from turboctc.preprocessing.text import normalize_text_for_mode
+from turboctc.data.records import encode_utterance_text
 
 
 def _count_or_peek_cuts(cuts: Any, limit: int) -> int:
@@ -126,9 +124,6 @@ class LhotseCTCDataset(Dataset):
         noise_prob: float = 0.0,
         noise_snr_range: Tuple[float, float] = (-5.0, 20.0),
         noise_bank: Optional[List[torch.Tensor]] = None,
-        robust_pipeline: Optional[RobustDistortionPipeline] = None,
-        teacher_store: Optional[TeacherTopKStore] = None,
-        require_teacher: bool = False,
         normalize_text: bool = True,
         text_mode: str = "lowercase",
         numbers_to_words: Optional[bool] = None,
@@ -139,9 +134,6 @@ class LhotseCTCDataset(Dataset):
         self.noise_prob = noise_prob
         self.noise_snr_range = noise_snr_range
         self.noise_bank = noise_bank or []
-        self.robust_pipeline = robust_pipeline
-        self.teacher_store = teacher_store
-        self.require_teacher = require_teacher
         self.normalize_text = normalize_text
         self.text_mode = text_mode
         self.numbers_to_words = numbers_to_words
@@ -149,42 +141,26 @@ class LhotseCTCDataset(Dataset):
 
     def _encode_cut(self, cut: Any) -> Tuple[str, List[int]]:
         raw_text = _extract_cut_text(cut)
-        norm_text = (
-            normalize_text_for_mode(
-                raw_text, text_mode=self.text_mode, numbers_to_words=self.numbers_to_words
+        custom = getattr(cut, "custom", None) or {}
+        precomputed = (
+            custom.get("token_ids")
+            if self.tokenizer is None and isinstance(custom, dict)
+            else None
+        )
+        encoded = encode_utterance_text(
+            raw_text,
+            precomputed_token_ids=precomputed,
+            tokenizer=self.tokenizer,
+            normalize=self.normalize_text,
+            text_mode=self.text_mode,
+            numbers_to_words=self.numbers_to_words,
+        )
+        if encoded is None:
+            raise ValueError(
+                "LhotseCTCDataset requires `tokenizer` when cuts do not carry `custom['token_ids']`."
             )
-            if self.normalize_text
-            else raw_text.strip()
-        )
-        if self.tokenizer is not None:
-            return norm_text, self.tokenizer.encode(norm_text)
-
-        custom = getattr(cut, "custom", None) or {}
-        if isinstance(custom, dict) and custom.get("token_ids") is not None:
-            return norm_text, [int(t) for t in custom["token_ids"]]
-
-        raise ValueError(
-            "LhotseCTCDataset requires `tokenizer` when cuts do not carry `custom['token_ids']`."
-        )
-
-    def _lookup_teacher(self, cut: Any, utt_id: str) -> Optional[Dict[str, torch.Tensor]]:
-        if self.teacher_store is not None and utt_id:
-            t_data = self.teacher_store.get(utt_id)
-            if t_data is not None:
-                return t_data
-
-        custom = getattr(cut, "custom", None) or {}
-        if isinstance(custom, dict) and (
-            "teacher_token_ids" in custom
-            and "teacher_topk_ids" in custom
-            and "teacher_topk_probs" in custom
-        ):
-            return {
-                "teacher_tokens": torch.tensor(custom["teacher_token_ids"], dtype=torch.long),
-                "teacher_topk_ids": torch.tensor(custom["teacher_topk_ids"], dtype=torch.long),
-                "teacher_topk_probs": torch.tensor(custom["teacher_topk_probs"], dtype=torch.float32),
-            }
-        return None
+        clean_text, token_ids = encoded
+        return str(clean_text or ""), token_ids
 
     def __getitem__(self, cuts: Any) -> Dict[str, Any]:
         for tfn in self.cut_transforms:
@@ -192,27 +168,11 @@ class LhotseCTCDataset(Dataset):
 
         items: List[Dict[str, object]] = []
         for cut in cuts:
-            utt_id = _extract_cut_utt_id(cut)
-            teacher_data = self._lookup_teacher(cut, utt_id)
-            if self.require_teacher and teacher_data is None:
-                continue
-
             text, token_ids = self._encode_cut(cut)
             if not token_ids:
                 continue
 
             wav = _cut_to_mono_waveform(cut, target_sr=self.sample_rate)
-
-            if self.robust_pipeline is not None:
-                clean_wav, distorted_wav = self.robust_pipeline(wav)
-                items.append(
-                    {
-                        "clean_waveform": clean_wav,
-                        "distorted_waveform": distorted_wav,
-                        "tokens": torch.tensor(token_ids, dtype=torch.long),
-                    }
-                )
-                continue
 
             if self.noise_prob > 0.0 and torch.rand(1).item() < self.noise_prob:
                 noise = (
@@ -222,22 +182,19 @@ class LhotseCTCDataset(Dataset):
                 )
                 wav = add_background_noise(wav, noise=noise, snr_range=self.noise_snr_range)
 
-            item: Dict[str, object] = {
-                "waveform": wav,
-                "tokens": torch.tensor(token_ids, dtype=torch.long),
-                "text": text,
-            }
-            if teacher_data is not None:
-                item.update(teacher_data)
-            items.append(item)
+            items.append(
+                {
+                    "waveform": wav,
+                    "tokens": torch.tensor(token_ids, dtype=torch.long),
+                    "text": text,
+                }
+            )
 
         if not items:
             raise RuntimeError(
                 "LhotseCTCDataset produced an empty batch; filter cuts upfront with `filter_cuts_for_ctc`."
             )
 
-        if self.robust_pipeline is not None:
-            return collate_robust_pair_batch(items)
         return collate_ctc_batch(items)
 
 
@@ -272,9 +229,6 @@ def build_lhotse_dataloader(
     noise_prob: float = 0.0,
     noise_snr_range: Tuple[float, float] = (-5.0, 20.0),
     noise_bank: Optional[List[torch.Tensor]] = None,
-    robust_pipeline: Optional[RobustDistortionPipeline] = None,
-    teacher_store: Optional[TeacherTopKStore] = None,
-    require_teacher: bool = False,
     num_buckets: int = 10,
     buffer_size: int = 20000,
     shuffle: bool = True,
@@ -304,11 +258,6 @@ def build_lhotse_dataloader(
         corpus_weights=corpus_weights,
         balance_corpora=shuffle,
     )
-    allowed_ids = (
-        teacher_store.existing_ids()
-        if (teacher_store is not None and require_teacher)
-        else None
-    )
     cuts = filter_cuts_for_ctc(
         cuts,
         min_duration_sec=min_duration_sec,
@@ -317,7 +266,6 @@ def build_lhotse_dataloader(
         filter_ctc_invalid=filter_ctc_invalid,
         frame_rate_hz=frame_rate_hz,
         max_ctc_length_ratio=max_ctc_length_ratio,
-        allowed_ids=allowed_ids,
         text_mode=text_mode,
         numbers_to_words=numbers_to_words,
     )
@@ -343,7 +291,6 @@ def build_lhotse_dataloader(
             filter_ctc_invalid=filter_ctc_invalid,
             frame_rate_hz=frame_rate_hz,
             max_ctc_length_ratio=max_ctc_length_ratio,
-            allowed_ids=allowed_ids,
             text_mode=text_mode,
             numbers_to_words=numbers_to_words,
         )
@@ -364,9 +311,6 @@ def build_lhotse_dataloader(
         noise_prob=noise_prob,
         noise_snr_range=noise_snr_range,
         noise_bank=noise_bank,
-        robust_pipeline=robust_pipeline,
-        teacher_store=teacher_store,
-        require_teacher=require_teacher,
         text_mode=text_mode,
         numbers_to_words=numbers_to_words,
     )

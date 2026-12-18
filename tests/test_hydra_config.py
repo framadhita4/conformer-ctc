@@ -10,20 +10,14 @@ from unittest import mock
 import numpy as np
 import soundfile as sf
 
-from turboctc.config import (
-    BaseTrainConfig,
-    DistillTrainConfig,
-    RobustTrainConfig,
-    TurboCTCConfig,
-)
-from turboctc.distillation import stage2_distill
+from turboctc.config import BaseTrainConfig, TurboCTCConfig
 from turboctc.hydra_config import compose_hydra_config, is_hydra_argv, to_dataclass
 from turboctc.train import run_from_hydra_config
 from turboctc.training import stage1_base
 
 
 class TestHydraConfig(unittest.TestCase):
-    def test_compose_stage1_stage2_stage3_and_preserve_tuples(self):
+    def test_compose_stage1_and_preserve_tuples(self):
         cfg1 = compose_hydra_config(
             "stage1",
             [
@@ -69,17 +63,6 @@ class TestHydraConfig(unittest.TestCase):
         self.assertEqual(m_s1_causal.num_layers, 16)
         self.assertEqual(m_s1_causal.causal_chunk_size, 8)
 
-        s2_causal = compose_hydra_config("stage2_causal")
-        m_s2_causal = to_dataclass(s2_causal.model, TurboCTCConfig)
-        self.assertTrue(m_s2_causal.causal)
-        self.assertEqual(m_s2_causal.num_layers, 10)
-        self.assertEqual(m_s2_causal.vocab_size, 2560)
-
-        s3_causal = compose_hydra_config("stage3_causal")
-        m_s3_causal = to_dataclass(s3_causal.model, TurboCTCConfig)
-        self.assertTrue(m_s3_causal.causal)
-        self.assertEqual(m_s3_causal.num_layers, 10)
-
         cfg_bpe2560 = compose_hydra_config("stage1", ["model=indonesian_bpe2560"])
         self.assertEqual(to_dataclass(cfg_bpe2560.model, TurboCTCConfig).vocab_size, 2560)
 
@@ -116,23 +99,6 @@ class TestHydraConfig(unittest.TestCase):
                 self.assertEqual(m.causal_chunk_size, 8)
                 self.assertEqual(m.causal_left_context_chunks, 15)
                 self.assertEqual(m.causal_max_rel_pos, 512)
-
-        cfg2 = compose_hydra_config(
-            "stage2",
-            ["distill=indonesian_colab_t4", "data@distill=lhotse_cuts"],
-        )
-        d2 = to_dataclass(cfg2.distill, DistillTrainConfig)
-        self.assertEqual(d2.teacher_vocab_size, 151_936)
-        self.assertEqual(d2.lhotse_cuts_path, "data/lhotse_gs2/proxy_150h_cuts.jsonl.gz")
-        self.assertEqual(d2.max_batch_duration_sec, 180.0)
-        self.assertEqual(d2.text_mode, "pnc")
-        self.assertTrue(d2.numbers_to_words)
-
-        cfg3 = compose_hydra_config("stage3", ["data@robust=lhotse_cuts"])
-        r3 = to_dataclass(cfg3.robust, RobustTrainConfig)
-        self.assertEqual(r3.lhotse_cuts_path, "data/lhotse_gs2/proxy_150h_cuts.jsonl.gz")
-        self.assertIsInstance(r3.speed_factors, tuple)
-        self.assertEqual(r3.speed_factors, (0.8, 0.9, 1.0, 1.1, 1.2))
 
     def test_run_stage1_and_lhotse_prep_via_hydra_config(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -318,29 +284,6 @@ class TestHydraConfig(unittest.TestCase):
                 stage1_base.main()
         self.assertEqual(captured["model_cfg"].vocab_size, 2048)
         self.assertEqual(captured["train_cfg"].max_batch_duration_sec, 180.0)
-
-        captured2 = {}
-
-        def _fake_train_stage2(model_cfg, distill_cfg, base_cfg):
-            captured2["distill_cfg"] = distill_cfg
-            return "ok_s2.pt"
-
-        with mock.patch.object(stage2_distill, "train_stage2", side_effect=_fake_train_stage2):
-            with mock.patch.object(
-                sys,
-                "argv",
-                [
-                    "stage2_distill.py",
-                    "distill=indonesian_colab_t4",
-                    "distill.max_batch_duration_sec=180.0",
-                    "hydra/job_logging=disabled",
-                    "hydra/hydra_logging=disabled",
-                    "hydra.output_subdir=null",
-                ],
-            ):
-                stage2_distill.main()
-        self.assertEqual(captured2["distill_cfg"].teacher_vocab_size, 151_936)
-        self.assertEqual(captured2["distill_cfg"].max_batch_duration_sec, 180.0)
 
     def test_hydra_cli_cfg_print(self):
         proc = subprocess.run(

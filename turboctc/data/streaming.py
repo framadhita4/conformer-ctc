@@ -18,9 +18,9 @@ from torch.utils.data import IterableDataset, get_worker_info
 
 from turboctc.augmentation.waveform import add_background_noise
 from turboctc.data.collate import collate_ctc_batch
-from turboctc.data.teacher_store import TeacherTopKStore
+from turboctc.data.records import encode_utterance_text
 from turboctc.preprocessing.audio import AUDIO_EXT_SET, load_audio_bytes_mono
-from turboctc.preprocessing.text import is_ctc_length_valid, normalize_text_for_mode
+from turboctc.preprocessing.text import is_ctc_length_valid
 
 _STREAM_READ_ERRORS = (
     tarfile.TarError,
@@ -159,8 +159,6 @@ class WebDatasetTarStreamDataset(IterableDataset):
         world_size: int = 1,
         infinite: bool = False,
         return_raw_items: bool = False,
-        teacher_store: Optional[TeacherTopKStore] = None,
-        require_teacher: bool = False,
         text_mode: str = "lowercase",
         numbers_to_words: Optional[bool] = None,
     ) -> None:
@@ -184,8 +182,6 @@ class WebDatasetTarStreamDataset(IterableDataset):
         self.world_size = max(1, world_size)
         self.infinite = infinite
         self.return_raw_items = return_raw_items
-        self.teacher_store = teacher_store
-        self.require_teacher = require_teacher
         self.text_mode = text_mode
         self.numbers_to_words = numbers_to_words
         self.epoch = 0
@@ -282,36 +278,21 @@ class WebDatasetTarStreamDataset(IterableDataset):
         else:
             meta = {"text": sample_files[".txt"].decode("utf-8")}
 
-        utt_id = str(meta.get("id") or sample_id or "")
-        teacher_data: Optional[Dict[str, torch.Tensor]] = None
-        if self.teacher_store is not None and utt_id:
-            teacher_data = self.teacher_store.get(utt_id)
-        if self.require_teacher and teacher_data is None:
-            if "teacher_token_ids" in meta and "teacher_topk_ids" in meta and "teacher_topk_probs" in meta:
-                teacher_data = {
-                    "teacher_tokens": torch.tensor(meta["teacher_token_ids"], dtype=torch.long),
-                    "teacher_topk_ids": torch.tensor(meta["teacher_topk_ids"], dtype=torch.long),
-                    "teacher_topk_probs": torch.tensor(meta["teacher_topk_probs"], dtype=torch.float32),
-                }
-            else:
-                return None
-
         wav = load_audio_bytes_mono(sample_files[audio_ext], target_sr=self.sample_rate)
         dur = float(meta.get("duration", wav.shape[0] / float(self.sample_rate)))
         if dur < self.min_duration_sec or dur > self.max_duration_sec:
             return None
 
-        text = meta.get("text")
-        if "token_ids" in meta and meta["token_ids"] is not None:
-            token_ids = [int(t) for t in meta["token_ids"]]
-        elif self.tokenizer is not None and text is not None:
-            norm = normalize_text_for_mode(
-                str(text), text_mode=self.text_mode, numbers_to_words=self.numbers_to_words
-            )
-            token_ids = self.tokenizer.encode(norm)
-            text = norm
-        else:
+        encoded = encode_utterance_text(
+            meta.get("text"),
+            precomputed_token_ids=meta.get("token_ids"),
+            tokenizer=self.tokenizer,
+            text_mode=self.text_mode,
+            numbers_to_words=self.numbers_to_words,
+        )
+        if encoded is None:
             return None
+        text, token_ids = encoded
 
         if self.filter_ctc_invalid and not is_ctc_length_valid(
             dur,
@@ -329,9 +310,7 @@ class WebDatasetTarStreamDataset(IterableDataset):
             "tokens": torch.tensor(token_ids, dtype=torch.long),
         }
         if text is not None:
-            item["text"] = str(text)
-        if teacher_data is not None:
-            item.update(teacher_data)
+            item["text"] = text
         return dur, item
 
     def __iter__(self) -> Iterator[Any]:

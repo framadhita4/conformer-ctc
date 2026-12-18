@@ -15,22 +15,13 @@ import numpy as np
 import soundfile as sf
 import torch
 
-from turboctc.config import (
-    BaseTrainConfig,
-    DistillTrainConfig,
-    RobustTrainConfig,
-    TurboCTCConfig,
-)
+from turboctc.config import BaseTrainConfig, TurboCTCConfig
 from turboctc.data import (
-    TeacherTopKStore,
     build_lhotse_dataloader,
     is_lhotse_available,
     load_lhotse_cuts,
 )
 from turboctc.data.lhotse import inspect_shar_stats
-from turboctc.distillation import train_stage2
-from turboctc.finetuning import train_stage3
-from turboctc.prepare.distill_teacher import iter_utterance_texts_from_lhotse
 from turboctc.prepare.io import HFShardUploader
 from turboctc.prepare.lhotse import (
     convert_manifest_to_lhotse_cuts,
@@ -178,8 +169,8 @@ class TestLhotseIntegration(unittest.TestCase):
             self.assertLess(int(b1["targets"].max().item()), 32)
             self.assertLess(int(b2["targets"].max().item()), 48)
 
-            # Verify teacher text iterator reads Lhotse Shar without decoding audio
-            texts = list(iter_utterance_texts_from_lhotse(shar_dir=shar_dir, normalize=True))
+            # Verify Lhotse text iterator reads Lhotse Shar without decoding audio
+            texts = list(iter_lhotse_texts(shar_dir=shar_dir, normalize=True))
             self.assertEqual(len(texts), 3)
 
     def test_dynamic_bucketing_groups_similar_durations_and_converts_webdataset_shar(self):
@@ -240,7 +231,7 @@ class TestLhotseIntegration(unittest.TestCase):
                 lens_sec = b["waveform_lengths"].float() / float(sr)
                 self.assertLessEqual(float(lens_sec.max() - lens_sec.min()), 2.0)
 
-    def test_stage1_stage2_stage3_with_lhotse(self):
+    def test_stage1_with_lhotse(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             audio_dir = os.path.join(tmpdir, "audio")
             manifest_path = os.path.join(tmpdir, "raw.jsonl")
@@ -299,59 +290,6 @@ class TestLhotseIntegration(unittest.TestCase):
             )
             s1_ckpt = train_stage1(model_cfg=model_cfg, train_cfg=s1_cfg)
             self.assertTrue(os.path.exists(s1_ckpt))
-
-            # Stage 2 with Lhotse CutSet + TeacherTopKStore
-            teacher_db = os.path.join(tmpdir, "teacher.sqlite")
-            store = TeacherTopKStore(teacher_db, read_only=False)
-            rows = []
-            for utt_id, _ in iter_utterance_texts_from_lhotse(cuts_path=cuts_path):
-                t_toks = np.array([2, 3, 4], dtype=np.int32)
-                topk_ids = np.array([[2, 3], [3, 4], [4, 5]], dtype=np.int32)
-                topk_probs = np.array([[0.7, 0.3], [0.6, 0.4], [0.8, 0.2]], dtype=np.float16)
-                rows.append((utt_id, t_toks, topk_ids, topk_probs))
-            store.put_batch(rows)
-            store.close()
-
-            s2_out = os.path.join(tmpdir, "s2")
-            s2_cfg = DistillTrainConfig(
-                stage1_ckpt=s1_ckpt,
-                lhotse_cuts_path=cuts_path,
-                val_lhotse_cuts_path=cuts_path,
-                tokenizer_path=tok_path,
-                teacher_topk_path=teacher_db,
-                output_dir=s2_out,
-                epochs=1,
-                steps_per_epoch=2,
-                max_batch_duration_sec=180.0,
-                lhotse_num_buckets=2,
-                decoder_layers=1,
-                decoder_dim=32,
-                decoder_heads=2,
-                encoder_dim=32,
-                teacher_vocab_size=64,
-                top_k_tokens=2,
-                use_amp=False,
-                device="cpu",
-            )
-            s2_ckpt = train_stage2(model_cfg=model_cfg, distill_cfg=s2_cfg)
-            self.assertTrue(os.path.exists(s2_ckpt))
-
-            # Stage 3 with Lhotse CutSet
-            s3_out = os.path.join(tmpdir, "s3")
-            s3_cfg = RobustTrainConfig(
-                stage2_ckpt=s2_ckpt,
-                lhotse_cuts_path=cuts_path,
-                tokenizer_path=tok_path,
-                output_dir=s3_out,
-                epochs=1,
-                total_steps=2,
-                max_batch_duration_sec=180.0,
-                lhotse_num_buckets=2,
-                use_amp=False,
-                device="cpu",
-            )
-            s3_ckpt = train_stage3(model_cfg=model_cfg, robust_cfg=s3_cfg)
-            self.assertTrue(os.path.exists(s3_ckpt))
 
     def test_multi_corpus_pnc_shar_restore_and_balanced_training(self):
         from types import SimpleNamespace
@@ -1164,47 +1102,6 @@ class TestLhotseIntegration(unittest.TestCase):
                 ckpt2 = torch.load(os.path.join(s1_out, "last.pt"), map_location="cpu", weights_only=False)
                 self.assertEqual(ckpt2["global_step"], 3)
 
-                # Stage 2 checkpointing also skips uncheckpointable sampler cleanly
-                teacher_db = os.path.join(tmpdir, "teacher.sqlite")
-                store = TeacherTopKStore(teacher_db, read_only=False)
-                rows = []
-                for utt_id, _ in iter_utterance_texts_from_lhotse(cuts_path=cuts_path):
-                    t_toks = np.array([2, 3, 4], dtype=np.int32)
-                    topk_ids = np.array([[2, 3], [3, 4], [4, 5]], dtype=np.int32)
-                    topk_probs = np.array([[0.7, 0.3], [0.6, 0.4], [0.8, 0.2]], dtype=np.float16)
-                    rows.append((utt_id, t_toks, topk_ids, topk_probs))
-                store.put_batch(rows)
-                store.close()
-
-                s2_out = os.path.join(tmpdir, "s2")
-                s2_ckpt = train_stage2(
-                    model_cfg=model_cfg,
-                    distill_cfg=DistillTrainConfig(
-                        stage1_ckpt=s1_ckpt,
-                        lhotse_cuts_path=cuts_path,
-                        tokenizer_path=tok_path,
-                        teacher_topk_path=teacher_db,
-                        output_dir=s2_out,
-                        epochs=1,
-                        steps_per_epoch=2,
-                        max_batch_duration_sec=4.5,
-                        lhotse_num_buckets=2,
-                        save_every_steps=1,
-                        decoder_layers=1,
-                        decoder_dim=32,
-                        decoder_heads=2,
-                        encoder_dim=32,
-                        teacher_vocab_size=64,
-                        top_k_tokens=2,
-                        use_amp=False,
-                        device="cpu",
-                    ),
-                )
-                self.assertTrue(os.path.exists(s2_ckpt))
-                s2_last = torch.load(os.path.join(s2_out, "last.pt"), map_location="cpu", weights_only=False)
-                self.assertEqual(s2_last["global_step"], 2)
-                self.assertNotIn("sampler_state_dict", s2_last)
-
     def test_load_lhotse_cuts_uses_indexed_true_when_index_sidecars_exist(self):
         import lhotse
 
@@ -1880,8 +1777,7 @@ class TestLhotseIntegration(unittest.TestCase):
             self.assertIsNone(os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS"))
             self.assertEqual(calls, [])
 
-    def test_augment_shar_multi_turn_distinct_groups_and_stage3_dataloader(self):
-        from turboctc.augmentation.waveform import RobustDistortionPipeline
+    def test_augment_shar_multi_turn_distinct_groups_and_stage1_dataloader(self):
         from turboctc.prepare.lhotse import augment_shar_multi_turn
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1981,14 +1877,13 @@ class TestLhotseIntegration(unittest.TestCase):
                 min_duration_sec=1.0,
                 max_duration_sec=25.0,
                 tokenizer=tok,
-                robust_pipeline=RobustDistortionPipeline(noise_prob=0.0, reverb_prob=0.0, bandwidth_prob=0.0, codec_prob=0.0),
                 text_mode="pnc",
                 num_workers=0,
                 pin_memory=False,
             )
             batch = next(iter(loader))
-            self.assertIn("clean_waveforms", batch)
-            self.assertIn("distorted_waveforms", batch)
+            self.assertIn("waveforms", batch)
+            self.assertIn("waveform_lengths", batch)
             self.assertIn("targets", batch)
 
     def test_augment_shar_multi_turn_max_hours_multipass_and_edge_cases(self):
@@ -2440,96 +2335,6 @@ class TestLhotseIntegration(unittest.TestCase):
             self.assertGreaterEqual(payload["kept_cuts"], 2)
             self.assertTrue(any(f.startswith("cuts.") for f in os.listdir(out_dir)))
 
-    def test_prepare_stage2_shar_filters_text_and_dnsmos(self):
-        import contextlib
-        import io
-        import sys
-        from turboctc.prepare.lhotse import cli as lhotse_cli
-        from turboctc.prepare.lhotse import stage2 as stage2_prep
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            manifest_path = os.path.join(tmpdir, "src.jsonl")
-            rows = []
-            # 1) Good utterance (>= 2s, >= 5 words, good DNSMOS)
-            p_good = os.path.join(tmpdir, "good.wav")
-            _write_sine_wav(p_good, 2.5, sr=16000)
-            rows.append({"id": "good_1", "audio_path": p_good, "text": "Saya pergi ke pasar pagi ini bersama ibu.", "duration": 2.5})
-
-            # 2) Short text (< 5 words) -> dropped by text clean filter
-            p_short_txt = os.path.join(tmpdir, "short_txt.wav")
-            _write_sine_wav(p_short_txt, 2.5, sr=16000)
-            rows.append({"id": "short_txt_1", "audio_path": p_short_txt, "text": "Halo semua.", "duration": 2.5})
-
-            # 3) Good text, low DNSMOS -> dropped by DNSMOS filter
-            p_noisy = os.path.join(tmpdir, "noisy.wav")
-            _write_sine_wav(p_noisy, 2.5, sr=16000)
-            rows.append({"id": "noisy_1", "audio_path": p_noisy, "text": "Cuaca hari ini sangat cerah sekali ya.", "duration": 2.5})
-
-            with open(manifest_path, "w", encoding="utf-8") as fh:
-                for row in rows:
-                    fh.write(json.dumps(row) + "\n")
-
-            cuts_path = os.path.join(tmpdir, "src_cuts.jsonl.gz")
-            convert_manifest_to_lhotse_cuts(manifest_path, cuts_path)
-            shar_in = os.path.join(tmpdir, "shar_in")
-            export_lhotse_shar(
-                load_lhotse_cuts(cuts_path=cuts_path),
-                output_dir=shar_in,
-                audio_format="flac",
-                shard_size=10,
-            )
-
-            # Call CLI without DNSMOS (should keep good_1 and noisy_1, drop short_txt_1)
-            out_no_dnsmos = os.path.join(tmpdir, "stage2_no_dnsmos")
-            buf = io.StringIO()
-            with mock.patch.object(
-                sys,
-                "argv",
-                [
-                    "turboctc.prepare.lhotse",
-                    "prepare-stage2",
-                    "--shar_dir",
-                    shar_in,
-                    "--output_dir",
-                    out_no_dnsmos,
-                    "--min_duration",
-                    "2.0",
-                    "--min_words",
-                    "5",
-                    "--text_mode",
-                    "pnc",
-                ],
-            ), contextlib.redirect_stdout(buf):
-                lhotse_cli.main()
-            res1 = json.loads(buf.getvalue().strip())
-            self.assertEqual(res1["kept_cuts"], 2)
-            self.assertEqual(res1["dropped_text_clean"], 1)
-            self.assertEqual(res1["dropped_dnsmos"], 0)
-            self.assertTrue(os.path.exists(os.path.join(out_no_dnsmos, "shar_index.json")))
-
-            # Call with mocked DNSMOS scorer (drops noisy_1 based on call order or energy; here alternate scores)
-            out_dnsmos = os.path.join(tmpdir, "stage2_dnsmos")
-            fake_scores = iter([{"OVRL": 3.5}, {"OVRL": 1.8}])
-
-            class _FakeDnsmos:
-                @staticmethod
-                def run(audio, sr=16000):
-                    return next(fake_scores)
-
-            with mock.patch.object(stage2_prep, "_load_dnsmos_scorer", return_value=_FakeDnsmos()):
-                res2 = stage2_prep.prepare_stage2_shar(
-                    shar_dir=shar_in,
-                    output_dir=out_dnsmos,
-                    min_duration_sec=2.0,
-                    min_words=5,
-                    min_dnsmos=2.5,
-                    dnsmos_field="OVRL",
-                    shuffle_shards=False,
-                )
-            self.assertEqual(res2["kept_cuts"], 1)
-            self.assertEqual(res2["dropped_text_clean"], 1)
-            self.assertEqual(res2["dropped_dnsmos"], 1)
-
     def test_hf_shar_uri_shard_range_slicing(self):
         import sys
         from turboctc.data.lhotse.common import parse_hf_shar_uri, parse_hf_shar_uri_with_slice
@@ -2560,65 +2365,6 @@ class TestLhotseIntegration(unittest.TestCase):
         self.assertEqual(len(sources["recording"]), 3)
         self.assertIn("cuts.000001.jsonl.gz", sources["cuts"][0])
         self.assertIn("cuts.000003.jsonl.gz", sources["cuts"][-1])
-
-    def test_prepare_stage2_shar_resume(self):
-        from turboctc.prepare.lhotse import stage2 as stage2_prep
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            manifest_path = os.path.join(tmpdir, "src.jsonl")
-            rows = []
-            for idx in range(2):
-                wav_p = os.path.join(tmpdir, f"utt_{idx}.wav")
-                _write_sine_wav(wav_p, 2.5, sr=16000)
-                rows.append(
-                    {
-                        "id": f"utt_{idx}",
-                        "audio_path": wav_p,
-                        "text": f"Kalimat uji coba nomor {idx} untuk stage dua.",
-                        "duration": 2.5,
-                    }
-                )
-            with open(manifest_path, "w", encoding="utf-8") as fh:
-                for row in rows:
-                    fh.write(json.dumps(row) + "\n")
-
-            cuts_path = os.path.join(tmpdir, "src_cuts.jsonl.gz")
-            convert_manifest_to_lhotse_cuts(manifest_path, cuts_path)
-            shar_in = os.path.join(tmpdir, "shar_in")
-            export_lhotse_shar(
-                load_lhotse_cuts(cuts_path=cuts_path),
-                output_dir=shar_in,
-                audio_format="flac",
-                shard_size=10,
-            )
-
-            out_dir = os.path.join(tmpdir, "stage2_resume_out")
-            res1 = stage2_prep.prepare_stage2_shar(
-                shar_dir=shar_in,
-                output_dir=out_dir,
-                max_samples=1,
-                min_duration_sec=2.0,
-                min_words=5,
-                shuffle_shards=False,
-                shard_size=1,
-            )
-            self.assertEqual(res1["kept_cuts"], 1)
-            self.assertTrue(os.path.exists(os.path.join(out_dir, "stage2_state.json")))
-
-            res2 = stage2_prep.prepare_stage2_shar(
-                shar_dir=shar_in,
-                output_dir=out_dir,
-                max_samples=2,
-                min_duration_sec=2.0,
-                min_words=5,
-                shuffle_shards=False,
-                shard_size=1,
-                resume=True,
-            )
-            self.assertEqual(res2["kept_cuts"], 2)
-            # Second run should have written shard 000001 without overwriting 000000
-            self.assertTrue(os.path.exists(os.path.join(out_dir, "cuts.000000.jsonl.gz")))
-            self.assertTrue(os.path.exists(os.path.join(out_dir, "cuts.000001.jsonl.gz")))
 
 
 if __name__ == "__main__":

@@ -1,13 +1,12 @@
-"""Data management: records, datasets, samplers, streaming shards, collation, and teacher storage."""
+"""Data management: records, datasets, samplers, streaming shards, and collation."""
 
 import importlib
 
-from turboctc.data.collate import collate_ctc_batch, collate_robust_pair_batch
+from turboctc.data.collate import collate_ctc_batch
 from turboctc.data.datasets import ManifestDataset, SyntheticSmokeDataset
-from turboctc.data.records import UtteranceRecord
+from turboctc.data.records import UtteranceRecord, encode_utterance_text
 from turboctc.data.samplers import BalancedDurationBatchSampler, BucketedDurationBatchSampler
 from turboctc.data.streaming import WebDatasetTarStreamDataset, open_tar_stream, resolve_shard_urls
-from turboctc.data.teacher_store import TeacherTopKStore
 
 # Lazy-load `lhotse` so `python -m turboctc.data.lhotse` (used by HF Shar pipe:// streams)
 # does not pre-populate `sys.modules["turboctc.data.lhotse"]` and emit a runpy RuntimeWarning.
@@ -30,19 +29,19 @@ def __getattr__(name: str):
         return mod if attr is None else getattr(mod, attr)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
+
 __all__ = [
     "BalancedDurationBatchSampler",
     "BucketedDurationBatchSampler",
     "LhotseCTCDataset",
     "ManifestDataset",
     "SyntheticSmokeDataset",
-    "TeacherTopKStore",
     "UtteranceRecord",
     "WebDatasetTarStreamDataset",
     "build_lhotse_dataloader",
     "build_lhotse_dynamic_sampler",
     "collate_ctc_batch",
-    "collate_robust_pair_batch",
+    "encode_utterance_text",
     "filter_cuts_for_ctc",
     "has_lhotse_source",
     "is_lhotse_available",

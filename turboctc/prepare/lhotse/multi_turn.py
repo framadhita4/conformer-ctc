@@ -15,8 +15,11 @@ from turboctc.data.lhotse import (
     load_lhotse_cuts,
 )
 from turboctc.prepare.io import HFShardUploader
-from turboctc.prepare.lhotse.export_hf import _write_cut_bytes_to_shar
-from turboctc.prepare.lhotse.shar import _SharUploadTracker, encode_waveform_bytes
+from turboctc.prepare.lhotse.shar import (
+    _SharUploadTracker,
+    encode_waveform_bytes,
+    write_cut_bytes_to_shar,
+)
 
 
 def _resolve_source_group(cut: Any) -> str:
@@ -324,7 +327,7 @@ def augment_shar_multi_turn(
                         for s in mixed.segments
                     ],
                 }
-                _write_cut_bytes_to_shar(
+                write_cut_bytes_to_shar(
                     lhotse,
                     writer,
                     utt_id=utt_id,

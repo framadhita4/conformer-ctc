@@ -1,0 +1,252 @@
+============================================================================
+Loading [fleurs_id_val]: google/fleurs (config=id_id, split=validation, has_pnc=True)
+Eval fleurs_id_val: 100%|██████████| 22/22 [00:08<00:00,  2.59it/s]
+[fleurs_id_val] WER: 23.96% | CER: 9.99% | PnC WER: 31.89% (+7.93%) | Exact: 14.6% | S/D/I: 1034/190/331 | RTFx: 611.16x
+Logs saved to: eval_logs/fleurs_id_val/
+Top 10 worst logged errors:
+  - idx=22 (WER=114.3%, PnC_WER=133.3%, tags=DIGITS_IN_REF,LONG_AUDIO_GT_15S,HIGH_INSERTION,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : "Contohnya, "belajar" dan "bersosialisasi" disarankan sebagai motivasi penting dalam penggunaan Internet (James dkk., 1995). "
+    HYP : Contohnya tanda petik belajar dan tanda petik bersoianisasi. desa disarankan sebagai modtivita. penting dalam menggunakan internet. dalam gurung James Deri sembilan ratus sembilan puluh lima
+    DIFF: [INS: 'tanda petik'] [INS: 'tanda petik bersoianisasi'] [SUB: 'bersosialisasi' -> 'desa'] [SUB: 'motivasi' -> 'modtivita'] [SUB: 'penggunaan' -> 'menggunakan'] [INS: 'dalam gurung'] [INS: 'deri sembilan ratus sembilan'] [SUB: 'dkk 1995' -> 'puluh lima']
+    PNC : [INS: 'Contohnya tanda'] [SUB: '"Contohnya, "belajar"' -> 'petik belajar'] [INS: 'tanda petik bersoianisasi.'] [SUB: '"bersosialisasi"' -> 'desa'] [SUB: 'motivasi' -> 'modtivita.'] [INS: 'menggunakan internet. dalam gurung James'] [SUB: 'penggunaan Internet (James dkk., 1995). "' -> 'Deri sembilan ratus sembilan puluh lima']
+  - idx=301 (WER=95.0%, PnC_WER=102.5%, tags=DIGITS_IN_REF,LONG_AUDIO_GT_15S,HIGH_INSERTION,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Sebagai NSA, ia mendampingi Carter dalam menangani persoalan diplomatik luar negeri, misalnya Perjanjian Camp David tahun 1978, normalisasi hubungan AS-China di akhir 1970-an, Revolusi Iran yang mengarah pada krisis tawanan Iran tahun 1979, dan invasi Soviet di Afghanistan tahun 1979.
+    HYP : Sebagai NSA, dia mendampingi kararter dalam menentangani persoalan diplomatik luar negeri. Misalnya. perjanjian Kem David tahun seribu sembilan ratus tujuh puluh delapan. normalisasi hubungan KS Cina di  akhir seribu sembilan sembilan ratus tujuh puluh an. Revolusi Iran mengarah kepada krisis tawanan Iran tahun seribu sembilan sembilan ratus tujuh puluh sembilan dan infasi Sofet di Afganistan tahun seribu sembilan sembilan ratus tujuh puluh sembilan
+    DIFF: [SUB: 'ia' -> 'dia'] [SUB: 'carter' -> 'kararter'] [SUB: 'menangani' -> 'menentangani'] [SUB: 'camp' -> 'kem'] [INS: 'seribu sembilan ratus tujuh puluh'] [SUB: '1978' -> 'delapan'] [INS: 'ks'] [SUB: 'aschina' -> 'cina'] [INS: 'seribu sembilan sembilan ratus tujuh puluh'] [SUB: '1970an' -> 'an'] [DEL: 'yang'] [SUB: 'pada' -> 'kepada'] [INS: 'seribu sembilan sembilan ratus tujuh puluh'] [SUB: '1979' -> 'sembilan'] [SUB: 'invasi soviet' -> 'infasi sofet'] [SUB: 'afghanistan' -> 'afganistan'] [INS: 'seribu sembilan sembilan ratus tujuh puluh'] [SUB: '1979' -> 'sembilan']
+    PNC : [SUB: 'ia' -> 'dia'] [SUB: 'Carter' -> 'kararter'] [SUB: 'menangani' -> 'menentangani'] [SUB: 'negeri, misalnya Perjanjian Camp' -> 'negeri. Misalnya. perjanjian Kem'] [INS: 'seribu sembilan ratus tujuh puluh'] [SUB: '1978,' -> 'delapan.'] [INS: 'KS'] [SUB: 'AS-China' -> 'Cina'] [INS: 'seribu sembilan sembilan ratus tujuh puluh'] [SUB: '1970-an,' -> 'an.'] [DEL: 'yang'] [SUB: 'pada' -> 'kepada'] [INS: 'seribu sembilan sembilan ratus tujuh puluh'] [SUB: '1979,' -> 'sembilan'] [SUB: 'invasi Soviet' -> 'infasi Sofet'] [SUB: 'Afghanistan' -> 'Afganistan'] [INS: 'seribu sembilan sembilan ratus tujuh puluh'] [SUB: '1979.' -> 'sembilan']
+  - idx=190 (WER=89.5%, PnC_WER=105.3%, tags=DIGITS_IN_REF,HIGH_INSERTION,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Pada akhirnya, roda kayu digantikan oleh roda besi. Di tahun 1767, lahirlah rel pertama yang sepenuhnya terbuat dari besi.
+    HYP : pada akhirnya soda kayu digantikan oleh roda besi. tahun seribu sembilan ratus sembilan puluh tujuh ratus puluh enam puluh tujuh tujuh lahirlah. rel pertama yang sepenuhnya berbuat dariesi
+    DIFF: [SUB: 'roda' -> 'soda'] [INS: 'tahun seribu sembilan ratus sembilan puluh tujuh ratus puluh enam'] [SUB: 'di tahun 1767' -> 'puluh tujuh tujuh'] [SUB: 'terbuat dari' -> 'berbuat dariesi'] [DEL: 'besi']
+    PNC : [SUB: 'Pada akhirnya, roda' -> 'pada akhirnya soda'] [INS: 'tahun seribu sembilan ratus sembilan puluh tujuh ratus puluh enam'] [SUB: 'Di tahun 1767, lahirlah' -> 'puluh tujuh tujuh lahirlah.'] [SUB: 'terbuat dari' -> 'berbuat dariesi'] [DEL: 'besi.']
+  - idx=66 (WER=84.2%, PnC_WER=89.5%, tags=DIGITS_IN_REF,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Di bagian utara atau Sentinel Range berdiri pegunungan tertinggi Antartika, Vinson Massif, yang memuncak pada 4892 m Gunung Vinson.
+    HYP : Di bagian utara atau sentinor, berdiri pegunungan tertinggi di antarttika Vincon masif yang memucap pad empat delapan ratus sembilan puluh dua meter gunung Visa Vinson.
+    DIFF: [SUB: 'sentinel' -> 'sentinor'] [DEL: 'range'] [INS: 'di'] [SUB: 'antartika vinson massif' -> 'antarttika vincon masif'] [INS: 'memucap pad empat delapan ratus'] [SUB: 'memuncak pada 4892 m' -> 'sembilan puluh dua meter'] [INS: 'visa']
+    PNC : [SUB: 'Sentinel' -> 'sentinor,'] [DEL: 'Range'] [INS: 'di'] [SUB: 'Antartika, Vinson Massif,' -> 'antarttika Vincon masif'] [INS: 'memucap pad empat delapan ratus sembilan'] [SUB: 'memuncak pada 4892 m Gunung' -> 'puluh dua meter gunung Visa']
+  - idx=53 (WER=83.3%, PnC_WER=88.9%, tags=DIGITS_IN_REF,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Taman ini mencakup 19.500 kmÂ² dan terbagi dalam 14 ecozone yang berbeda-beda, masing-masing mendukung satwa liar yang berbeda.
+    HYP : Taman ini mencakup sembilan belas lima ratus km ap peregan terbagi. dalam belas ekosion yang berbeda beda masing masing mendukung satpi yang berbeda.
+    DIFF: [INS: 'sembilan belas lima ratus'] [SUB: '19500 kmâ² dan' -> 'km ap peregan'] [SUB: '14 ecozone' -> 'belas ekosion'] [INS: 'berbeda beda'] [SUB: 'berbedabeda masingmasing' -> 'masing masing'] [SUB: 'satwa' -> 'satpi'] [DEL: 'liar']
+    PNC : [INS: 'sembilan belas lima ratus'] [SUB: '19.500 kmÂ2 dan terbagi' -> 'km ap peregan terbagi.'] [SUB: '14 ecozone' -> 'belas ekosion'] [INS: 'berbeda beda'] [SUB: 'berbeda-beda, masing-masing' -> 'masing masing'] [SUB: 'satwa' -> 'satpi'] [DEL: 'liar']
+  - idx=32 (WER=81.2%, PnC_WER=87.5%, tags=DIGITS_IN_REF,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Skor finalnya adalah keunggulan satu poin, 21-20, yang mengakhiri kemenangan All Blacks sebanyak 15 kali berturut-turut.
+    HYP : Skorvinalnya adalah keunggulan satu poin dua puluh satu dua puluh yang mengakhiri kemenangan awallack sebanyak lima belasx berturut turut.
+    DIFF: [SUB: 'skor' -> 'skorvinalnya'] [DEL: 'finalnya'] [INS: 'dua puluh satu dua'] [SUB: '2120' -> 'puluh'] [SUB: 'all blacks sebanyak 15 kali berturutturut' -> 'awallack sebanyak lima belasx berturut turut']
+    PNC : [SUB: 'Skor' -> 'Skorvinalnya'] [DEL: 'finalnya'] [INS: 'poin dua puluh satu'] [SUB: 'poin, 21-20,' -> 'dua puluh'] [SUB: 'All Blacks sebanyak 15 kali berturut-turut.' -> 'awallack sebanyak lima belasx berturut turut.']
+  - idx=298 (WER=79.3%, PnC_WER=86.2%, tags=DIGITS_IN_REF,LONG_AUDIO_GT_15S,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : 108 piring Chhappan Bhog (dalam Hinduisme berupa 56 benda berbeda yang dapat dimakan, seperti permen, buah-buahan, kacang-kacangan, santapan dan lain sebagainya yang dipersembahkan kepada dewa) disajikan kepada Baba Shyam.
+    HYP : satu ratus delapaniring capang dalamilisme nomor delapan lima puluh enam pendel. beda yang dapat digunakan tempat permen Papuaahan kacang kac sangka dan lain sebagainya yang dipersembakan kepada dewa. bisa juga kepada.
+    DIFF: [INS: 'satu ratus'] [SUB: '108 piring chhappan bhog dalam hinduisme berupa 56 benda berbeda' -> 'delapaniring capang dalamilisme nomor delapan lima puluh enam pendel beda'] [SUB: 'dimakan seperti' -> 'digunakan tempat'] [INS: 'papuaahan'] [SUB: 'buahbuahan kacangkacangan santapan' -> 'kacang kac sangka'] [SUB: 'dipersembahkan' -> 'dipersembakan'] [INS: 'bisa'] [SUB: 'disajikan' -> 'juga'] [DEL: 'baba shyam']
+    PNC : [INS: 'satu ratus'] [SUB: '108 piring Chhappan Bhog (dalam Hinduisme berupa 56 benda berbeda' -> 'delapaniring capang dalamilisme nomor delapan lima puluh enam pendel. beda'] [INS: 'digunakan'] [SUB: 'dimakan, seperti permen, buah-buahan, kacang-kacangan, santapan' -> 'tempat permen Papuaahan kacang kac sangka'] [SUB: 'dipersembahkan' -> 'dipersembakan'] [SUB: 'dewa) disajikan kepada Baba' -> 'dewa. bisa juga kepada.'] [DEL: 'Shyam.']
+  - idx=148 (WER=77.8%, PnC_WER=83.3%, tags=DIGITS_IN_REF,LONG_AUDIO_GT_15S,HIGH_INSERTION,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Taman ini mencakup 19.500 kmÂ² dan terbagi dalam 14 ecozone yang berbeda-beda, masing-masing mendukung satwa liar yang berbeda.
+    HYP : Taman ini mencakup sembilan belas lima ratus km persegi dan terbagi dalam empat belas ekos Zone yang berbeda beda masing masing mendukung satwa liar yang berbeda
+    DIFF: [INS: 'sembilan belas lima ratus'] [SUB: '19500 kmâ²' -> 'km persegi'] [INS: 'empat belas'] [SUB: '14 ecozone' -> 'ekos zone'] [INS: 'berbeda beda'] [SUB: 'berbedabeda masingmasing' -> 'masing masing']
+    PNC : [INS: 'sembilan belas lima ratus'] [SUB: '19.500 kmÂ2' -> 'km persegi'] [INS: 'empat belas'] [SUB: '14 ecozone' -> 'ekos Zone'] [INS: 'berbeda beda'] [SUB: 'berbeda-beda, masing-masing' -> 'masing masing'] [SUB: 'berbeda.' -> 'berbeda']
+  - idx=331 (WER=75.0%, PnC_WER=75.0%, tags=DIGITS_IN_REF,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Skor finalnya adalah keunggulan satu poin, 21-20, yang mengakhiri kemenangan All Blacks sebanyak 15 kali berturut-turut.
+    HYP : Skoriralnya adalah keunggulan satu poin, dua puluh satu dua puluh yang mengakhiri kemenangan Al Bl sebanyak lima belas kali berturuturut.
+    DIFF: [SUB: 'skor' -> 'skoriralnya'] [DEL: 'finalnya'] [INS: 'dua puluh satu dua'] [SUB: '2120' -> 'puluh'] [SUB: 'all blacks' -> 'al bl'] [INS: 'lima'] [SUB: '15' -> 'belas'] [SUB: 'berturutturut' -> 'berturuturut']
+    PNC : [SUB: 'Skor' -> 'Skoriralnya'] [DEL: 'finalnya'] [INS: 'dua puluh satu dua'] [SUB: '21-20,' -> 'puluh'] [SUB: 'All Blacks' -> 'Al Bl'] [INS: 'lima'] [SUB: '15' -> 'belas'] [SUB: 'berturut-turut.' -> 'berturuturut.']
+  - idx=113 (WER=72.2%, PnC_WER=72.2%, tags=DIGITS_IN_REF,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Portugis menghancurkan dan membangunnya kembali dengan nama Casa Branca, hanya untuk menelantarkannya setelah gempa bumi di tahun 1755.
+    HYP : Portugis menghancurkan dan membanya kembali dengan namaasa berangka. hanya untuk melontarkan segala gempa bumi di tahun seribu tujuh tujuh ratus lima puluh lima
+    DIFF: [SUB: 'membangunnya' -> 'membanya'] [SUB: 'nama casa' -> 'namaasa berangka'] [DEL: 'branca'] [SUB: 'menelantarkannya setelah' -> 'melontarkan segala'] [INS: 'seribu tujuh tujuh ratus lima puluh'] [SUB: '1755' -> 'lima']
+    PNC : [SUB: 'membangunnya' -> 'membanya'] [SUB: 'nama Casa' -> 'namaasa berangka.'] [DEL: 'Branca,'] [SUB: 'menelantarkannya setelah' -> 'melontarkan segala'] [INS: 'seribu tujuh tujuh ratus lima puluh'] [SUB: '1755.' -> 'lima']
+
+============================================================================
+Loading [fleurs_id_test]: google/fleurs (config=id_id, split=test, has_pnc=True)
+Eval fleurs_id_test: 100%|██████████| 43/43 [00:19<00:00,  2.23it/s]
+[fleurs_id_test] WER: 24.25% | CER: 10.05% | PnC WER: 34.20% (+9.95%) | Exact: 8.9% | S/D/I: 2098/448/694 | RTFx: 533.51x
+Logs saved to: eval_logs/fleurs_id_test/
+Top 10 worst logged errors:
+  - idx=122 (WER=110.0%, PnC_WER=110.0%, tags=DIGITS_IN_REF,HIGH_INSERTION,LEXICAL_AND_PNC_ERR)
+    REF : Kru pemadam kebakaran akhirnya berhasil memadamkan api pada pukul 23.35.
+    HYP : Grup memadam kebakaran akhirnya berhasil memadam kam api pada pukul dua puluh tiga. tiga puluh puluh lima
+    DIFF: [SUB: 'kru pemadam' -> 'grup memadam'] [INS: 'memadam'] [SUB: 'memadamkan' -> 'kam'] [INS: 'dua puluh tiga tiga puluh puluh'] [SUB: '2335' -> 'lima']
+    PNC : [SUB: 'Kru pemadam' -> 'Grup memadam'] [INS: 'memadam'] [SUB: 'memadamkan' -> 'kam'] [INS: 'dua puluh tiga. tiga puluh puluh'] [SUB: '23.35.' -> 'lima']
+  - idx=358 (WER=107.1%, PnC_WER=135.7%, tags=DIGITS_IN_REF,HIGH_INSERTION,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : "Para sekutu menginvasi Prancis selatan pada 15 Agustus 1940. Invasi ini dijuluki "Operasi Dragoon"."
+    HYP : Nah para sekutu menginvasi Perancis Selatan pada lima belas Agustus seribu sembilan ratus empat sembilan ratus puluh ratus empat puluh invasi ini dijuluki operasi Beragon
+    DIFF: [INS: 'nah'] [SUB: 'prancis' -> 'perancis'] [INS: 'lima'] [SUB: '15' -> 'belas'] [INS: 'seribu sembilan ratus empat sembilan ratus puluh ratus empat'] [SUB: '1940' -> 'puluh'] [SUB: 'dragoon' -> 'beragon']
+    PNC : [INS: 'Nah'] [SUB: '"Para' -> 'para'] [SUB: 'Prancis selatan' -> 'Perancis Selatan'] [INS: 'lima'] [SUB: '15' -> 'belas'] [INS: 'seribu sembilan ratus empat sembilan ratus puluh ratus empat'] [SUB: '1940. Invasi' -> 'puluh invasi'] [SUB: '"Operasi Dragoon"."' -> 'operasi Beragon']
+  - idx=384 (WER=100.0%, PnC_WER=100.0%, tags=DIGITS_IN_REF,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Sepanjang tahun 1960-an, Brzezinski bekerja untuk John F. Kennedy sebagai penasihatnya dan kemudian bekerja di pemerintahan Lyndon B. Johnson.
+    HYP : Sepidang tahun seribu sembilan ratus enam puluh an d Simski bekerja untuk Joh Fnedi sebagai penasehnya. danemud bekerja pengoreihan.own B
+    DIFF: [SUB: 'sepanjang' -> 'sepidang'] [INS: 'seribu sembilan ratus enam puluh an'] [SUB: '1960an brzezinski' -> 'd simski'] [SUB: 'john f' -> 'joh fnedi'] [DEL: 'kennedy'] [SUB: 'penasihatnya dan' -> 'penasehnya danemud'] [DEL: 'kemudian'] [SUB: 'di' -> 'pengoreihanown'] [DEL: 'pemerintahan lyndon'] [DEL: 'johnson']
+    PNC : [SUB: 'Sepanjang' -> 'Sepidang'] [INS: 'seribu'] [SUB: '1960-an, Brzezinski bekerja untuk John F. Kennedy sebagai penasihatnya dan kemudian bekerja di pemerintahan Lyndon B. Johnson.' -> 'sembilan ratus enam puluh an d Simski bekerja untuk Joh Fnedi sebagai penasehnya. danemud bekerja pengoreihan.own B']
+  - idx=428 (WER=100.0%, PnC_WER=100.0%, tags=DIGITS_IN_REF,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Rolando Mendoza menembakkan M16 miliknya ke arah para turis.
+    HYP : Ronal domain dosa menembakkan M enam belas miliknya ke araharaturis.
+    DIFF: [INS: 'ronal'] [SUB: 'rolando mendoza' -> 'domain dosa'] [INS: 'm enam'] [SUB: 'm16' -> 'belas'] [SUB: 'arah' -> 'araharaturis'] [DEL: 'para turis']
+    PNC : [INS: 'Ronal'] [SUB: 'Rolando Mendoza' -> 'domain dosa'] [INS: 'M enam'] [SUB: 'M16' -> 'belas'] [SUB: 'arah' -> 'araharaturis.'] [DEL: 'para turis.']
+  - idx=453 (WER=91.7%, PnC_WER=91.7%, tags=DIGITS_IN_REF,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Bus Scotturb 403 rutin berangkat ke Sintra, berhenti di Cabo da Roca.
+    HYP : Terusotal empat ratus tiga roti berangkat ke sentral berarti diafe. loka.
+    DIFF: [INS: 'terusotal'] [SUB: 'bus scotturb 403 rutin' -> 'empat ratus tiga roti'] [SUB: 'sintra berhenti di cabo' -> 'sentral berarti diafe loka'] [DEL: 'da roca']
+    PNC : [INS: 'Terusotal'] [SUB: 'Bus Scotturb 403 rutin' -> 'empat ratus tiga roti'] [SUB: 'Sintra, berhenti di Cabo' -> 'sentral berarti diafe. loka.'] [DEL: 'da Roca.']
+  - idx=437 (WER=90.0%, PnC_WER=100.0%, tags=DIGITS_IN_REF,HIGH_INSERTION,LEXICAL_AND_PNC_ERR)
+    REF : Kru pemadam kebakaran akhirnya berhasil memadamkan api pada pukul 23.35.
+    HYP : kru pemadam kebakaran akhirnya berhasil memadamkan api pada pukul dua puluh tiga tiga lebih tiga puluh lima menit.
+    DIFF: [INS: 'dua puluh tiga tiga lebih tiga puluh lima'] [SUB: '2335' -> 'menit']
+    PNC : [SUB: 'Kru' -> 'kru'] [INS: 'dua puluh tiga tiga lebih tiga puluh lima'] [SUB: '23.35.' -> 'menit.']
+  - idx=649 (WER=87.5%, PnC_WER=106.2%, tags=DIGITS_IN_REF,LONG_AUDIO_GT_15S,HIGH_INSERTION,LEXICAL_AND_PNC_ERR)
+    REF : Ini akan memungkinkannya untuk kompatibel dengan 802.11a, 802.11b dan 802.11g, asalkan stasiun pangkalan memiliki radio ganda.
+    HYP : ini akan memungkinkannya untuk kompatibel dengan delapan dua titik. sebelas A delapan dua sebelas B dan delapan dua sebelas G. asalasiun Pangkalan memiliki radio ganda
+    DIFF: [INS: 'delapan dua titik sebelas a delapan dua'] [SUB: '80211a 80211b' -> 'sebelas b'] [INS: 'delapan dua'] [SUB: '80211g asalkan stasiun' -> 'sebelas g asalasiun']
+    PNC : [SUB: 'Ini' -> 'ini'] [INS: 'delapan dua titik. sebelas A delapan dua'] [SUB: '802.11a, 802.11b' -> 'sebelas B'] [INS: 'delapan dua'] [SUB: '802.11g, asalkan stasiun pangkalan' -> 'sebelas G. asalasiun Pangkalan'] [SUB: 'ganda.' -> 'ganda']
+  - idx=381 (WER=84.6%, PnC_WER=100.0%, tags=DIGITS_IN_REF,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : "Sepanjang malam sekitar 150 hingga 200 eksemplar dibuat, sekarang dikenal sebagai "Dunlap broadsides"."
+    HYP : sepanjang malam sekitar satu ratus lima puluh hingga dua ratus ekemplar dibuat sekarang di final sebagai dan lapoadsidee..
+    DIFF: [INS: 'satu ratus lima'] [SUB: '150' -> 'puluh'] [INS: 'dua'] [SUB: '200 eksemplar' -> 'ratus ekemplar'] [INS: 'di'] [SUB: 'dikenal' -> 'final'] [SUB: 'dunlap broadsides' -> 'dan lapoadsidee']
+    PNC : [SUB: '"Sepanjang' -> 'sepanjang'] [INS: 'satu ratus lima'] [SUB: '150' -> 'puluh'] [INS: 'dua'] [SUB: '200 eksemplar dibuat,' -> 'ratus ekemplar dibuat'] [INS: 'di'] [SUB: 'dikenal' -> 'final'] [SUB: '"Dunlap broadsides"."' -> 'dan lapoadsidee..']
+  - idx=178 (WER=80.0%, PnC_WER=80.0%, tags=DIGITS_IN_REF,HIGH_INSERTION,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Pada tahun 1976, 30 persen Machu Picchu telah dipulihkan dan restorasi berlanjut hingga hari ini.
+    HYP : Pada tahun seribu sembilan ratus tujuh puluh enam tiga puluh persen maju biij telah dibulihkan dan restororasi. berlanjut hingga hari ini.
+    DIFF: [INS: 'seribu sembilan ratus tujuh puluh enam'] [SUB: '1976 30' -> 'tiga puluh'] [SUB: 'machu picchu' -> 'maju biij'] [SUB: 'dipulihkan' -> 'dibulihkan'] [SUB: 'restorasi' -> 'restororasi']
+    PNC : [INS: 'seribu sembilan ratus tujuh puluh enam'] [SUB: '1976, 30' -> 'tiga puluh'] [SUB: 'Machu Picchu' -> 'maju biij'] [SUB: 'dipulihkan' -> 'dibulihkan'] [SUB: 'restorasi' -> 'restororasi.']
+  - idx=606 (WER=78.6%, PnC_WER=78.6%, tags=DIGITS_IN_REF,HIGH_INSERTION,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Sejak AsunciÃ³n berdiri tahun 1537, Paraguay telah berhasil mempertahankan banyak karakter dan identitas aslinya.
+    HYP : ak asusian berdiri tahun seribu lima ratus tiga puluh tujuh para kue telah berhasil mempertahankan banyak karakter dan identitas aslilinya.
+    DIFF: [SUB: 'sejak asunciã³n' -> 'ak asusian'] [INS: 'seribu lima ratus tiga puluh tujuh'] [SUB: '1537 paraguay' -> 'para kue'] [SUB: 'aslinya' -> 'aslilinya']
+    PNC : [SUB: 'Sejak AsunciÃ3n' -> 'ak asusian'] [INS: 'seribu lima ratus tiga puluh tujuh'] [SUB: '1537, Paraguay' -> 'para kue'] [SUB: 'aslinya.' -> 'aslilinya.']
+
+============================================================================
+Loading [cv21_id_sea_audiobench]: MERaLiON/sea_audiobench_datasets_ASR (config=asr_cv21_id_30, split=train, has_pnc=True)
+README.md: 100%
+ 28.6k/28.6k [00:00<00:00, 2.46MB/s]
+asr_cv21_id_30/train-00000-of-00001.parq(…): reconstructing file: 100%
+  119MB /  119MB, 11.0MB/s  
+asr_cv21_id_30/train-00000-of-00001.parq(…): downloading bytes: 
+  110MB, 9.89MB/s  
+Generating train split: 100%
+ 1000/1000 [00:00<00:00, 2605.31 examples/s]
+Eval cv21_id_sea_audiobench: 100%|██████████| 63/63 [00:18<00:00,  3.36it/s]
+[cv21_id_sea_audiobench] WER: 12.71% | CER: 5.41% | PnC WER: 18.58% (+5.87%) | Exact: 57.8% | S/D/I: 497/99/156 | RTFx: 728.62x
+Logs saved to: eval_logs/cv21_id_sea_audiobench/
+Top 10 worst logged errors:
+  - idx=36 (WER=116.7%, PnC_WER=116.7%, tags=PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Vladimir merupakan seorang turis asal Rusia.
+    HYP : Keb Setelah diir mer merupakanangkan seorangusaha asal.
+    DIFF: [INS: 'keb setelah'] [SUB: 'vladimir merupakan seorang turis' -> 'diir mer merupakanangkan seorangusaha'] [DEL: 'rusia']
+    PNC : [INS: 'Keb'] [SUB: 'Vladimir merupakan seorang turis asal Rusia.' -> 'Setelah diir mer merupakanangkan seorangusaha asal.']
+  - idx=890 (WER=100.0%, PnC_WER=150.0%, tags=HIGH_INSERTION,LEXICAL_AND_PNC_ERR)
+    REF : Kubilang tidak!
+    HYP : Aku bilang tidak
+    DIFF: [INS: 'aku'] [SUB: 'kubilang' -> 'bilang']
+    PNC : [INS: 'Aku'] [SUB: 'Kubilang tidak!' -> 'bilang tidak']
+  - idx=352 (WER=100.0%, PnC_WER=100.0%, tags=PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Pak Sofyan orangnya tidak suka marah-marah.
+    HYP : tidak soare. Apalagi yang tidak sukaaraharah kan.
+    DIFF: [INS: 'tidak'] [SUB: 'pak sofyan orangnya' -> 'soare apalagi yang'] [SUB: 'suka marahmarah' -> 'sukaaraharah kan']
+    PNC : [INS: 'tidak'] [SUB: 'Pak Sofyan orangnya' -> 'soare. Apalagi yang'] [SUB: 'suka marah-marah.' -> 'sukaaraharah kan.']
+  - idx=578 (WER=100.0%, PnC_WER=100.0%, tags=LEXICAL_AND_PNC_ERR)
+    REF : Mary menolak undangan ke konser.
+    HYP : M Mary menolakah keonsel.
+    DIFF: [INS: 'm'] [SUB: 'menolak undangan' -> 'menolakah keonsel'] [DEL: 'ke konser']
+    PNC : [INS: 'M'] [SUB: 'menolak undangan' -> 'menolakah keonsel.'] [DEL: 'ke konser.']
+  - idx=134 (WER=100.0%, PnC_WER=100.0%, tags=EMPTY_PRED,HIGH_DELETION,LEXICAL_AND_PNC_ERR)
+    REF : Tom sangat terkejut.
+    HYP : .
+    DIFF: [DEL: 'tom sangat terkejut']
+    PNC : [SUB: 'Tom' -> '.'] [DEL: 'sangat terkejut.']
+  - idx=329 (WER=100.0%, PnC_WER=100.0%, tags=HIGH_INSERTION,LEXICAL_AND_PNC_ERR)
+    REF : Jangan bilang siapa-siapa.
+    HYP : Ada Jangan bilang siapa siapa
+    DIFF: [INS: 'ada'] [INS: 'siapa'] [SUB: 'siapasiapa' -> 'siapa']
+    PNC : [INS: 'Ada'] [INS: 'siapa'] [SUB: 'siapa-siapa.' -> 'siapa']
+  - idx=340 (WER=100.0%, PnC_WER=100.0%, tags=HIGH_DELETION,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Film kuno Jepang.
+    HYP : Dalamperasi.
+    DIFF: [SUB: 'film' -> 'dalamperasi'] [DEL: 'kuno jepang']
+    PNC : [SUB: 'Film' -> 'Dalamperasi.'] [DEL: 'kuno Jepang.']
+  - idx=947 (WER=100.0%, PnC_WER=100.0%, tags=PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Zamenhof, penggagas Esperanto.
+    HYP : Padaenhov, penggagasesperanto.
+    DIFF: [SUB: 'zamenhof penggagas' -> 'padaenhov penggagasesperanto'] [DEL: 'esperanto']
+    PNC : [SUB: 'Zamenhof, penggagas' -> 'Padaenhov, penggagasesperanto.'] [DEL: 'Esperanto.']
+  - idx=105 (WER=100.0%, PnC_WER=100.0%, tags=SHORT_AUDIO_LT_2S,LEXICAL_AND_PNC_ERR)
+    REF : Dingin.
+    HYP : ingin.
+    DIFF: [SUB: 'dingin' -> 'ingin']
+    PNC : [SUB: 'Dingin.' -> 'ingin.']
+  - idx=220 (WER=100.0%, PnC_WER=100.0%, tags=LEXICAL_AND_PNC_ERR)
+    REF : Selamat!
+    HYP : onton.
+    DIFF: [SUB: 'selamat' -> 'onton']
+    PNC : [SUB: 'Selamat!' -> 'onton.']
+
+============================================================================
+Loading [higgs_multilingual_eval_id]: bosonai/Higgs-Multilingual-Eval (config=id, split=test, has_pnc=True)
+README.md: 100%
+ 73.9k/73.9k [00:00<00:00, 6.31MB/s]
+id/test-00000-of-00001.parquet: reconstructing file: 100%
+ 40.6MB / 40.6MB, 3.86MB/s  
+id/test-00000-of-00001.parquet: downloading bytes: 
+ 35.3MB, 3.29MB/s  
+Generating test split: 100%
+ 100/100 [00:00<00:00, 682.30 examples/s]
+Eval higgs_multilingual_eval_id: 100%|██████████| 7/7 [00:01<00:00,  5.88it/s]
+[higgs_multilingual_eval_id] WER: 7.03% | CER: 1.90% | PnC WER: 11.64% (+4.61%) | Exact: 69.0% | S/D/I: 36/5/14 | RTFx: 788.47x
+Logs saved to: eval_logs/higgs_multilingual_eval_id/
+Top 10 worst logged errors:
+  - idx=12 (WER=70.0%, PnC_WER=90.0%, tags=PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Internet Sehat Pedoman Berinternet Sehat, Aman, Nyaman dan Bertanggung jawab
+    HYP : Inint intern net Sehedoman berinternet, Seh,man, nyaman. dan bertanggung jawab jawab
+    DIFF: [INS: 'inint'] [SUB: 'internet sehat pedoman' -> 'intern net sehedoman'] [SUB: 'sehat' -> 'sehman'] [DEL: 'aman'] [INS: 'jawab']
+    PNC : [SUB: 'Internet Sehat Pedoman Berinternet Sehat, Aman, Nyaman' -> 'Inint intern net Sehedoman berinternet, Seh,man, nyaman.'] [INS: 'bertanggung'] [SUB: 'Bertanggung' -> 'jawab']
+  - idx=43 (WER=40.0%, PnC_WER=40.0%, tags=HIGH_INSERTION,LEXICAL_AND_PNC_ERR)
+    REF : Namamu berada pada daftar diatas.
+    HYP : Namamu berada pada daftar di atas.
+    DIFF: [INS: 'di'] [SUB: 'diatas' -> 'atas']
+    PNC : [INS: 'di'] [SUB: 'diatas.' -> 'atas.']
+  - idx=69 (WER=40.0%, PnC_WER=40.0%, tags=HIGH_DELETION,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Ya, sepertinya ada salah diagnosa.
+    HYP : Yapertinya ada salah diagnosa.
+    DIFF: [SUB: 'ya' -> 'yapertinya'] [DEL: 'sepertinya']
+    PNC : [SUB: 'Ya,' -> 'Yapertinya'] [DEL: 'sepertinya']
+  - idx=63 (WER=28.6%, PnC_WER=42.9%, tags=HIGH_INSERTION,LEXICAL_AND_PNC_ERR)
+    REF : Istriku mempunyai kesalahan-kesalahan. Meskipun demikian, aku mencintainya.
+    HYP : Istriku mempunyai kesalahan-k kesalahan, meskipun demikian, aku mencintainya.
+    DIFF: [INS: 'kesalahank'] [SUB: 'kesalahankesalahan' -> 'kesalahan']
+    PNC : [INS: 'kesalahan-k'] [SUB: 'kesalahan-kesalahan. Meskipun' -> 'kesalahan, meskipun']
+  - idx=67 (WER=25.0%, PnC_WER=25.0%, tags=HIGH_INSERTION,LEXICAL_AND_PNC_ERR)
+    REF : Kedutaan besar menolak suaka politik untuk pengungsi asing.
+    HYP : Kedutaan B besar menolak suaka politik untuk mengungsi asing.
+    DIFF: [INS: 'b'] [SUB: 'pengungsi' -> 'mengungsi']
+    PNC : [INS: 'B'] [SUB: 'pengungsi' -> 'mengungsi']
+  - idx=95 (WER=25.0%, PnC_WER=25.0%, tags=HIGH_INSERTION,LEXICAL_AND_PNC_ERR)
+    REF : Pertanyaannya sesulit itu hingga tiada siapapun mampu menjawabnya.
+    HYP : Pertanyaannya sesulit itu hingga tiada siapa pun mampu menjawabnya.
+    DIFF: [INS: 'siapa'] [SUB: 'siapapun' -> 'pun']
+    PNC : [INS: 'siapa'] [SUB: 'siapapun' -> 'pun']
+  - idx=35 (WER=25.0%, PnC_WER=25.0%, tags=LEXICAL_AND_PNC_ERR)
+    REF : Kejujuran bukan jaminan sukses.
+    HYP : ejujuran bukan jaminan sukses.
+    DIFF: [SUB: 'kejujuran' -> 'ejujuran']
+    PNC : [SUB: 'Kejujuran' -> 'ejujuran']
+  - idx=15 (WER=23.1%, PnC_WER=30.8%, tags=LEXICAL_AND_PNC_ERR)
+    REF : Meta analisis menemukan hubungan signifikan antara lemak yang tersaturasi dan tingkat kolesterol serum.
+    HYP : eta analisis menemukan hubungan signifikan antara lemak yang tersaturlasi. dan tingkat h kolesterol serum
+    DIFF: [SUB: 'meta' -> 'eta'] [SUB: 'tersaturasi' -> 'tersaturlasi'] [INS: 'h']
+    PNC : [SUB: 'Meta' -> 'eta'] [SUB: 'tersaturasi' -> 'tersaturlasi.'] [INS: 'h'] [SUB: 'serum.' -> 'serum']
+  - idx=17 (WER=23.1%, PnC_WER=23.1%, tags=PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : Ekornya panjang dan terbawa rendah dengan membentuk kurva ke arah atas di ujungnya.
+    HYP : Tekornya panjang dan terbawa rendah dengan membentuk kurvaka arah atas di ujungnya.
+    DIFF: [SUB: 'ekornya' -> 'tekornya'] [SUB: 'kurva' -> 'kurvaka'] [DEL: 'ke']
+    PNC : [SUB: 'Ekornya' -> 'Tekornya'] [SUB: 'kurva' -> 'kurvaka'] [DEL: 'ke']
+  - idx=14 (WER=22.2%, PnC_WER=33.3%, tags=HIGH_INSERTION,PROPER_NOUN_OR_LOANWORD,LEXICAL_AND_PNC_ERR)
+    REF : perusahaan yang berkembang selalu diikuti dengan perkembangan teknologi didalamnya
+    HYP : Perusahaan yang berkembang selalu diikuti dengan perkembangan teknologi di dalamnya.
+    DIFF: [INS: 'di'] [SUB: 'didalamnya' -> 'dalamnya']
+    PNC : [SUB: 'perusahaan' -> 'Perusahaan'] [INS: 'di'] [SUB: 'didalamnya' -> 'dalamnya.']
+
+==================================================================================================================
+Dataset                   Samples    WER%    CER%  PnC WER%  PnC Gap  Exact%           S/D/I     RTFx
+------------------------------------------------------------------------------------------------------------------
+fleurs_id_val                 350   23.96    9.99     31.89    +7.93    14.6    1034/190/331  611.16x
+fleurs_id_test                687   24.25   10.05     34.20    +9.95     8.9    2098/448/694  533.51x
+cv21_id_sea_audiobench       1000   12.71    5.41     18.58    +5.87    57.8      497/99/156  728.62x
+higgs_multilingual_eval_id     100    7.03    1.90     11.64    +4.61    69.0         36/5/14  788.47x
+==================================================================================================================

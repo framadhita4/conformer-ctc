@@ -6,6 +6,7 @@ import random
 from typing import Any, Dict, Optional, Sequence
 
 from turboctc.data.lhotse import _require_lhotse, filter_cuts_for_ctc, load_lhotse_cuts
+from turboctc.prepare.lhotse.shar import make_supervision
 from turboctc.preprocessing.text import IndonesianBPETokenizer
 
 
@@ -161,14 +162,8 @@ def convert_manifest_to_lhotse_cuts(
             )
             rec = lhotse.Recording.from_file(audio_path, recording_id=utt_id)
             dur = float(obj.get("duration") or rec.duration)
-            sup = lhotse.SupervisionSegment(
-                id=utt_id,
-                recording_id=utt_id,
-                start=0.0,
-                duration=dur,
-                channel=0,
-                language="id",
-                text=str(obj.get("text") or "").strip(),
+            sup = make_supervision(
+                lhotse, utt_id, dur, str(obj.get("text") or "").strip()
             )
             custom: Dict[str, Any] = {"dataset": str(obj.get("dataset") or default_dataset)}
             if obj.get("token_ids") is not None:

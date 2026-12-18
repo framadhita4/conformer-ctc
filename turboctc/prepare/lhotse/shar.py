@@ -1,4 +1,4 @@
-"""Lhotse Shar export, WebDataset-to-Shar streaming, and HF Shar upload helpers."""
+"""Lhotse Shar export, cut/state helpers, WebDataset-to-Shar streaming, and HF Shar upload helpers."""
 
 import io
 import json
@@ -23,6 +23,103 @@ def encode_waveform_bytes(wav: np.ndarray, sample_rate: int, audio_format: str) 
     buf = io.BytesIO()
     sf.write(buf, wav, sample_rate, format="WAV")
     return buf.getvalue()
+
+
+def load_json_state(state_path: str, log_prefix: str = "[Lhotse]") -> Optional[Dict[str, Any]]:
+    """Load a JSON checkpoint state file if it exists, returning `None` on missing/corrupt."""
+    if not os.path.exists(state_path):
+        return None
+    try:
+        with open(state_path, "r", encoding="utf-8") as sf_fh:
+            return json.load(sf_fh)
+    except Exception as exc:
+        print(f"{log_prefix} Warning: failed to load {state_path}: {exc}", flush=True)
+        return None
+
+
+def save_json_state(state_path: str, payload: Dict[str, Any]) -> None:
+    """Atomically write a JSON checkpoint state file."""
+    tmp_path = f"{state_path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as sf_fh:
+        json.dump(payload, sf_fh)
+    os.replace(tmp_path, state_path)
+
+
+def make_supervision(
+    lhotse: Any,
+    utt_id: str,
+    dur: float,
+    text: str,
+    language: str = "id",
+) -> Any:
+    """Construct a standard single-channel Lhotse `SupervisionSegment`."""
+    return lhotse.SupervisionSegment(
+        id=utt_id,
+        recording_id=utt_id,
+        start=0.0,
+        duration=dur,
+        channel=0,
+        language=language,
+        text=text,
+    )
+
+
+def write_cut_bytes_to_shar(
+    lhotse: Any,
+    writer: Any,
+    *,
+    utt_id: str,
+    dur: float,
+    sup: Optional[Any] = None,
+    supervisions: Optional[List[Any]] = None,
+    custom: Dict[str, Any],
+    audio_bytes: bytes,
+    audio_format: str,
+    sample_rate: int = 16000,
+) -> None:
+    """Write pre-encoded audio bytes directly to Shar tar+cuts without decode/re-encode."""
+    sups = list(supervisions) if supervisions is not None else ([sup] if sup is not None else [])
+    fmt = audio_format.strip().lower()
+    if fmt == "flac" and "recording" in getattr(writer, "writers", {}):
+        from lhotse.shar.utils import to_shar_placeholder
+        from lhotse.utils import fastcopy
+
+        rec_stub = lhotse.Recording(
+            id=utt_id,
+            sampling_rate=sample_rate,
+            num_samples=max(1, int(round(dur * sample_rate))),
+            duration=dur,
+            sources=[lhotse.AudioSource(type="memory", channels=[0], source=b"")],
+        )
+        cut = lhotse.MonoCut(
+            id=utt_id,
+            start=0.0,
+            duration=dur,
+            channel=0,
+            recording=rec_stub,
+            supervisions=sups,
+            custom=custom,
+        )
+        shar_rec = to_shar_placeholder(rec_stub, cut)
+        cut = fastcopy(cut, start=0, recording=shar_rec)
+        rec_meta_bytes = json.dumps(shar_rec.to_dict()).encode("utf-8")
+        tar_w = writer.writers["recording"].tar_writer
+        tar_w.write(f"{utt_id}.{fmt}", io.BytesIO(audio_bytes))
+        tar_w.write(f"{utt_id}.json", io.BytesIO(rec_meta_bytes), count=False)
+        writer.writers["cuts"].write(cut)
+        return
+
+    rec = lhotse.Recording.from_bytes(audio_bytes, recording_id=utt_id)
+    cut = lhotse.MonoCut(
+        id=utt_id,
+        start=0.0,
+        duration=dur,
+        channel=0,
+        recording=rec,
+        supervisions=sups,
+        custom=custom,
+    )
+    writer.write(cut)
 
 
 def export_lhotse_shar(
@@ -134,7 +231,6 @@ class _SharUploadTracker:
 
         uploaded_count = 0
         if self.uploader is not None:
-            # Stage `shar_index.json` in an external temp dir so local `output_dir` contains only pure Lhotse Shar files.
             with tempfile.TemporaryDirectory() as meta_tmp:
                 index_path = _write_shar_index_file(
                     output_dir=meta_tmp,
@@ -245,7 +341,7 @@ def convert_tar_shards_to_lhotse_shar(
                     try:
                         rec = lhotse.Recording.from_bytes(raw_audio, recording_id=utt_id)
                     except Exception:
-                        arr, sr, dur_dec = decode_audio_to_float32_mono(raw_audio)
+                        _, _, dur_dec = decode_audio_to_float32_mono(raw_audio)
                         rec = lhotse.Recording.from_bytes(raw_audio, recording_id=utt_id) if dur_dec > 0 else None
                         if rec is None:
                             continue
@@ -255,14 +351,8 @@ def convert_tar_shards_to_lhotse_shar(
                         stop_requested = True
                         break
 
-                    sup = lhotse.SupervisionSegment(
-                        id=utt_id,
-                        recording_id=utt_id,
-                        start=0.0,
-                        duration=dur,
-                        channel=0,
-                        language="id",
-                        text=str(meta.get("text") or "").strip(),
+                    sup = make_supervision(
+                        lhotse, utt_id, dur, str(meta.get("text") or "").strip()
                     )
                     custom: Dict[str, Any] = {"dataset": str(meta.get("dataset") or "gigaspeech2_id")}
                     if meta.get("token_ids") is not None:

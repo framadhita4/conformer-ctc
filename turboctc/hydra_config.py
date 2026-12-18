@@ -4,12 +4,7 @@ from dataclasses import dataclass, field, fields
 import os
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, TypeVar, get_args, get_origin
 
-from turboctc.config import (
-    BaseTrainConfig,
-    DistillTrainConfig,
-    RobustTrainConfig,
-    TurboCTCConfig,
-)
+from turboctc.config import BaseTrainConfig, TurboCTCConfig
 
 T = TypeVar("T")
 
@@ -125,26 +120,6 @@ class Stage1HydraConfig:
 
 
 @dataclass
-class Stage2HydraConfig:
-    """Root Hydra schema for Stage 2 LLM knowledge distillation."""
-
-    stage: str = "stage2"
-    model: TurboCTCConfig = field(default_factory=TurboCTCConfig)
-    distill: DistillTrainConfig = field(default_factory=DistillTrainConfig)
-    base: BaseTrainConfig = field(default_factory=BaseTrainConfig)
-
-
-@dataclass
-class Stage3HydraConfig:
-    """Root Hydra schema for Stage 3 multi-condition robust fine-tuning."""
-
-    stage: str = "stage3"
-    model: TurboCTCConfig = field(default_factory=TurboCTCConfig)
-    robust: RobustTrainConfig = field(default_factory=RobustTrainConfig)
-    base: BaseTrainConfig = field(default_factory=BaseTrainConfig)
-
-
-@dataclass
 class LhotseHydraConfig:
     """Root Hydra schema for Lhotse data preparation & SentencePiece BPE training."""
 
@@ -199,8 +174,6 @@ def register_hydra_configs(force: bool = False) -> None:
 
     # Root schemas
     cs.store(name="stage1_schema", node=Stage1HydraConfig)
-    cs.store(name="stage2_schema", node=Stage2HydraConfig)
-    cs.store(name="stage3_schema", node=Stage3HydraConfig)
     cs.store(name="lhotse_prep_schema", node=LhotseHydraConfig)
 
     # Model group presets
@@ -234,19 +207,6 @@ def register_hydra_configs(force: bool = False) -> None:
     cs.store(group="train", name="indonesian_mini_schema", node=BaseTrainConfig.indonesian_mini_50h())
     cs.store(group="train", name="indonesian_full_schema", node=BaseTrainConfig.indonesian_full())
     cs.store(group="train", name="indonesian_cooldown_schema", node=BaseTrainConfig.indonesian_cooldown())
-
-    # Distill (Stage 2) group presets
-    cs.store(group="distill", name="default_schema", node=DistillTrainConfig())
-    cs.store(
-        group="distill",
-        name="indonesian_colab_t4_schema",
-        node=DistillTrainConfig.indonesian_colab_t4(),
-    )
-
-    # Robust (Stage 3) & base group presets
-    cs.store(group="robust", name="default_schema", node=RobustTrainConfig())
-    cs.store(group="base", name="default_schema", node=BaseTrainConfig())
-    cs.store(group="base", name="indonesian_mini_schema", node=BaseTrainConfig.indonesian_mini_50h())
 
     # Lhotse prep group
     cs.store(group="lhotse", name="default_schema", node=LhotsePrepConfig())

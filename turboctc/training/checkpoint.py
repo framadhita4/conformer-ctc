@@ -7,14 +7,12 @@ from typing import Any, Dict, Optional
 import lightning.fabric as lf
 import torch
 
-from turboctc.config import BaseTrainConfig, DistillTrainConfig, RobustTrainConfig, TurboCTCConfig
+from turboctc.config import BaseTrainConfig, TurboCTCConfig
 from turboctc.training.runtime import log, unwrap_module
 
 _SAFE_CHECKPOINT_GLOBALS = (
     TurboCTCConfig,
     BaseTrainConfig,
-    DistillTrainConfig,
-    RobustTrainConfig,
 )
 
 _UNCHECKPOINTABLE_SAMPLERS: "weakref.WeakSet[Any]" = weakref.WeakSet()

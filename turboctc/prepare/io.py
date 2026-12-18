@@ -1,22 +1,39 @@
-"""Shared dataset preparation I/O: tar/manifest writers, HF uploader, TSV indexing, and sample prep."""
+"""Shared dataset preparation I/O: worker helpers, HF audio extraction, and tar/manifest writers."""
 
 import io
 import json
 import os
-import queue as queue_mod
-import sqlite3
 import sys
 import tarfile
-import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
+from turboctc.prepare.hf_upload import HFShardUploader
+from turboctc.prepare.io_progress import make_progress_bar
+from turboctc.prepare.tsv import TsvLookup, build_sqlite_tsv_index, parse_tsv_map_file
 from turboctc.preprocessing.audio import array_to_16k_flac, encode_audio_bytes_to_16k_flac
 from turboctc.preprocessing.text import (
     IndonesianBPETokenizer,
     is_ctc_length_valid,
     normalize_text_for_mode,
 )
+
+__all__ = [
+    "HFShardUploader",
+    "TarAndManifestWriter",
+    "TsvLookup",
+    "build_sqlite_tsv_index",
+    "cast_hf_audio_column",
+    "configure_worker_threads",
+    "encode_sample_audio_to_bytes",
+    "extract_hf_audio",
+    "extract_segment_id",
+    "make_progress_bar",
+    "parse_tsv_map_file",
+    "peek_hf_audio_path",
+    "prepare_single_sample",
+    "resolve_num_workers",
+]
 
 
 def resolve_num_workers(num_workers: Optional[int]) -> int:
@@ -35,164 +52,6 @@ def configure_worker_threads() -> None:
             torch_mod.set_num_threads(1)
         except Exception:
             pass
-
-
-def make_progress_bar(
-    desc: str,
-    total: Optional[float] = None,
-    unit: str = "it",
-    unit_scale: bool = False,
-):
-    """Create a `tqdm` progress bar when available on an interactive TTY stream, else `None`."""
-    try:
-        from tqdm import tqdm
-    except ImportError:
-        return None
-    if not sys.stderr.isatty():
-        return None
-    return tqdm(
-        total=total,
-        desc=desc,
-        unit=unit,
-        unit_scale=unit_scale,
-        dynamic_ncols=True,
-        mininterval=0.25,
-        leave=True,
-    )
-
-
-def parse_tsv_map_file(local_path: str) -> Dict[str, str]:
-    mapping: Dict[str, str] = {}
-    with open(local_path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.rstrip("\r\n")
-            if not line:
-                continue
-            parts = line.split("\t", 1)
-            if len(parts) < 2:
-                continue
-            seg_id = parts[0].strip()
-            text = parts[1].strip()
-            if seg_id:
-                mapping[seg_id] = text
-    return mapping
-
-
-def build_sqlite_tsv_index(tsv_local_path: str, db_path: str) -> int:
-    """Index a large `<segment_id>\\t<text>` TSV into a compact read-only SQLite file."""
-    conn = sqlite3.connect(db_path)
-    count = 0
-    file_size = os.path.getsize(tsv_local_path) if os.path.exists(tsv_local_path) else None
-    pbar = make_progress_bar("[Gate 1] Indexing TSV", total=file_size, unit="B", unit_scale=True)
-    bytes_since_update = 0
-    try:
-        conn.execute("PRAGMA synchronous = OFF")
-        conn.execute("PRAGMA journal_mode = OFF")
-        conn.execute("PRAGMA temp_store = MEMORY")
-        conn.execute("CREATE TABLE tsv (id TEXT PRIMARY KEY, text TEXT)")
-        batch: List[Tuple[str, str]] = []
-        with open(tsv_local_path, "r", encoding="utf-8") as f:
-            for line in f:
-                bytes_since_update += len(line.encode("utf-8"))
-                line = line.rstrip("\r\n")
-                if not line:
-                    continue
-                parts = line.split("\t", 1)
-                if len(parts) < 2:
-                    continue
-                seg_id = parts[0].strip()
-                text = parts[1].strip()
-                if seg_id:
-                    batch.append((seg_id, text))
-                    count += 1
-                    if len(batch) >= 50_000:
-                        conn.executemany("INSERT OR REPLACE INTO tsv (id, text) VALUES (?, ?)", batch)
-                        batch.clear()
-                        if pbar is not None:
-                            pbar.update(bytes_since_update)
-                            pbar.set_postfix(rows=f"{count:,}", refresh=False)
-                            bytes_since_update = 0
-            if batch:
-                conn.executemany("INSERT OR REPLACE INTO tsv (id, text) VALUES (?, ?)", batch)
-            if pbar is not None and bytes_since_update > 0:
-                pbar.update(bytes_since_update)
-                pbar.set_postfix(rows=f"{count:,}", refresh=False)
-        conn.commit()
-    finally:
-        if pbar is not None:
-            pbar.close()
-        conn.close()
-    return count
-
-
-class TsvLookup:
-    """Low-memory TSV transcript lookup supporting either an in-memory dict or shared SQLite index."""
-
-    def __init__(
-        self,
-        tsv_map: Optional[Dict[str, str]] = None,
-        sqlite_path: Optional[str] = None,
-    ) -> None:
-        self.tsv_map = tsv_map
-        self.sqlite_path = sqlite_path
-        self._conn: Optional[sqlite3.Connection] = None
-
-    def _get_conn(self) -> Optional[sqlite3.Connection]:
-        if self.sqlite_path is None:
-            return None
-        if self._conn is None:
-            self._conn = sqlite3.connect(
-                f"file:{self.sqlite_path}?mode=ro&immutable=1",
-                uri=True,
-                check_same_thread=False,
-            )
-        return self._conn
-
-    @property
-    def is_available(self) -> bool:
-        return (self.tsv_map is not None and len(self.tsv_map) > 0) or self.sqlite_path is not None
-
-    def lookup(self, seg_id: str, audio_path: Optional[str] = None) -> str:
-        candidates: List[str] = [seg_id]
-        base_seg = os.path.basename(seg_id)
-        if base_seg and base_seg not in candidates:
-            candidates.append(base_seg)
-        if audio_path:
-            inner_path = str(audio_path).split("::", 1)[0]
-            alt_full = os.path.splitext(inner_path)[0]
-            alt_base = os.path.splitext(os.path.basename(inner_path))[0]
-            for cand in (alt_full, alt_base):
-                if cand and cand not in candidates:
-                    candidates.append(cand)
-
-        if self.tsv_map is not None:
-            for cand in candidates:
-                text = self.tsv_map.get(cand, "")
-                if text:
-                    return text
-            return ""
-
-        conn = self._get_conn()
-        if conn is None:
-            return ""
-        for cand in candidates:
-            row = conn.execute("SELECT text FROM tsv WHERE id = ?", (cand,)).fetchone()
-            if row is not None and row[0]:
-                return row[0]
-        return ""
-
-    def sample_keys(self, limit: int = 3) -> List[str]:
-        if self.tsv_map is not None:
-            return list(self.tsv_map.keys())[:limit]
-        conn = self._get_conn()
-        if conn is None:
-            return []
-        return [r[0] for r in conn.execute("SELECT id FROM tsv LIMIT ?", (limit,)).fetchall()]
-
-    def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
 
 
 def extract_hf_audio(row: Dict) -> Optional[Dict]:
@@ -388,204 +247,6 @@ def prepare_single_sample(
         audio_bytes, audio_ext = encode_sample_audio_to_bytes(sample, target_sr=16000)
 
     return "kept", (key, dur, json_line, audio_bytes, audio_ext)
-
-
-class HFShardUploader:
-    """Background uploader that pushes closed `.tar` shards to HF Hub with bounded local disk."""
-
-    def __init__(
-        self,
-        repo_id: str,
-        base_dir: str,
-        delete_after_upload: bool = True,
-        max_pending: int = 2,
-        max_retries: int = 4,
-        upload_fn: Optional[Callable[[str, str], None]] = None,
-        path_prefix: Optional[str] = None,
-        batch_commit: bool = False,
-    ) -> None:
-        self.repo_id = repo_id
-        self.base_dir = os.path.abspath(base_dir)
-        self.delete_after_upload = delete_after_upload
-        self.max_retries = max(1, max_retries)
-        self.path_prefix = (path_prefix or "").strip("/")
-        self.batch_commit = bool(batch_commit)
-        self._upload_fn = upload_fn or self._default_upload_fn
-        self._queue: queue_mod.Queue = queue_mod.Queue(maxsize=max(1, max_pending))
-        self._pending_batch: List[Tuple[str, bool]] = []
-        self._error: Optional[BaseException] = None
-        self.uploaded_files: List[str] = []
-
-        if upload_fn is None:
-            os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-            os.environ["HF_XET_DISABLE_PROGRESS_BARS"] = "1"
-            try:
-                from huggingface_hub.utils import disable_progress_bars
-
-                disable_progress_bars()
-            except Exception:
-                pass
-            from huggingface_hub import HfApi
-
-            self._api = HfApi()
-            self._api.create_repo(repo_id=self.repo_id, repo_type="dataset", exist_ok=True)
-        else:
-            self._api = None
-
-        self._thread: Optional[threading.Thread] = None
-        if not self.batch_commit:
-            self._thread = threading.Thread(target=self._worker, name="hf-shard-uploader", daemon=True)
-            self._thread.start()
-
-    def _default_upload_fn(self, local_path: str, path_in_repo: str) -> None:
-        assert self._api is not None
-        self._api.upload_file(
-            path_or_fileobj=local_path,
-            path_in_repo=path_in_repo,
-            repo_id=self.repo_id,
-            repo_type="dataset",
-        )
-
-    def _upload_with_retry(self, local_path: str, path_in_repo: str) -> None:
-        last_exc: Optional[BaseException] = None
-        for attempt in range(self.max_retries):
-            try:
-                self._upload_fn(local_path, path_in_repo)
-                return
-            except Exception as exc:
-                last_exc = exc
-                if attempt + 1 < self.max_retries:
-                    time.sleep(min(30.0, 2.0 ** (attempt + 1)))
-        assert last_exc is not None
-        raise last_exc
-
-    def _repo_rel_path(self, local_path: str) -> str:
-        rel_path = os.path.relpath(os.path.abspath(local_path), self.base_dir).replace(os.sep, "/")
-        if rel_path.startswith(".."):
-            rel_path = os.path.basename(local_path)
-        if self.path_prefix:
-            return f"{self.path_prefix}/{rel_path}"
-        return rel_path
-
-    def _worker(self) -> None:
-        while True:
-            item = self._queue.get()
-            if item is None:
-                self._queue.task_done()
-                break
-            local_path, allow_delete = item
-            try:
-                rel_path = self._repo_rel_path(local_path)
-                self._upload_with_retry(local_path, rel_path)
-                self.uploaded_files.append(rel_path)
-                if allow_delete and self.delete_after_upload and os.path.exists(local_path):
-                    os.remove(local_path)
-            except BaseException as exc:
-                self._error = exc
-            finally:
-                self._queue.task_done()
-
-    def _commit_batch_with_retry(self, operations: Sequence[Any], commit_message: str) -> None:
-        assert self._api is not None
-        last_exc: Optional[BaseException] = None
-        for attempt in range(self.max_retries):
-            try:
-                self._api.create_commit(
-                    repo_id=self.repo_id,
-                    repo_type="dataset",
-                    operations=list(operations),
-                    commit_message=commit_message,
-                )
-                return
-            except Exception as exc:
-                last_exc = exc
-                if attempt + 1 < self.max_retries:
-                    time.sleep(min(30.0, 2.0 ** (attempt + 1)))
-        assert last_exc is not None
-        raise last_exc
-
-    def enqueue(self, local_path: str, allow_delete: bool = True) -> None:
-        if self.batch_commit:
-            self._pending_batch.append((local_path, allow_delete))
-            return
-        while True:
-            if self._error is not None:
-                raise RuntimeError(f"HF shard upload failed: {self._error}") from self._error
-            try:
-                self._queue.put((local_path, allow_delete), timeout=0.5)
-                return
-            except queue_mod.Full:
-                continue
-
-    def close(self, extra_files: Sequence[str] = ()) -> None:
-        if self.batch_commit:
-            if self._thread is not None and self._thread.is_alive():
-                self._queue.put(None)
-                self._thread.join()
-            items: List[Tuple[str, str, bool]] = []
-            for local_path, allow_delete in self._pending_batch:
-                if local_path and os.path.exists(local_path):
-                    items.append((local_path, self._repo_rel_path(local_path), allow_delete))
-            for fpath in extra_files:
-                if fpath and os.path.exists(fpath):
-                    items.append((fpath, self._repo_rel_path(fpath), False))
-            self._pending_batch.clear()
-
-            if items:
-                if self._api is not None:
-                    from huggingface_hub import CommitOperationAdd
-
-                    operations = [
-                        CommitOperationAdd(path_in_repo=rel_path, path_or_fileobj=local_path)
-                        for local_path, rel_path, _ in items
-                    ]
-                    print(
-                        f"[Gate 1 HF Upload] Creating single commit for {len(operations)} file(s) -> {self.repo_id}...",
-                        flush=True,
-                    )
-                    self._commit_batch_with_retry(
-                        operations,
-                        commit_message=f"Upload {len(operations)} file(s)",
-                    )
-                    for local_path, rel_path, allow_delete in items:
-                        self.uploaded_files.append(rel_path)
-                        if allow_delete and self.delete_after_upload and os.path.exists(local_path):
-                            os.remove(local_path)
-                else:
-                    for local_path, rel_path, allow_delete in items:
-                        self._upload_with_retry(local_path, rel_path)
-                        self.uploaded_files.append(rel_path)
-                        if allow_delete and self.delete_after_upload and os.path.exists(local_path):
-                            os.remove(local_path)
-            if self.uploaded_files:
-                print(
-                    f"[Gate 1 HF Upload] Uploaded {len(self.uploaded_files)} file(s) -> {self.repo_id}",
-                    flush=True,
-                )
-            return
-
-        while True:
-            if self._error is not None:
-                break
-            try:
-                self._queue.put(None, timeout=0.5)
-                break
-            except queue_mod.Full:
-                continue
-        if self._thread is not None:
-            self._thread.join()
-        if self._error is not None:
-            raise RuntimeError(f"HF shard upload failed: {self._error}") from self._error
-        for fpath in extra_files:
-            if fpath and os.path.exists(fpath):
-                rel_path = self._repo_rel_path(fpath)
-                self._upload_with_retry(fpath, rel_path)
-                self.uploaded_files.append(rel_path)
-        if self.uploaded_files:
-            print(
-                f"[Gate 1 HF Upload] Uploaded {len(self.uploaded_files)} file(s) -> {self.repo_id}",
-                flush=True,
-            )
 
 
 class TarAndManifestWriter:

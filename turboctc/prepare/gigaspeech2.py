@@ -6,17 +6,23 @@ from concurrent.futures import ProcessPoolExecutor
 import json
 import multiprocessing as mp
 import os
-import pickle
 import queue as queue_mod
-import tempfile
-import time
 from typing import Callable, Dict, Iterable, Iterator, Optional, Tuple
 
+from turboctc.prepare.hf_gs2 import (
+    GS2_HF_SPLIT_TO_TSV,
+    build_sample_from_extracted_audio,
+    open_sharded_gs2_hf_stream,
+    parse_hf_slice,
+    put_queue_or_stop,
+    resolve_gs2_hf_split_and_tsv,
+    shutdown_mp_workers,
+    slice_hf_dataset,
+)
 from turboctc.prepare.io import (
     HFShardUploader,
     TarAndManifestWriter,
     TsvLookup,
-    build_sqlite_tsv_index,
     cast_hf_audio_column,
     configure_worker_threads,
     extract_hf_audio,
@@ -27,17 +33,10 @@ from turboctc.prepare.io import (
     prepare_single_sample,
     resolve_num_workers,
 )
+from turboctc.prepare.tsv import open_gs2_tsv_lookup
 from turboctc.preprocessing.text import IndonesianBPETokenizer, normalize_indonesian_text
 
-_HF_SPLIT_TO_TSV: Dict[str, Tuple[str, str]] = {
-    "train": ("train", "data/id/train_refined.tsv"),
-    "train_refined": ("train", "data/id/train_refined.tsv"),
-    "train_raw": ("train", "data/id/train_raw.tsv"),
-    "dev": ("dev", "data/id/dev.tsv"),
-    "test": ("test", "data/id/test.tsv"),
-}
-
-_SQLITE_TSV_THRESHOLD_BYTES = 10 * 1024 * 1024
+_HF_SPLIT_TO_TSV = GS2_HF_SPLIT_TO_TSV
 _WORKER_TOKENIZER: Optional[IndonesianBPETokenizer] = None
 
 
@@ -45,12 +44,6 @@ def _init_cpu_worker(tokenizer_model_path: str) -> None:
     global _WORKER_TOKENIZER
     configure_worker_threads()
     _WORKER_TOKENIZER = IndonesianBPETokenizer(tokenizer_model_path)
-
-
-def _resolve_hf_split_and_tsv(split: str) -> Tuple[str, Optional[str]]:
-    if split in _HF_SPLIT_TO_TSV:
-        return _HF_SPLIT_TO_TSV[split]
-    return split, None
 
 
 def _load_hf_tsv_map(tsv_filename: str) -> Dict[str, str]:
@@ -66,7 +59,7 @@ def _load_hf_tsv_map(tsv_filename: str) -> Dict[str, str]:
 
 def _iter_hf_gigaspeech2_texts(split: str = "train", max_samples: Optional[int] = None) -> Iterator[str]:
     """Stream transcripts for tokenizer training without downloading/decoding audio when TSV is available."""
-    hf_split, tsv_filename = _resolve_hf_split_and_tsv(split)
+    hf_split, tsv_filename = resolve_gs2_hf_split_and_tsv(split)
     if tsv_filename is not None:
         try:
             from huggingface_hub import hf_hub_download
@@ -81,10 +74,7 @@ def _iter_hf_gigaspeech2_texts(split: str = "train", max_samples: Optional[int] 
                 for line in f:
                     if max_samples is not None and yielded >= max_samples:
                         break
-                    line = line.rstrip("\r\n")
-                    if not line:
-                        continue
-                    parts = line.split("\t", 1)
+                    parts = line.rstrip("\r\n").split("\t", 1)
                     if len(parts) < 2:
                         continue
                     yield parts[1].strip()
@@ -93,12 +83,7 @@ def _iter_hf_gigaspeech2_texts(split: str = "train", max_samples: Optional[int] 
         except Exception as exc:
             print(f"[Gate 1] Warning: could not read HF TSV `{tsv_filename}` ({exc}); falling back to dataset stream.")
 
-    try:
-        from datasets import load_dataset
-    except ImportError as exc:
-        raise ImportError(
-            "HuggingFace `datasets` is required for --source hf. Install with `pip install datasets`."
-        ) from exc
+    from datasets import load_dataset
 
     ds = load_dataset("speechcolab/gigaspeech2", "id", split=hf_split, streaming=True)
     ds = cast_hf_audio_column(ds, decode=False)
@@ -108,51 +93,19 @@ def _iter_hf_gigaspeech2_texts(split: str = "train", max_samples: Optional[int] 
         yield str(row.get("text") or row.get("sentence") or "")
 
 
-def parse_hf_slice(slice_spec: Optional[str]) -> Optional[Tuple[int, int]]:
-    """Parse `--hf_slice K/N` (0-indexed part K of N total slices)."""
-    if not slice_spec:
-        return None
-    parts = slice_spec.strip().split("/")
-    if len(parts) != 2:
-        raise ValueError(f"Invalid --hf_slice {slice_spec!r}; expected K/N (e.g. 0/4).")
-    slice_idx, num_slices = int(parts[0]), int(parts[1])
-    if num_slices < 1 or slice_idx < 0 or slice_idx >= num_slices:
-        raise ValueError(f"Invalid --hf_slice {slice_spec!r}: require 0 <= K < N and N >= 1.")
-    return slice_idx, num_slices
-
-
-def _slice_hf_dataset(ds, hf_slice: Optional[Tuple[int, int]]) -> Tuple[object, int, int]:
-    if hf_slice is None or hf_slice[1] <= 1:
-        return ds, 1, 0
-    slice_idx, num_slices = hf_slice
-    n_shards = int(getattr(ds, "n_shards", 1) or 1)
-    if n_shards >= num_slices and hasattr(ds, "shard"):
-        try:
-            ds = ds.shard(num_shards=num_slices, index=slice_idx, contiguous=True)
-        except TypeError:
-            ds = ds.shard(num_shards=num_slices, index=slice_idx)
-        return ds, 1, 0
-    return ds, num_slices, slice_idx
-
-
 def _iter_hf_gigaspeech2_id(
     split: str = "train",
     max_samples: Optional[int] = None,
     hf_slice: Optional[Tuple[int, int]] = None,
     tsv_lookup: Optional[TsvLookup] = None,
 ) -> Iterator[Dict]:
-    try:
-        from datasets import load_dataset
-    except ImportError as exc:
-        raise ImportError(
-            "HuggingFace `datasets` is required for --source hf. Install with `pip install datasets`."
-        ) from exc
+    from datasets import load_dataset
 
-    hf_split, tsv_filename = _resolve_hf_split_and_tsv(split)
+    hf_split, tsv_filename = resolve_gs2_hf_split_and_tsv(split)
     ds = load_dataset("speechcolab/gigaspeech2", "id", split=hf_split, streaming=True)
     ds = cast_hf_audio_column(ds, decode=False)
     n_shards = int(getattr(ds, "n_shards", 1) or 1)
-    ds, row_mod, row_rem = _slice_hf_dataset(ds, hf_slice)
+    ds, row_mod, row_rem = slice_hf_dataset(ds, hf_slice)
 
     tsv_load_failed = False
     if tsv_lookup is None and tsv_filename is not None:
@@ -216,25 +169,10 @@ def _iter_hf_gigaspeech2_id(
             skipped_audio += 1
             continue
 
-        audio_path = extracted.get("path")
-        dur = float(extracted["duration"])
-        seg_id = extract_segment_id(row, audio_path, seg_id)
-
-        sample: Dict = {
-            "id": seg_id.replace("/", "_"),
-            "sample_rate": extracted["sample_rate"],
-            "duration": dur,
-            "text": text,
-            "dataset": f"gigaspeech2_id_{split}",
-        }
-        if "audio_array" in extracted:
-            sample["audio_array"] = extracted["audio_array"]
-        else:
-            sample["audio_bytes"] = extracted["audio_bytes"]
-            sample["audio_ext"] = extracted["audio_ext"]
-            sample["channels"] = extracted.get("channels", 1)
-
-        yield sample
+        seg_id = extract_segment_id(row, extracted.get("path"), seg_id)
+        yield build_sample_from_extracted_audio(
+            seg_id.replace("/", "_"), f"gigaspeech2_id_{split}", text, extracted
+        )
         yielded += 1
 
     if skipped_audio > 0:
@@ -361,14 +299,13 @@ def filter_and_prepare_records(
         assert tok_model_path is not None
         max_in_flight = active_workers * 4
         pending = deque()
-        mp_ctx = mp.get_context("spawn")
         sample_iter = iter(samples)
         exhausted = False
         idx = 0
 
         executor = ProcessPoolExecutor(
             max_workers=active_workers,
-            mp_context=mp_ctx,
+            mp_context=mp.get_context("spawn"),
             initializer=_init_cpu_worker,
             initargs=(tok_model_path,),
         )
@@ -382,15 +319,7 @@ def filter_and_prepare_records(
                         break
                     fut = executor.submit(
                         _cpu_worker_task,
-                        (
-                            sample,
-                            min_duration_sec,
-                            max_duration_sec,
-                            frame_rate_hz,
-                            write_tar_shards,
-                            split_name,
-                            idx,
-                        ),
+                        (sample, min_duration_sec, max_duration_sec, frame_rate_hz, write_tar_shards, split_name, idx),
                     )
                     pending.append(fut)
                     idx += 1
@@ -398,8 +327,7 @@ def filter_and_prepare_records(
                 if not pending:
                     break
 
-                fut = pending.popleft()
-                status, payload = fut.result()
+                status, payload = pending.popleft().result()
                 if status == "kept":
                     assert payload is not None
                     if not writer.try_add_kept(payload):
@@ -415,16 +343,6 @@ def filter_and_prepare_records(
 
         writer.maybe_log_progress(force=True)
         return writer.stats
-
-
-def _put_queue_or_stop(result_queue, item, stop_event) -> bool:
-    while not stop_event.is_set():
-        try:
-            result_queue.put(item, timeout=0.5)
-            return True
-        except queue_mod.Full:
-            continue
-    return False
 
 
 def _hf_shard_worker(
@@ -461,12 +379,11 @@ def _hf_shard_worker(
             return True
         snapshot = dict(drop_counts)
         unmatched = pending_unmatched
-        drop_counts["dropped_duration"] = 0
-        drop_counts["dropped_empty_text"] = 0
-        drop_counts["dropped_ctc_length"] = 0
+        for k in drop_counts:
+            drop_counts[k] = 0
         pending_drops = 0
         pending_unmatched = 0
-        return _put_queue_or_stop(result_queue, ("drops", snapshot, unmatched), stop_event)
+        return put_queue_or_stop(result_queue, ("drops", snapshot, unmatched), stop_event)
 
     try:
         for i, row in enumerate(ds_shard):
@@ -495,22 +412,10 @@ def _hf_shard_worker(
                 skipped_audio += 1
                 continue
 
-            audio_path = extracted.get("path")
-            seg_id = extract_segment_id(row, audio_path, seg_id)
-            sample: Dict = {
-                "id": seg_id.replace("/", "_"),
-                "sample_rate": extracted["sample_rate"],
-                "duration": float(extracted["duration"]),
-                "text": text,
-                "dataset": f"gigaspeech2_id_{split}",
-            }
-            if "audio_array" in extracted:
-                sample["audio_array"] = extracted["audio_array"]
-            else:
-                sample["audio_bytes"] = extracted["audio_bytes"]
-                sample["audio_ext"] = extracted["audio_ext"]
-                sample["channels"] = extracted.get("channels", 1)
-
+            seg_id = extract_segment_id(row, extracted.get("path"), seg_id)
+            sample = build_sample_from_extracted_audio(
+                seg_id.replace("/", "_"), f"gigaspeech2_id_{split}", text, extracted
+            )
             status, payload = prepare_single_sample(
                 sample=sample,
                 tokenizer=tokenizer,
@@ -524,7 +429,7 @@ def _hf_shard_worker(
             if status == "kept":
                 if not _flush_drops():
                     break
-                if not _put_queue_or_stop(result_queue, ("kept", payload), stop_event):
+                if not put_queue_or_stop(result_queue, ("kept", payload), stop_event):
                     break
             else:
                 drop_counts[status] += 1
@@ -536,7 +441,7 @@ def _hf_shard_worker(
             _flush_drops()
     except Exception as exc:
         if not stop_event.is_set():
-            _put_queue_or_stop(result_queue, ("error", f"worker {worker_id}: {exc}"), stop_event)
+            put_queue_or_stop(result_queue, ("error", f"worker {worker_id}: {exc}"), stop_event)
     finally:
         if tsv_lookup is not None:
             tsv_lookup.close()
@@ -566,73 +471,18 @@ def _try_prepare_hf_parallel(
     if num_workers <= 1 or not getattr(tokenizer, "model_path", None):
         return None
 
-    try:
-        from datasets import load_dataset
-    except ImportError as exc:
-        raise ImportError(
-            "HuggingFace `datasets` is required for --source hf. Install with `pip install datasets`."
-        ) from exc
-
-    hf_split, tsv_filename = _resolve_hf_split_and_tsv(split)
-    slice_info = (
-        f" slice={hf_slice[0]}/{hf_slice[1]} (n_shards={n_shards}, mode={'ds.shard' if row_mod == 1 else f'row%{row_mod}=={row_rem}'})"
-        if hf_slice is not None
-        else ""
-    )
-    print(f"[Gate 1] Opening HuggingFace stream `speechcolab/gigaspeech2` (id/{hf_split}){slice_info}...", flush=True)
-    ds = load_dataset("speechcolab/gigaspeech2", "id", split=hf_split, streaming=True)
-    ds = cast_hf_audio_column(ds, decode=False)
-    ds, row_mod, _ = _slice_hf_dataset(ds, hf_slice)
-    if row_mod > 1:
+    opened = open_sharded_gs2_hf_stream(split=split, num_workers=num_workers, hf_slice=hf_slice)
+    if opened is None:
         return None
+    sharded_datasets, tsv_filename, n_shards = opened
+    effective_workers = len(sharded_datasets)
 
-    n_shards = int(getattr(ds, "n_shards", 1) or 1)
-    if n_shards < 2 or not hasattr(ds, "shard"):
-        return None
-
-    effective_workers = min(num_workers, n_shards)
-    sharded_datasets = []
-    for wid in range(effective_workers):
-        try:
-            sharded = ds.shard(num_shards=effective_workers, index=wid, contiguous=False)
-        except TypeError:
-            sharded = ds.shard(num_shards=effective_workers, index=wid)
-        sharded_datasets.append(sharded)
-
-    try:
-        pickle.dumps(sharded_datasets[0])
-    except Exception:
-        return None
-
-    tmp_dir: Optional[tempfile.TemporaryDirectory] = None
-    tsv_map: Optional[Dict[str, str]] = None
-    tsv_sqlite_path: Optional[str] = None
-    try:
-        if tsv_filename is not None:
-            try:
-                from huggingface_hub import hf_hub_download
-
-                print(f"[Gate 1] Loading HF transcript table `{tsv_filename}`...", flush=True)
-                local_tsv = hf_hub_download(
-                    repo_id="speechcolab/gigaspeech2",
-                    filename=tsv_filename,
-                    repo_type="dataset",
-                )
-                tsv_size = os.path.getsize(local_tsv)
-                if tsv_size >= _SQLITE_TSV_THRESHOLD_BYTES:
-                    tmp_dir = tempfile.TemporaryDirectory(prefix="gs2_tsv_", dir=output_dir)
-                    tsv_sqlite_path = os.path.join(tmp_dir.name, "tsv_index.sqlite")
-                    n_entries = build_sqlite_tsv_index(local_tsv, tsv_sqlite_path)
-                    print(
-                        f"[Gate 1] Indexed {n_entries:,} transcripts into shared SQLite cache for {effective_workers} workers.",
-                        flush=True,
-                    )
-                else:
-                    tsv_map = parse_tsv_map_file(local_tsv)
-                    print(f"[Gate 1] Loaded {len(tsv_map):,} transcripts from `{tsv_filename}`.", flush=True)
-            except Exception as exc:
-                print(f"[Gate 1] Warning: failed to load `{tsv_filename}` from HuggingFace Hub ({exc}).", flush=True)
-
+    with open_gs2_tsv_lookup(
+        tsv_filename,
+        temp_parent_dir=output_dir,
+        num_workers=effective_workers,
+        log_prefix="[Gate 1]",
+    ) as (tsv_map, tsv_sqlite_path):
         print(
             f"[Gate 1] Parallel HF streaming & preparing `{split}` across {effective_workers} CPU workers "
             f"({n_shards} dataset shards, write_tar_shards={write_tar_shards}, max_hours={max_hours})...",
@@ -642,9 +492,8 @@ def _try_prepare_hf_parallel(
         mp_ctx = mp.get_context("spawn")
         result_queue = mp_ctx.Queue(maxsize=effective_workers * 8)
         stop_event = mp_ctx.Event()
-        procs = []
-        for wid, ds_shard in enumerate(sharded_datasets):
-            p = mp_ctx.Process(
+        procs = [
+            mp_ctx.Process(
                 target=_hf_shard_worker,
                 args=(
                     wid,
@@ -661,8 +510,10 @@ def _try_prepare_hf_parallel(
                     stop_event,
                 ),
             )
+            for wid, ds_shard in enumerate(sharded_datasets)
+        ]
+        for p in procs:
             p.start()
-            procs.append(p)
 
         total_skipped_audio = 0
         total_matched_tsv = 0
@@ -713,22 +564,7 @@ def _try_prepare_hf_parallel(
                 writer.maybe_log_progress(force=True)
                 stats = writer.stats
         finally:
-            stop_event.set()
-            deadline = time.monotonic() + 5.0
-            while any(p.is_alive() for p in procs) and time.monotonic() < deadline:
-                while True:
-                    try:
-                        result_queue.get_nowait()
-                    except queue_mod.Empty:
-                        break
-                for p in procs:
-                    p.join(timeout=0.05)
-            for p in procs:
-                if p.is_alive():
-                    p.terminate()
-                    p.join(timeout=2.0)
-            result_queue.close()
-            result_queue.join_thread()
+            shutdown_mp_workers(procs, result_queue, stop_event)
 
         if total_skipped_audio > 0:
             print(f"[Gate 1] Skipped {total_skipped_audio} HuggingFace rows with missing/corrupt audio.", flush=True)
@@ -738,9 +574,6 @@ def _try_prepare_hf_parallel(
                 flush=True,
             )
         return stats
-    finally:
-        if tmp_dir is not None:
-            tmp_dir.cleanup()
 
 
 def train_tokenizer_from_texts(
@@ -815,11 +648,7 @@ def main() -> None:
 
     num_workers = resolve_num_workers(args.num_workers)
     hf_slice = parse_hf_slice(args.hf_slice)
-    shard_subdir = (
-        f"{args.split}_shards/part{hf_slice[0]}"
-        if hf_slice is not None
-        else f"{args.split}_shards"
-    )
+    shard_subdir = f"{args.split}_shards/part{hf_slice[0]}" if hf_slice is not None else f"{args.split}_shards"
     manifest_name = f"{args.split}_part{hf_slice[0]}.jsonl" if hf_slice is not None else f"{args.split}.jsonl"
 
     def _get_iter(defer_audio_info: bool = False) -> Iterator[Dict]:
@@ -853,7 +682,6 @@ def main() -> None:
         print(f"[Gate 1] Tokenizer saved to {tok_path}")
 
     tokenizer = IndonesianBPETokenizer(tok_path)
-
     uploader: Optional[HFShardUploader] = None
     if args.hf_repo:
         if not args.write_tar_shards:

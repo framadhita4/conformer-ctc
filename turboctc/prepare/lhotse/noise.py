@@ -18,9 +18,13 @@ from turboctc.data.lhotse import (
     load_lhotse_cuts,
 )
 from turboctc.prepare.io import HFShardUploader
-from turboctc.prepare.lhotse.export_hf import _write_cut_bytes_to_shar
-from turboctc.prepare.lhotse.shar import _SharUploadTracker, encode_waveform_bytes
-from turboctc.prepare.stage3_dataset import (
+from turboctc.prepare.lhotse.shar import (
+    _SharUploadTracker,
+    encode_waveform_bytes,
+    make_supervision,
+    write_cut_bytes_to_shar,
+)
+from turboctc.prepare.audio_banks import (
     MUSAN_OPENSLR_URL,
     download_and_extract_archive,
     scan_audio_directory,
@@ -331,15 +335,7 @@ def augment_shar_noise(
 
                 src_custom = getattr(cut, "custom", None) or {}
                 src_dataset = str(src_custom.get("dataset") or "basic") if isinstance(src_custom, dict) else "basic"
-                sup = lhotse.SupervisionSegment(
-                    id=utt_id,
-                    recording_id=utt_id,
-                    start=0.0,
-                    duration=dur,
-                    channel=0,
-                    language="id",
-                    text=norm_text,
-                )
+                sup = make_supervision(lhotse, utt_id, dur, norm_text)
                 custom: Dict[str, Any] = {
                     "dataset": "musan_augmented",
                     "source_dataset": src_dataset,
@@ -347,7 +343,7 @@ def augment_shar_noise(
                     "noise_source": noise_tag,
                     "snr_db": round(snr_db, 2),
                 }
-                _write_cut_bytes_to_shar(
+                write_cut_bytes_to_shar(
                     lhotse,
                     writer,
                     utt_id=utt_id,

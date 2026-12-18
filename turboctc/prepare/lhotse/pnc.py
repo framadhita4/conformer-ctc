@@ -83,20 +83,18 @@ def _build_restorer_and_cache(
     return restorer, cache_store
 
 
-def _build_restore_uploader(
+def _make_batch_uploader(
     hf_repo: Optional[str],
+    base_dir: str,
     hf_path_prefix: Optional[str],
-    shar_dir: Optional[str],
-    fallback_path: Optional[str],
-    max_pending_uploads: int = 2,
+    max_pending_uploads: int,
 ) -> Optional[HFShardUploader]:
     if not hf_repo:
         return None
-    resolved_sdirs = _resolve_shar_dirs(shar_dir) if shar_dir else []
-    base_dir = (
-        resolved_sdirs[0]
-        if resolved_sdirs
-        else os.path.dirname(os.path.abspath(fallback_path or "."))
+    print(
+        f"[Restore P&C] Target HF repo: {hf_repo}"
+        + (f" (prefix: {hf_path_prefix})" if hf_path_prefix else ""),
+        flush=True,
     )
     uploader = _maybe_create_uploader(
         hf_repo=hf_repo,
@@ -108,6 +106,105 @@ def _build_restore_uploader(
     if uploader is not None:
         uploader.batch_commit = True
     return uploader
+
+
+def _resolve_pnc_inputs(
+    *,
+    shar_dir: Optional[str],
+    cuts_path: Optional[str],
+    output_manifest: Optional[str],
+    output_dir: Optional[str],
+    uploader: Optional[HFShardUploader],
+    hf_repo: Optional[str],
+    hf_path_prefix: Optional[str],
+    max_pending_uploads: int,
+) -> Tuple[
+    List[Tuple[str, str]],
+    List[str],
+    List[str],
+    Optional[HFShardUploader],
+    Optional[tempfile.TemporaryDirectory],
+]:
+    if shar_dir is None:
+        assert cuts_path is not None
+        resolved = _resolve_manifest_paths(cuts_path)
+        if not resolved:
+            raise FileNotFoundError(f"No Lhotse CutSet manifest matched: {cuts_path}")
+        if output_manifest is not None:
+            if len(resolved) > 1:
+                raise ValueError("`output_manifest` is only supported when restoring a single `cuts_path` file.")
+            manifest_pairs = [(resolved[0], output_manifest)]
+        else:
+            manifest_pairs = [(p, p) for p in resolved]
+        print(
+            f"[Restore P&C] Found {len(manifest_pairs)} CutSet manifest(s) matching {cuts_path}.",
+            flush=True,
+        )
+        active_uploader = uploader or _make_batch_uploader(
+            hf_repo,
+            os.path.dirname(os.path.abspath(manifest_pairs[0][1])),
+            hf_path_prefix,
+            max_pending_uploads,
+        )
+        return manifest_pairs, [], [], active_uploader, None
+
+    resolved_sdirs = _resolve_shar_dirs(shar_dir)
+    if not resolved_sdirs:
+        raise FileNotFoundError(f"No Lhotse Shar directory matched: {shar_dir}")
+
+    hf_sdirs = [s for s in resolved_sdirs if is_hf_shar_uri(s)]
+    if hf_sdirs:
+        if len(resolved_sdirs) > 1:
+            raise ValueError("Restoring P&C from `hf://` supports one `shar_dir` URI per run.")
+        hf_uri = hf_sdirs[0]
+        src_repo, src_subdir, _ = parse_hf_shar_uri(hf_uri)
+        hf_tmp_dir: Optional[tempfile.TemporaryDirectory] = None
+        if output_dir is not None:
+            work_dir = os.path.abspath(output_dir)
+            os.makedirs(work_dir, exist_ok=True)
+        else:
+            hf_tmp_dir = tempfile.TemporaryDirectory(prefix="turboctc_pnc_")
+            work_dir = hf_tmp_dir.name
+
+        target_repo = hf_repo or (src_repo if output_dir is None else None)
+        target_prefix = hf_path_prefix if hf_repo else (src_subdir or None)
+        active_uploader = uploader or _make_batch_uploader(
+            target_repo, work_dir, target_prefix, max_pending_uploads
+        )
+        print(f"[Restore P&C] Downloading HF Shar cut manifests from {hf_uri}...", flush=True)
+        manifest_pairs, hf_rec_names = download_hf_shar_cuts_only(hf_uri, work_dir)
+        print(
+            f"[Restore P&C] Downloaded {len(manifest_pairs)} cut manifest(s) from {hf_uri}.",
+            flush=True,
+        )
+        return manifest_pairs, resolved_sdirs, hf_rec_names, active_uploader, hf_tmp_dir
+
+    if (uploader is not None or hf_repo) and len(resolved_sdirs) > 1:
+        raise ValueError(
+            "Uploading restored manifests supports one `shar_dir` per run to keep HF path prefixes unambiguous."
+        )
+    manifest_pairs = []
+    for sdir in resolved_sdirs:
+        found = sorted(glob.glob(os.path.join(sdir, "cuts*.jsonl*")))
+        if not found:
+            raise FileNotFoundError(f"No Lhotse Shar cut manifests found in: {sdir}")
+        for p in found:
+            out_p = (
+                os.path.join(os.path.abspath(output_dir), os.path.basename(p))
+                if output_dir is not None
+                else p
+            )
+            manifest_pairs.append((p, out_p))
+    print(
+        f"[Restore P&C] Found {len(manifest_pairs)} local Shar cut manifest(s) "
+        f"across {len(resolved_sdirs)} director(y/ies).",
+        flush=True,
+    )
+    upload_base = os.path.abspath(output_dir) if output_dir is not None else resolved_sdirs[0]
+    active_uploader = uploader or _make_batch_uploader(
+        hf_repo, upload_base, hf_path_prefix, max_pending_uploads
+    )
+    return manifest_pairs, resolved_sdirs, [], active_uploader, None
 
 
 def restore_pnc_for_lhotse_cuts(
@@ -162,123 +259,25 @@ def restore_pnc_for_lhotse_cuts(
     if pnc_cache_db:
         print(f"[Restore P&C] Using P&C cache DB: {pnc_cache_db}", flush=True)
     cache_store = PncCacheStore(pnc_cache_db) if pnc_cache_db else None
-    resolved_sdirs: List[str] = []
     hf_tmp_dir: Optional[tempfile.TemporaryDirectory] = None
-    hf_rec_names: List[str] = []
-    active_uploader = uploader
 
     try:
-        if shar_dir is not None:
-            manifest_pairs: List[Tuple[str, str]] = []
-            resolved_sdirs = _resolve_shar_dirs(shar_dir)
-            if not resolved_sdirs:
-                raise FileNotFoundError(f"No Lhotse Shar directory matched: {shar_dir}")
-            hf_sdirs = [s for s in resolved_sdirs if is_hf_shar_uri(s)]
-            if hf_sdirs:
-                if len(resolved_sdirs) > 1:
-                    raise ValueError(
-                        "Restoring P&C from `hf://` supports one `shar_dir` URI per run."
-                    )
-                hf_uri = hf_sdirs[0]
-                src_repo, src_subdir, _ = parse_hf_shar_uri(hf_uri)
-                if output_dir is not None:
-                    work_dir = os.path.abspath(output_dir)
-                    os.makedirs(work_dir, exist_ok=True)
-                else:
-                    hf_tmp_dir = tempfile.TemporaryDirectory(prefix="turboctc_pnc_")
-                    work_dir = hf_tmp_dir.name
-
-                target_repo = hf_repo or (src_repo if output_dir is None else None)
-                target_prefix = hf_path_prefix if hf_repo else (src_subdir or None)
-                if active_uploader is None and target_repo:
-                    print(
-                        f"[Restore P&C] Target HF repo: {target_repo}"
-                        + (f" (prefix: {target_prefix})" if target_prefix else ""),
-                        flush=True,
-                    )
-                    active_uploader = _maybe_create_uploader(
-                        hf_repo=target_repo,
-                        output_dir=work_dir,
-                        hf_path_prefix=target_prefix,
-                        delete_after_upload=False,
-                        max_pending_uploads=max_pending_uploads,
-                    )
-                    if active_uploader is not None:
-                        active_uploader.batch_commit = True
-                print(f"[Restore P&C] Downloading HF Shar cut manifests from {hf_uri}...", flush=True)
-                manifest_pairs, hf_rec_names = download_hf_shar_cuts_only(hf_uri, work_dir)
-                print(
-                    f"[Restore P&C] Downloaded {len(manifest_pairs)} cut manifest(s) from {hf_uri}.",
-                    flush=True,
-                )
-            else:
-                if (active_uploader is not None or hf_repo) and len(resolved_sdirs) > 1:
-                    raise ValueError(
-                        "Uploading restored manifests supports one `shar_dir` per run to keep HF path prefixes unambiguous."
-                    )
-                for sdir in resolved_sdirs:
-                    found = sorted(glob.glob(os.path.join(sdir, "cuts*.jsonl*")))
-                    if not found:
-                        raise FileNotFoundError(f"No Lhotse Shar cut manifests found in: {sdir}")
-                    for p in found:
-                        out_p = (
-                            os.path.join(os.path.abspath(output_dir), os.path.basename(p))
-                            if output_dir is not None
-                            else p
-                        )
-                        manifest_pairs.append((p, out_p))
-                print(
-                    f"[Restore P&C] Found {len(manifest_pairs)} local Shar cut manifest(s) "
-                    f"across {len(resolved_sdirs)} director(y/ies).",
-                    flush=True,
-                )
-                if active_uploader is None and hf_repo:
-                    print(
-                        f"[Restore P&C] Target HF repo: {hf_repo}"
-                        + (f" (prefix: {hf_path_prefix})" if hf_path_prefix else ""),
-                        flush=True,
-                    )
-                    upload_base = os.path.abspath(output_dir) if output_dir is not None else resolved_sdirs[0]
-                    active_uploader = _maybe_create_uploader(
-                        hf_repo=hf_repo,
-                        output_dir=upload_base,
-                        hf_path_prefix=hf_path_prefix,
-                        delete_after_upload=False,
-                        max_pending_uploads=max_pending_uploads,
-                    )
-                    if active_uploader is not None:
-                        active_uploader.batch_commit = True
-        else:
-            assert cuts_path is not None
-            resolved = _resolve_manifest_paths(cuts_path)
-            if not resolved:
-                raise FileNotFoundError(f"No Lhotse CutSet manifest matched: {cuts_path}")
-            if output_manifest is not None:
-                if len(resolved) > 1:
-                    raise ValueError("`output_manifest` is only supported when restoring a single `cuts_path` file.")
-                manifest_pairs = [(resolved[0], output_manifest)]
-            else:
-                manifest_pairs = [(p, p) for p in resolved]
-            print(
-                f"[Restore P&C] Found {len(manifest_pairs)} CutSet manifest(s) matching {cuts_path}.",
-                flush=True,
-            )
-            if active_uploader is None and hf_repo:
-                print(
-                    f"[Restore P&C] Target HF repo: {hf_repo}"
-                    + (f" (prefix: {hf_path_prefix})" if hf_path_prefix else ""),
-                    flush=True,
-                )
-                fallback_base = os.path.dirname(os.path.abspath(manifest_pairs[0][1]))
-                active_uploader = _maybe_create_uploader(
-                    hf_repo=hf_repo,
-                    output_dir=fallback_base,
-                    hf_path_prefix=hf_path_prefix,
-                    delete_after_upload=False,
-                    max_pending_uploads=max_pending_uploads,
-                )
-                if active_uploader is not None:
-                    active_uploader.batch_commit = True
+        (
+            manifest_pairs,
+            resolved_sdirs,
+            hf_rec_names,
+            active_uploader,
+            hf_tmp_dir,
+        ) = _resolve_pnc_inputs(
+            shar_dir=shar_dir,
+            cuts_path=cuts_path,
+            output_manifest=output_manifest,
+            output_dir=output_dir,
+            uploader=uploader,
+            hf_repo=hf_repo,
+            hf_path_prefix=hf_path_prefix,
+            max_pending_uploads=max_pending_uploads,
+        )
 
         total_cuts = 0
         updated_cuts = 0

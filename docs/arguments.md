@@ -2,10 +2,10 @@
 
 Repositori ini mendukung dua mode konfigurasi:
 
-1. **Hydra (`configs/` + `python -m turboctc.train`)**: konfigurasi terstruktur berbasis YAML & `ConfigStore` untuk Stage 1, Stage 2, Stage 3, dan Lhotse data prep.
+1. **Hydra (`configs/` + `python -m turboctc.train`)**: konfigurasi terstruktur berbasis YAML & `ConfigStore` untuk Stage 1 training dan Lhotse data prep.
 2. **CLI `argparse` per modul**: flag `--arg` langsung pada modul training, persiapan dataset, dan konversi checkpoint.
 
-> Modul `stage1_base`, `stage2_distill`, `stage3_robust`, dan `prepare.lhotse` mendeteksi sintaks Hydra (`key=value`, `--config-name`, `--multirun`, `-m`, `--cfg`, `--info`) secara otomatis sambil tetap mendukung flag `--arg` lama.
+> Modul `stage1_base` dan `prepare.lhotse` mendeteksi sintaks Hydra (`key=value`, `--config-name`, `--multirun`, `-m`, `--cfg`, `--info`) secara otomatis sambil tetap mendukung flag `--arg` lama.
 
 ---
 
@@ -14,37 +14,26 @@ Repositori ini mendukung dua mode konfigurasi:
 - [1. Hydra Entrypoints & Config Groups](#1-hydra-entrypoints--config-groups)
 - [2. Hydra Schema: `model` (`TurboCTCConfig`)](#2-hydra-schema-model-turboctcconfig)
 - [3. Hydra Schema: `train` (`BaseTrainConfig` — Stage 1)](#3-hydra-schema-train-basetrainconfig--stage-1)
-- [4. Hydra Schema: `distill` (`DistillTrainConfig` — Stage 2)](#4-hydra-schema-distill-distilltrainconfig--stage-2)
-- [5. Hydra Schema: `robust` (`RobustTrainConfig` — Stage 3)](#5-hydra-schema-robust-robusttrainconfig--stage-3)
-- [6. Hydra Schema: `lhotse` (`LhotsePrepConfig`)](#6-hydra-schema-lhotse-lhotseprepconfig)
-- [7. CLI Arguments per Modul](#7-cli-arguments-per-modul)
-  - [7.1 `turboctc.training.stage1_base`](#71-turboctctrainingstage1_base)
-  - [7.2 `turboctc.distillation.stage2_distill`](#72-turboctcdistillationstage2_distill)
-  - [7.3 `turboctc.finetuning.stage3_robust`](#73-turboctcfinetuningstage3_robust)
-  - [7.4 `turboctc.prepare.lhotse`](#74-turboctcpreparelhotse)
-  - [7.5 `turboctc.prepare.gigaspeech2`](#75-turboctcpreparegigaspeech2)
-  - [7.6 `turboctc.prepare.stage2_dataset`](#76-turboctcpreparestage2_dataset)
-  - [7.7 `turboctc.prepare.distill_teacher`](#77-turboctcpreparedistill_teacher)
-  - [7.8 `turboctc.prepare.stage3_dataset`](#78-turboctcpreparestage3_dataset)
-  - [7.9 `convert.py`](#79-convertpy)
+- [4. Hydra Schema: `lhotse` (`LhotsePrepConfig`)](#4-hydra-schema-lhotse-lhotseprepconfig)
+- [5. CLI Arguments per Modul](#5-cli-arguments-per-modul)
+  - [5.1 `turboctc.training.stage1_base`](#51-turboctctrainingstage1_base)
+  - [5.2 `turboctc.prepare.lhotse`](#52-turboctcpreparelhotse)
+  - [5.3 `turboctc.prepare.gigaspeech2`](#53-turboctcpreparegigaspeech2)
+  - [5.4 `convert.py`](#54-convertpy)
 
 ---
 
 ## 1. Hydra Entrypoints & Config Groups
 
-Entrypoint terpadu: `python -m turboctc.train` (atau langsung pada modul `stage1_base`, `stage2_distill`, `stage3_robust`, `prepare.lhotse`).
+Entrypoint terpadu: `python -m turboctc.train` (atau langsung pada modul `stage1_base`, `prepare.lhotse`).
 
 ### `--config-name` (Root Configs di `configs/`)
 
-| Config Name                 | Default Groups                                                                                   | Fungsi                                                                        |
-| :-------------------------- | :----------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------- |
-| `stage1` (default `config`) | `model=default`, `train=default`, `data@train=default`                                           | Stage 1 Base CTC training (non-causal)                                        |
-| `stage1_causal`             | `model=causal`, `train=default`, `data@train=default`                                            | Stage 1 Base CTC training (chunk-wise causal streaming)                       |
-| `stage2`                    | `model=indonesian_41m`, `distill=default`, `base=indonesian_mini`, `data@distill=default`        | Stage 2 LLM Knowledge Distillation (non-causal)                               |
-| `stage2_causal`             | `model=indonesian_41m_causal`, `distill=default`, `base=indonesian_mini`, `data@distill=default` | Stage 2 LLM Knowledge Distillation (chunk-wise causal streaming)              |
-| `stage3`                    | `model=indonesian_41m`, `robust=default`, `base=indonesian_mini`, `data@robust=default`          | Stage 3 Multi-Condition Robust Fine-Tuning (non-causal)                       |
-| `stage3_causal`             | `model=indonesian_41m_causal`, `robust=default`, `base=indonesian_mini`, `data@robust=default`   | Stage 3 Multi-Condition Robust Fine-Tuning (chunk-wise causal streaming)      |
-| `lhotse_prep`               | `lhotse=default_schema`                                                                          | Persiapan data Lhotse (`prepare-gs2`, `subset`, `to-shar`, `train-tokenizer`) |
+| Config Name                 | Default Groups                                         | Fungsi                                                                                                                 |
+| :-------------------------- | :----------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------- |
+| `stage1` (default `config`) | `model=default`, `train=default`, `data@train=default` | Stage 1 Base CTC training (non-causal)                                                                                 |
+| `stage1_causal`             | `model=causal`, `train=default`, `data@train=default`  | Stage 1 Base CTC training (chunk-wise causal streaming)                                                                |
+| `lhotse_prep`               | `lhotse=default_schema`                                | Persiapan data Lhotse (`prepare-gs2`, `subset`, `to-shar`, `export-hf-shar`, `restore-pnc`, `augment-*`, `train-tokenizer`) |
 
 ### Preset Groups
 
@@ -65,7 +54,7 @@ Entrypoint terpadu: `python -m turboctc.train` (atau langsung pada modul `stage1
 - `indonesian_bpe2560`: sama seperti `indonesian_41m` dengan `vocab_size=2560`.
 - `indonesian_bpe2560_causal`: sama seperti `indonesian_bpe2560` dengan `causal=true`, `causal_chunk_size=8`.
 
-**`train=` (`configs/train/`, atau `base=` pada Stage 2/3)**
+**`train=` (`configs/train/`)**
 
 - `default`: konfigurasi Stage 1 standar (`max_batch_duration_sec=448.0`, `onecycle`, `warmup_steps=177000`).
 - `indonesian_overfit`: Gate 2 single-batch overfit (`mode=overfit`, `total_steps=500`, `overfit_steps=500`, `max_batch_duration_sec=160.0`, `final_lr=1e-6`, `warmup_steps=50`, `anneal_steps=450`, `anneal_strategy=cos`, `grad_clip_norm=5.0`, `spec_augment_enabled=false`, `noise_prob=0.0`, `num_workers=2`, `log_every_steps=25`, `eval_every_steps=100`, `save_every_steps=500`).
@@ -73,23 +62,18 @@ Entrypoint terpadu: `python -m turboctc.train` (atau langsung pada modul `stage1
 - `indonesian_full`: Gate 4 full run (`resume_from=auto`, `max_batch_duration_sec=150.0`, `grad_accum_steps=6`, `initial_lr=3e-5`, `max_lr=2.5e-4`, `final_lr=1e-6`, `warmup_steps=3000`, `anneal_steps=97000`, `warmup_strategy=linear`, `anneal_strategy=cos`, `grad_clip_norm=1.5`, `spec_augment_warmup_steps=2500`, `freq_mask_max=20`, `time_mask_max=80`, `time_mask_width_ratio=0.04`, `time_mask_num_range=[1,4]`, `noise_prob=0.15`, `num_workers=2`, `log_every_steps=100`, `abort_on_blank_collapse_step=2000`).
 - `indonesian_cooldown`: Gate 4 cooldown (`mode=cooldown`, `max_batch_duration_sec=150.0`, `grad_accum_steps=3`, `initial_lr=1e-5`, `max_lr=1e-5`, `final_lr=1e-7`, `warmup_steps=200`, `anneal_steps=9800`, `grad_clip_norm=5.0`, `freq_mask_num_choices=[1]`, `freq_mask_skip_prob=0.25`, `time_mask_max=40`, `time_mask_width_ratio=0.025`, `time_mask_num_range=[1,2]`, `noise_prob=0.0`, `num_workers=2`, `log_every_steps=100`).
 
-**`distill=` (`configs/distill/`)**
-
-- `default`: konfigurasi Stage 2 standar (`decoder_dim=1024`, `max_batch_duration_sec=448.0`).
-- `indonesian_colab_t4`: Stage 2 T4 preset (`resume_from=auto`, `max_batch_duration_sec=240.0`, `grad_accum_steps=2`, `epochs=3`, `num_workers=2`, `decoder_dim=512`, `encoder_dim=512`, `teacher_hidden_size=2048`, `encoder_max_lr=1e-5`, `grad_clip_norm=5.0`, `save_every_steps=250`, `text_mode=pnc`, `numbers_to_words=true`).
-
-**`data@<target>=` (`configs/data/`, target = `train` | `distill` | `robust`)**
+**`data@train=` (`configs/data/`)**
 
 - `default`: `{}` (tidak menimpa sumber data).
 - `lhotse_cuts`: `lhotse_cuts_path=data/lhotse_gs2/proxy_150h_cuts.jsonl.gz`, `max_batch_duration_sec=180.0`, `min_duration_sec=2.0`, `max_duration_sec=15.0`, `lhotse_num_buckets=10`, `lhotse_buffer_size=20000`.
 - `lhotse_shar`: `lhotse_shar_dir=data/lhotse_gs2/shar_150h`, `max_batch_duration_sec=180.0`, `min_duration_sec=0.5`, `max_duration_sec=25.0`, `lhotse_num_buckets=10`, `lhotse_buffer_size=20000`, `lhotse_shuffle_shards=true`.
 - `lhotse_shar_pnc`: `lhotse_shar_dir=data/shar_pnc/gs2,data/shar_pnc/cv,data/shar_pnc/yodas`, `text_mode=pnc`, `numbers_to_words=true`, `balance_alpha=0.8`, `max_batch_duration_sec=180.0`.
-- `webdataset`: `shard_urls=data/gs2_id/train_shards/shard-*.tar`, `max_batch_duration_sec=150.0`, `min_duration_sec=0.5`, `max_duration_sec=25.0`. _(hanya untuk `train` / `distill`)_
+- `webdataset`: `shard_urls=data/gs2_id/train_shards/shard-*.tar`, `max_batch_duration_sec=150.0`, `min_duration_sec=0.5`, `max_duration_sec=25.0`.
 - `manifest`: `manifest_path=data/gs2_id/train.jsonl`, `max_batch_duration_sec=150.0`, `min_duration_sec=0.5`, `max_duration_sec=25.0`.
 
 ### Flag Bawaan Hydra yang Sering Dipakai
 
-- `--config-name <name>`: pilih konfigurasi root (`stage1`, `stage2`, `stage3`, `lhotse_prep`).
+- `--config-name <name>`: pilih konfigurasi root (`stage1`, `stage1_causal`, `lhotse_prep`).
 - `-m` / `--multirun`: jalankan sweep parameter (mis. `model=indonesian_bpe512,indonesian_bpe1024,indonesian_bpe2048,indonesian_bpe2560`).
 - `--cfg job`: cetak hasil komposisi konfigurasi tanpa menjalankan training.
 - `hydra.output_subdir=null`: nonaktifkan penulisan folder `.hydra/`.
@@ -239,129 +223,9 @@ Sumber: [config.py](file:///home/framadhita/Documents/Projects/personal/conforme
 
 ---
 
-## 4. Hydra Schema: `distill` (`DistillTrainConfig` — Stage 2)
+## 4. Hydra Schema: `lhotse` (`LhotsePrepConfig`)
 
-Sumber: [config.py](file:///home/framadhita/Documents/Projects/personal/conformer-CTC-encoder/turboctc/config.py#L287-L385)
-
-Field sumber data (`manifest_path`, `val_manifest_path`, `shard_urls`, `val_shard_urls`, `lhotse_*`, `val_lhotse_*`, `tokenizer_path`), batching (`max_batch_duration_sec`, `grad_accum_steps`, `balance_alpha`, `min_duration_sec`, `max_duration_sec`, `filter_ctc_invalid`, `ctc_max_length_ratio`, `use_bucketed_sampler`, `num_workers`, `pin_memory`, `shuffle_buffer_size`, `bucket_pool_size`, `lhotse_*`), dan logging (`log_every_steps`, `eval_every_steps`, `save_every_steps`, `num_fixed_dev_samples`, `use_tensorboard`, `use_comet`, `comet_*`) identik artinya dengan `BaseTrainConfig` (catatan: default `eval_every_steps=250`, `save_every_steps=500`).
-
-Field khusus Stage 2:
-
-| Key                           | Tipe                  | Default                             | Deskripsi                                                           |
-| :---------------------------- | :-------------------- | :---------------------------------- | :------------------------------------------------------------------ |
-| `distill.stage1_ckpt`         | `Optional[str]`       | `None`                              | Path checkpoint Stage 1 untuk menginisialisasi encoder.             |
-| `distill.teacher_topk_path`   | `Optional[str]`       | `None`                              | Path database SQLite top-K teacher logits (`TeacherTopKStore`).     |
-| `distill.teacher_head_path`   | `Optional[str]`       | `None`                              | Path bobot frozen `lm_head` teacher (`.pt`).                        |
-| `distill.teacher_model_name`  | `str`                 | `"Qwen/Qwen3-1.7B"`                 | Nama model HuggingFace teacher (metadata).                          |
-| `distill.output_dir`          | `str`                 | `"checkpoints/stage2"`              | Direktori output checkpoint Stage 2.                                |
-| `distill.steps_per_epoch`     | `Optional[int]`       | `None`                              | Target optimizer step per epoch (wajib/disarankan untuk streaming). |
-| `distill.use_amp`             | `bool`                | `True`                              | Aktifkan mixed precision AMP.                                       |
-| `distill.amp_dtype`           | `str`                 | `"fp16"`                            | Presisi AMP (`"fp16"`, `"bf16"`, `"fp32"`, `"auto"`).               |
-| `distill.device`              | `Optional[str]`       | `None`                              | Device target.                                                      |
-| `distill.strategy`            | `str`                 | `"auto"`                            | Strategi Lightning Fabric (`"auto"`, `"ddp"`, dll.).                |
-| `distill.smoke_test`          | `bool`                | `False`                             | Gunakan dataset sintetis distilasi.                                 |
-| `distill.resume_from`         | `Optional[str]`       | `None`                              | `None`, `"auto"`, atau path checkpoint resume.                      |
-| `distill.text_mode`           | `str`                 | `"auto"`                            | `"auto"` (warisi dari `stage1_ckpt`, fallback `"lowercase"`), `"lowercase"`, atau `"pnc"`. |
-| `distill.numbers_to_words`    | `Optional[bool]`      | `None`                              | Ekspansi digit ke kata Indonesia (`None` -> warisi / `True` untuk `"pnc"`). |
-| `distill.decoder_layers`      | `int`                 | `4`                                 | Jumlah layer `AuxiliaryAEDDecoder`.                                 |
-| `distill.decoder_dim`         | `int`                 | `1024`                              | Dimensi tersembunyi AED decoder.                                    |
-| `distill.decoder_heads`       | `int`                 | `8`                                 | Jumlah attention heads AED decoder.                                 |
-| `distill.decoder_ff_mult`     | `int`                 | `4`                                 | Faktor ekspansi FFN AED decoder.                                    |
-| `distill.decoder_dropout`     | `float`               | `0.1`                               | Dropout AED decoder.                                                |
-| `distill.encoder_dim`         | `Optional[int]`       | `None`                              | Dimensi output encoder untuk proyeksi AED (auto jika `None`).       |
-| `distill.teacher_vocab_size`  | `int`                 | `151936`                            | Ukuran vocab teacher LLM.                                           |
-| `distill.teacher_hidden_size` | `Optional[int]`       | `None`                              | Dimensi input `lm_head` teacher (mis. `2048` untuk Qwen3-1.7B).     |
-| `distill.top_k_tokens`        | `int`                 | `10`                                | Jumlah top-K probabilitas teacher untuk KL loss.                    |
-| `distill.optimizer`           | `str`                 | `"muonp"`                           | Optimizer: `"muonp"` atau `"adamw"` (opsi `muon_*` sama dengan `train`). |
-| `distill.epochs`              | `int`                 | `5`                                 | Jumlah epoch distilasi.                                             |
-| `distill.encoder_max_lr`      | `float`               | `1e-6`                              | Max LR untuk parameter encoder.                                     |
-| `distill.decoder_max_lr`      | `float`               | `1e-3`                              | Max LR untuk parameter AED decoder.                                 |
-| `distill.min_lr`              | `float`               | `1e-8`                              | Minimum LR akhir linear decay.                                      |
-| `distill.ctc_loss_weight`     | `float`               | `0.3`                               | Bobot CTC loss (`0.3 * CTC + 0.7 * KL`).                            |
-| `distill.distill_loss_weight` | `float`               | `0.7`                               | Bobot Top-K KL distillation loss.                                   |
-| `distill.weight_decay`        | `float`               | `0.01`                              | Weight decay AdamW.                                                 |
-| `distill.grad_clip_norm`      | `float`               | `10.0`                              | Batas gradient norm clipping.                                       |
-| `distill.adamw_betas`         | `Tuple[float, float]` | `(0.9, 0.95)`                       | Koefisien beta AdamW.                                               |
-| `distill.adamw_eps`           | `float`               | `1e-8`                              | Epsilon AdamW.                                                      |
-
-> Stage 2 juga memuat `base` (`BaseTrainConfig`) untuk parameter augmentasi front-end (`noise_prob`, `noise_snr_range`, `spec_augment_*`).
-
----
-
-## 5. Hydra Schema: `robust` (`RobustTrainConfig` — Stage 3)
-
-Sumber: [config.py](file:///home/framadhita/Documents/Projects/personal/conformer-CTC-encoder/turboctc/config.py#L388-L425)
-
-| Key                               | Tipe                  | Default                     | Deskripsi                                                                     |
-| :-------------------------------- | :-------------------- | :-------------------------- | :---------------------------------------------------------------------------- |
-| `robust.stage2_ckpt`              | `Optional[str]`       | `None`                      | Path checkpoint Stage 2 ($\theta_0$).                                         |
-| `robust.manifest_path`            | `Optional[str]`       | `None`                      | Path manifest JSONL Stage 3.                                                  |
-| `robust.val_manifest_path`        | `Optional[str]`       | `None`                      | Path manifest JSONL validasi Stage 3.                                         |
-| `robust.val_shard_urls`           | `Optional[str]`       | `None`                      | URL/glob tar shard validasi Stage 3.                                          |
-| `robust.lhotse_cuts_path`         | `Optional[str]`       | `None`                      | Path/glob Lhotse CutSet Stage 3.                                              |
-| `robust.lhotse_recordings_path`   | `Optional[str]`       | `None`                      | Path Lhotse RecordingSet Stage 3.                                             |
-| `robust.lhotse_supervisions_path` | `Optional[str]`       | `None`                      | Path Lhotse SupervisionSet Stage 3.                                           |
-| `robust.lhotse_shar_dir`          | `Optional[str]`       | `None`                      | Direktori Lhotse Shar Stage 3.                                                |
-| `robust.val_lhotse_cuts_path`     | `Optional[str]`       | `None`                      | Path CutSet validasi Stage 3.                                                 |
-| `robust.val_lhotse_shar_dir`      | `Optional[str]`       | `None`                      | Direktori Lhotse Shar validasi Stage 3.                                       |
-| `robust.tokenizer_path`           | `Optional[str]`       | `None`                      | Path SentencePiece `.model` (opsional jika manifest sudah punya `token_ids`). |
-| `robust.noise_bank_path`          | `Optional[str]`       | `None`                      | Path bank noise (`.pt`, `.jsonl`, atau folder audio).                         |
-| `robust.rir_bank_path`            | `Optional[str]`       | `None`                      | Path bank RIR (`.pt`, `.jsonl`, atau folder audio).                           |
-| `robust.output_dir`               | `str`                 | `"checkpoints/stage3"`      | Direktori output `stage3_robust_raw.pt`, `stage3_robust_interp.pt`, `best_wer.pt`, `last.pt`. |
-| `robust.total_steps`              | `Optional[int]`       | `None`                      | Batas step per epoch (opsional).                                              |
-| `robust.use_amp`                  | `bool`                | `True`                      | Aktifkan AMP.                                                                 |
-| `robust.amp_dtype`                | `str`                 | `"auto"`                    | Presisi AMP (`"auto"`, `"fp16"`, `"bf16"`, `"fp32"`).                         |
-| `robust.device`                   | `Optional[str]`       | `None`                      | Device target.                                                                |
-| `robust.strategy`                 | `str`                 | `"auto"`                    | Strategi Lightning Fabric (`"auto"`, `"ddp"`, dll.).                          |
-| `robust.smoke_test`               | `bool`                | `False`                     | Gunakan `SyntheticSmokeDataset`.                                              |
-| `robust.resume_from`              | `Optional[str]`       | `None`                      | `None`, `"auto"` (`output_dir/last.pt`), atau path checkpoint eksplisit.      |
-| `robust.epochs`                   | `int`                 | `1`                         | Jumlah epoch robust fine-tuning.                                              |
-| `robust.initial_lr`               | `float`               | `1e-5`                      | Learning rate awal/plateau.                                                   |
-| `robust.final_lr`                 | `float`               | `1e-7`                      | Learning rate akhir.                                                          |
-| `robust.plateau_fraction`         | `float`               | `0.1`                       | Fraksi step awal pada LR plateau sebelum linear decay.                        |
-| `robust.balance_alpha`            | `float`               | `0.9`                       | Eksponen temperature balancing corpus.                                        |
-| `robust.max_batch_duration_sec`   | `float`               | `448.0`                     | Anggaran durasi maks per batch (detik).                                       |
-| `robust.min_duration_sec`         | `float`               | `0.5`                       | Durasi audio minimum untuk filter Lhotse.                                     |
-| `robust.max_duration_sec`         | `float`               | `25.0`                      | Durasi audio maksimum untuk filter Lhotse.                                    |
-| `robust.filter_ctc_invalid`       | `bool`                | `True`                      | Filter panjang CTC pada Lhotse.                                               |
-| `robust.ctc_max_length_ratio`     | `float`               | `0.75`                      | Rasio panjang CTC maks.                                                       |
-| `robust.num_workers`              | `int`                 | `0`                         | Jumlah worker DataLoader.                                                     |
-| `robust.pin_memory`               | `bool`                | `True`                      | Gunakan pinned memory pada GPU.                                               |
-| `robust.lhotse_num_buckets`       | `int`                 | `10`                        | Jumlah bucket Lhotse `DynamicBucketingSampler`.                               |
-| `robust.lhotse_buffer_size`       | `int`                 | `20000`                     | Buffer `DynamicBucketingSampler`.                                             |
-| `robust.lhotse_shuffle_shards`    | `bool`                | `True`                      | Acak shard Lhotse.                                                            |
-| `robust.text_mode`                | `str`                 | `"auto"`                    | `"auto"` (warisi dari `stage2_ckpt`, fallback `"lowercase"`), `"lowercase"`, atau `"pnc"`. |
-| `robust.numbers_to_words`         | `Optional[bool]`      | `None`                      | Ekspansi digit ke kata Indonesia (`None` -> warisi / `True` untuk `"pnc"`). |
-| `robust.distorted_loss_weight`    | `float`               | `0.5`                       | Bobot $w$ untuk loss terdistorsi `(1-w)*clean + w*dist`.                      |
-| `robust.interpolation_gamma`      | `float`               | `0.4`                       | Bobot $\gamma$ interpolasi parameter `(1-γ)*θ_0 + γ*θ_r`.                     |
-| `robust.speed_factors`            | `Tuple[float, ...]`   | `(0.8, 0.9, 1.0, 1.1, 1.2)` | Pilihan faktor speed perturbation.                                            |
-| `robust.noise_prob`               | `float`               | `0.25`                      | Probabilitas penambahan background noise.                                     |
-| `robust.noise_snr_range`          | `Tuple[float, float]` | `(-5.0, 20.0)`              | Rentang SNR noise (dB).                                                       |
-| `robust.reverb_prob`              | `float`               | `0.50`                      | Probabilitas konvolusi RIR reverberation.                                     |
-| `robust.bandwidth_prob`           | `float`               | `0.30`                      | Probabilitas distorsi band-limiting.                                          |
-| `robust.codec_prob`               | `float`               | `0.15`                      | Probabilitas distorsi codec/kuantisasi.                                       |
-| `robust.optimizer`                | `str`                 | `"muonp"`                   | Optimizer: `"muonp"` atau `"adamw"` (opsi `muon_*` sama dengan `train`).      |
-| `robust.weight_decay`             | `float`               | `0.01`                      | Weight decay.                                                                 |
-| `robust.grad_clip_norm`           | `float`               | `10.0`                      | Batas gradient clipping.                                                      |
-| `robust.adamw_betas`              | `Tuple[float, float]` | `(0.9, 0.95)`               | Koefisien beta AdamW.                                                         |
-| `robust.adamw_eps`                | `float`               | `1e-8`                      | Epsilon AdamW.                                                                |
-| `robust.log_every_steps`          | `int`                 | `50`                        | Interval logging metrik training.                                             |
-| `robust.eval_every_steps`         | `int`                 | `250`                       | Interval evaluasi validasi (CER/WER/loss).                                    |
-| `robust.save_every_steps`         | `int`                 | `500`                       | Interval penyimpanan resume checkpoint (`last.pt`).                           |
-| `robust.num_fixed_dev_samples`    | `int`                 | `3`                         | Jumlah contoh dev tetap yang dicetak saat evaluasi.                           |
-| `robust.use_tensorboard`          | `bool`                | `False`                     | Aktifkan TensorBoard logging.                                                 |
-| `robust.use_comet`                | `bool`                | `False`                     | Aktifkan Comet ML logging.                                                    |
-| `robust.comet_project`            | `str`                 | `"turboctc-id"`             | Nama project Comet ML.                                                        |
-| `robust.comet_workspace`          | `Optional[str]`       | `None`                      | Nama workspace Comet ML.                                                      |
-| `robust.comet_experiment_key`     | `Optional[str]`       | `None`                      | Experiment key Comet ML untuk melanjutkan eksperimen.                         |
-
-> Stage 3 juga memuat `base` (`BaseTrainConfig`) untuk pengaturan front-end akustik dan SpecAugment.
-
----
-
-## 6. Hydra Schema: `lhotse` (`LhotsePrepConfig`)
-
-Sumber: [hydra_config.py](file:///home/framadhita/Documents/Projects/personal/conformer-CTC-encoder/turboctc/hydra_config.py#L22-L54)
+Sumber: [hydra_config.py](file:///home/framadhita/Documents/Projects/personal/conformer-CTC-encoder/turboctc/hydra_config.py)
 
 | Key                              | Tipe              | Default                                      | Deskripsi                                                                 |
 | :------------------------------- | :---------------- | :------------------------------------------- | :------------------------------------------------------------------------ |
@@ -425,12 +289,12 @@ Sumber: [hydra_config.py](file:///home/framadhita/Documents/Projects/personal/co
 
 ---
 
-## 7. CLI Arguments per Modul
+## 5. CLI Arguments per Modul
 
-### 7.1 `turboctc.training.stage1_base`
+### 5.1 `turboctc.training.stage1_base`
 
 Menjalankan training Stage 1: `python -m turboctc.training.stage1_base [FLAGS atau HYDRA_OVERRIDES]`.  
-Sumber: [stage1_base.py](file:///home/framadhita/Documents/Projects/personal/conformer-CTC-encoder/turboctc/training/stage1_base.py#L758-L828)
+Sumber: [stage1_base.py](file:///home/framadhita/Documents/Projects/personal/conformer-CTC-encoder/turboctc/training/stage1_base.py)
 
 | Flag                             | Tipe / Choices                                                                                         | Default     | Deskripsi                                                                     |
 | :------------------------------- | :----------------------------------------------------------------------------------------------------- | :---------- | :---------------------------------------------------------------------------- |
@@ -474,67 +338,10 @@ Sumber: [stage1_base.py](file:///home/framadhita/Documents/Projects/personal/con
 
 ---
 
-### 7.2 `turboctc.distillation.stage2_distill`
-
-Menjalankan distilasi Stage 2: `python -m turboctc.distillation.stage2_distill [FLAGS atau HYDRA_OVERRIDES]`.  
-Sumber: [stage2_distill.py](file:///home/framadhita/Documents/Projects/personal/conformer-CTC-encoder/turboctc/distillation/stage2_distill.py#L901-L964)
-
-| Flag                     | Tipe / Choices                         | Default     | Deskripsi                                       |
-| :----------------------- | :------------------------------------- | :---------- | :---------------------------------------------- |
-| `--preset`               | `"default"`, `"indonesian_colab_t4"`   | `"default"` | Preset arsitektur & konfigurasi Stage 2.        |
-| `--stage1_ckpt`          | `str`                                  | `None`      | Path checkpoint Stage 1 encoder.                |
-| `--manifest`             | `str`                                  | `None`      | Path manifest JSONL training.                   |
-| `--val_manifest`         | `str`                                  | `None`      | Path manifest JSONL validasi.                   |
-| `--shard_urls`           | `str`                                  | `None`      | Glob/URL WebDataset `.tar` shard training.      |
-| `--val_shard_urls`       | `str`                                  | `None`      | Glob/URL WebDataset `.tar` shard validasi.      |
-| `--lhotse_cuts`          | `str`                                  | `None`      | Path/glob manifest Lhotse `CutSet` training.    |
-| `--lhotse_recordings`    | `str`                                  | `None`      | Path manifest Lhotse `RecordingSet` training.   |
-| `--lhotse_supervisions`  | `str`                                  | `None`      | Path manifest Lhotse `SupervisionSet` training. |
-| `--lhotse_shar_dir`      | `str`                                  | `None`      | Direktori Lhotse Shar training.                 |
-| `--val_lhotse_cuts`      | `str`                                  | `None`      | Path/glob manifest Lhotse `CutSet` validasi.    |
-| `--val_lhotse_shar_dir`  | `str`                                  | `None`      | Direktori Lhotse Shar validasi.                 |
-| `--tokenizer`            | `str`                                  | `None`      | Path SentencePiece `.model`.                    |
-| `--teacher_topk_db`      | `str`                                  | `None`      | Path SQLite `TeacherTopKStore`.                 |
-| `--teacher_head`         | `str`                                  | `None`      | Path frozen `lm_head` teacher (`.pt`).          |
-| `--output_dir`           | `str`                                  | `None`      | Direktori output checkpoint Stage 2.            |
-| `--resume`               | `str`                                  | `None`      | `"auto"` atau path checkpoint resume.           |
-| `--epochs`               | `int`                                  | `None`      | Jumlah epoch distilasi.                         |
-| `--steps_per_epoch`      | `int`                                  | `None`      | Jumlah optimizer step per epoch.                |
-| `--max_batch_duration`   | `float`                                | `None`      | Override `distill_cfg.max_batch_duration_sec`.  |
-| `--grad_accum`           | `int`                                  | `None`      | Override `distill_cfg.grad_accum_steps`.        |
-| `--encoder_max_lr`       | `float`                                | `None`      | Max LR encoder.                                 |
-| `--decoder_max_lr`       | `float`                                | `None`      | Max LR AED decoder.                             |
-| `--decoder_dim`          | `int`                                  | `None`      | Dimensi tersembunyi AED decoder.                |
-| `--teacher_vocab_size`   | `int`                                  | `None`      | Ukuran vocab teacher LLM.                       |
-| `--teacher_hidden_size`  | `int`                                  | `None`      | Dimensi hidden teacher LLM.                     |
-| `--amp_dtype`            | `"auto"`, `"bf16"`, `"fp16"`, `"fp32"` | `None`      | Presisi AMP.                                    |
-| `--strategy`             | `str`                                  | `None`      | Strategi Lightning Fabric (`"auto"`, `"ddp"`).  |
-| `--num_workers`          | `int`                                  | `None`      | Jumlah worker DataLoader.                       |
-| `--log_every_steps`      | `int`                                  | `None`      | Interval logging.                               |
-| `--eval_every_steps`     | `int`                                  | `None`      | Interval evaluasi validasi.                     |
-| `--save_every_steps`     | `int`                                  | `None`      | Interval penyimpanan resume checkpoint.         |
-| `--tensorboard`          | flag (`store_true`)                    | `False`     | Aktifkan TensorBoard logging.                   |
-| `--comet`                | flag (`store_true`)                    | `False`     | Aktifkan Comet ML logging.                      |
-| `--comet_project`        | `str`                                  | `None`      | Project Comet ML.                               |
-| `--comet_workspace`      | `str`                                  | `None`      | Workspace Comet ML.                             |
-| `--comet_experiment_key` | `str`                                  | `None`      | Experiment key Comet ML.                        |
-| `--smoke_test`           | flag (`store_true`)                    | `False`     | Jalankan smoke test sintetis Stage 2.           |
-
----
-
-### 7.3 `turboctc.finetuning.stage3_robust`
-
-Menjalankan robust fine-tuning Stage 3 via Hydra: `python -m turboctc.finetuning.stage3_robust [HYDRA_OVERRIDES]`.  
-Sumber: [stage3_robust.py](file:///home/framadhita/Documents/Projects/personal/conformer-CTC-encoder/turboctc/finetuning/stage3_robust.py#L234-L248)
-
-Menggunakan seluruh key pada grup `model.*`, `robust.*`, `base.*`, dan `data@robust=*` (lihat Bagian 2, 3, dan 5).
-
----
-
-### 7.4 `turboctc.prepare.lhotse`
+### 5.2 `turboctc.prepare.lhotse`
 
 Menjalankan pipeline Lhotse + SentencePiece: `python -m turboctc.prepare.lhotse <SUBCOMMAND> [FLAGS]` atau mode Hydra (`lhotse.action=...`).  
-Sumber: [lhotse.py](file:///home/framadhita/Documents/Projects/personal/conformer-CTC-encoder/turboctc/prepare/lhotse.py#L467-L620)
+Sumber: [cli.py](file:///home/framadhita/Documents/Projects/personal/conformer-CTC-encoder/turboctc/prepare/lhotse/cli.py)
 
 #### Subcommand `prepare-gs2`
 
@@ -622,10 +429,10 @@ Membaca Lhotse Shar dasar (`--shar_dir`, lokal atau `hf://`) lalu mencampurkanny
 
 ---
 
-### 7.5 `turboctc.prepare.gigaspeech2`
+### 5.3 `turboctc.prepare.gigaspeech2`
 
 Pipeline Gate 1 CPU-only: `python -m turboctc.prepare.gigaspeech2 [FLAGS]`.  
-Sumber: [gigaspeech2.py](file:///home/framadhita/Documents/Projects/personal/conformer-CTC-encoder/turboctc/prepare/gigaspeech2.py#L783-L804)
+Sumber: [gigaspeech2.py](file:///home/framadhita/Documents/Projects/personal/conformer-CTC-encoder/turboctc/prepare/gigaspeech2.py)
 
 | Flag                       | Tipe / Choices      | Default   | Wajib               | Deskripsi                                                          |
 | :------------------------- | :------------------ | :-------- | :------------------ | :----------------------------------------------------------------- |
@@ -650,131 +457,7 @@ Sumber: [gigaspeech2.py](file:///home/framadhita/Documents/Projects/personal/con
 
 ---
 
-### 7.6 `turboctc.prepare.stage2_dataset`
-
-Kurasi & pencampuran dataset Stage 2 (GigaSpeech 2 + Mozilla Common Voice): `python -m turboctc.prepare.stage2_dataset [FLAGS]`.  
-Sumber: [stage2_dataset.py](file:///home/framadhita/Documents/Projects/personal/conformer-CTC-encoder/turboctc/prepare/stage2_dataset.py#L72-L107)
-
-| Flag                        | Tipe / Choices            | Default                       | Wajib                  | Deskripsi                                                 |
-| :-------------------------- | :------------------------ | :---------------------------- | :--------------------- | :-------------------------------------------------------- |
-| `--output_dir`              | `str`                     | —                             | Ya                     | Direktori output `stage2_train.jsonl` & `stage2_shards/`. |
-| `--tokenizer`               | `str`                     | —                             | Ya                     | Path model SentencePiece `.model`.                        |
-| `--gs2_shard_urls`          | `str`                     | `None`                        | Tidak                  | Glob/URL `.tar` shard GigaSpeech 2.                       |
-| `--gs2_manifest`            | `str`                     | `None`                        | Tidak                  | Path manifest JSONL GigaSpeech 2.                         |
-| `--gs2_max_hours`           | `float`                   | `75.0`                        | Tidak                  | Batas jam dari sumber GigaSpeech 2.                       |
-| `--gs2_max_samples`         | `int`                     | `None`                        | Tidak                  | Batas sampel baca dari GigaSpeech 2.                      |
-| `--cv_source`               | `"none"`, `"hf"`, `"tsv"` | `"hf"`                        | Tidak                  | Sumber Mozilla Common Voice Indonesia.                    |
-| `--cv_dir`                  | `str`                     | `None`                        | Jika `--cv_source tsv` | Direktori lokal Common Voice (`tsv` + `clips/`).          |
-| `--cv_tsv`                  | `str`                     | `"validated.tsv"`             | Tidak                  | Nama/path TSV Common Voice.                               |
-| `--cv_hf_repo`              | `str`                     | `"fsicoli/common_voice_17_0"` | Tidak                  | Repo HF Common Voice.                                     |
-| `--cv_hf_config`            | `str`                     | `"id"`                        | Tidak                  | Config bahasa HF Common Voice.                            |
-| `--cv_split`                | `str`                     | `"validated"`                 | Tidak                  | Split HF Common Voice.                                    |
-| `--cv_min_up_votes`         | `int`                     | `1`                           | Tidak                  | Minimum `up_votes` klip Common Voice.                     |
-| `--cv_max_down_votes`       | `int`                     | `0`                           | Tidak                  | Maksimum `down_votes` klip Common Voice.                  |
-| `--cv_max_hours`            | `float`                   | `75.0`                        | Tidak                  | Batas jam dari Common Voice.                              |
-| `--cv_max_samples`          | `int`                     | `None`                        | Tidak                  | Batas sampel baca dari Common Voice.                      |
-| `--min_duration`            | `float`                   | `2.0`                         | Tidak                  | Durasi minimum audio (detik).                             |
-| `--max_duration`            | `float`                   | `20.0`                        | Tidak                  | Durasi maksimum audio (detik).                            |
-| `--min_words`               | `int`                     | `5`                           | Tidak                  | Jumlah kata minimum pada transkrip ternormalisasi.        |
-| `--max_consecutive_repeats` | `int`                     | `3`                           | Tidak                  | Batas kata berulang berturut-turut.                       |
-| `--max_word_dominance`      | `float`                   | `0.6`                         | Tidak                  | Proporsi maksimum satu kata dalam kalimat (`len >= 6`).   |
-| `--no_tar_shards`           | flag (`store_true`)       | `False`                       | Tidak                  | Jangan tulis `.tar` shard (hanya JSONL).                  |
-| `--shard_size_mb`           | `int`                     | `512`                         | Tidak                  | Ukuran rotasi shard `.tar` (MB).                          |
-| `--log_every`               | `int`                     | `500`                         | Tidak                  | Interval log progres (sampel).                            |
-| `--hf_repo`                 | `str`                     | `None`                        | Tidak                  | Repo HF untuk upload shard otomatis.                      |
-| `--no_delete_after_upload`  | flag (`store_true`)       | `False`                       | Tidak                  | Jangan hapus shard lokal setelah upload HF.               |
-| `--max_pending_uploads`     | `int`                     | `2`                           | Tidak                  | Antrian maks upload HF.                                   |
-
----
-
-### 7.7 `turboctc.prepare.distill_teacher`
-
-Ekstraksi offline top-K logits & frozen `lm_head` teacher LLM: `python -m turboctc.prepare.distill_teacher [FLAGS]`.  
-Sumber: [distill_teacher.py](file:///home/framadhita/Documents/Projects/personal/conformer-CTC-encoder/turboctc/prepare/distill_teacher.py#L311-L331)
-
-| Flag                     | Tipe / Choices                         | Default                             | Wajib        | Deskripsi                                                                    |
-| :----------------------- | :------------------------------------- | :---------------------------------- | :----------- | :--------------------------------------------------------------------------- |
-| `--manifest`             | `str`                                  | `None`                              | Salah satu\* | Path manifest JSONL sumber teks.                                             |
-| `--shard_urls`           | `str`                                  | `None`                              | Salah satu\* | Glob/URL WebDataset `.tar` shard sumber teks.                                |
-| `--lhotse_cuts`          | `str`                                  | `None`                              | Salah satu\* | Path/glob manifest Lhotse `CutSet`.                                          |
-| `--lhotse_shar_dir`      | `str`                                  | `None`                              | Salah satu\* | Direktori Lhotse Shar (tanpa decode audio).                                  |
-| `--model_name`           | `str`                                  | `"Qwen/Qwen3-1.7B"`                 | Tidak        | Model ID/path Causal LM teacher HuggingFace.                                 |
-| `--output_db`            | `str`                                  | —                                   | Ya           | Path output database SQLite (`TeacherTopKStore`).                            |
-| `--head_output`          | `str`                                  | `None`                              | Tidak        | Path output `teacher_head.pt` (default: `<dir(output_db)>/teacher_head.pt`). |
-| `--top_k`                | `int`                                  | `10`                                | Tidak        | Jumlah top-K token & probabilitas per posisi.                                |
-| `--batch_size`           | `int`                                  | `16`                                | Tidak        | Batch size forward pass teacher.                                             |
-| `--max_length`           | `int`                                  | `256`                               | Tidak        | Panjang maksimum token per transkrip.                                        |
-| `--dtype`                | `"auto"`, `"fp16"`, `"bf16"`, `"fp32"` | `"auto"`                            | Tidak        | Presisi load model teacher.                                                  |
-| `--load_in_4bit`         | flag (`store_true`)                    | `False`                             | Tidak        | Kuantisasi teacher 4-bit (BitsAndBytes).                                     |
-| `--load_in_8bit`         | flag (`store_true`)                    | `False`                             | Tidak        | Kuantisasi teacher 8-bit (BitsAndBytes).                                     |
-| `--max_samples`          | `int`                                  | `None`                              | Tidak        | Batas jumlah utterance yang diproses.                                        |
-| `--normalize_indonesian` | flag (`store_true`)                    | `False`                             | Tidak        | Normalisasi teks Indonesia sebelum tokenisasi teacher.                       |
-| `--no_skip_existing`     | flag (`store_true`)                    | `False`                             | Tidak        | Timpa/hitung ulang ID yang sudah ada di SQLite.                              |
-
-_\*Salah satu dari `--manifest`, `--shard_urls`, `--lhotse_cuts`, atau `--lhotse_shar_dir` wajib diisi._
-
----
-
-### 7.8 `turboctc.prepare.stage3_dataset`
-
-Persiapan bank noise/RIR (MUSAN + SLR28), subset speech Stage 3, dan dev set terdistorsi deterministik: `python -m turboctc.prepare.stage3_dataset [FLAGS]`.  
-Sumber: [stage3_dataset.py](file:///home/framadhita/Documents/Projects/personal/conformer-CTC-encoder/turboctc/prepare/stage3_dataset.py#L590-L653)
-
-| Flag                           | Tipe / Choices                                 | Default                       | Wajib                  | Deskripsi                                                        |
-| :----------------------------- | :--------------------------------------------- | :---------------------------- | :--------------------- | :--------------------------------------------------------------- |
-| `--output_dir`                 | `str`                                          | —                             | Ya                     | Direktori output bank noise/RIR & dataset Stage 3.               |
-| `--musan_dir`                  | `str`                                          | `None`                        | Tidak                  | Direktori lokal MUSAN.                                           |
-| `--musan_subsets`              | `"noise"`, `"music"`, `"speech"` (`nargs="+"`) | `["noise"]`                   | Tidak                  | Subset MUSAN yang di-scan.                                       |
-| `--download_musan`             | flag (`store_true`)                            | `False`                       | Tidak                  | Unduh & ekstrak MUSAN dari OpenSLR 17.                           |
-| `--rir_dir`                    | `str`                                          | `None`                        | Tidak                  | Direktori lokal OpenSLR 28 (`RIRS_NOISES`) atau RIR kustom.      |
-| `--download_rir`               | flag (`store_true`)                            | `False`                       | Tidak                  | Unduh & ekstrak SLR28 `rirs_noises.zip`.                         |
-| `--no_slr28_pointsource_noise` | flag (`store_true`)                            | `False`                       | Tidak                  | Kecualikan noise pointsource/isotropic dari SLR28.               |
-| `--extra_noise_dirs`           | `str*`                                         | `[]`                          | Tidak                  | Direktori audio noise tambahan.                                  |
-| `--extra_rir_dirs`             | `str*`                                         | `[]`                          | Tidak                  | Direktori audio RIR tambahan.                                    |
-| `--download_dir`               | `str`                                          | `None`                        | Tidak                  | Direktori unduhan arsip (default: `<output_dir>/raw_downloads`). |
-| `--keep_archives`              | flag (`store_true`)                            | `False`                       | Tidak                  | Simpan file arsip setelah ekstraksi.                             |
-| `--min_noise_sec`              | `float`                                        | `0.5`                         | Tidak                  | Durasi minimum potongan klip noise (detik).                      |
-| `--max_noise_clip_sec`         | `float`                                        | `30.0`                        | Tidak                  | Durasi maksimum tiap potongan klip noise (detik).                |
-| `--max_chunks_per_noise_file`  | `int`                                          | `4`                           | Tidak                  | Maks potongan per file noise sumber.                             |
-| `--max_noise_clips`            | `int`                                          | `None`                        | Tidak                  | Batas jumlah klip noise yang disimpan.                           |
-| `--max_noise_hours`            | `float`                                        | `None`                        | Tidak                  | Batas total jam bank noise.                                      |
-| `--max_rir_sec`                | `float`                                        | `2.0`                         | Tidak                  | Durasi maks RIR setelah trimming tail.                           |
-| `--max_rir_clips`              | `int`                                          | `5000`                        | Tidak                  | Batas jumlah klip RIR (`0` = tanpa batas).                       |
-| `--no_audio_files`             | flag (`store_true`)                            | `False`                       | Tidak                  | Jangan tulis file `.flac` individual untuk klip bank.            |
-| `--no_pt_banks`                | flag (`store_true`)                            | `False`                       | Tidak                  | Jangan tulis `noise_bank.pt` / `rir_bank.pt`.                    |
-| `--tokenizer`                  | `str`                                          | `None`                        | Jika prep speech/dev   | Path SentencePiece `.model`.                                     |
-| `--gs2_shard_urls`             | `str`                                          | `None`                        | Tidak                  | Glob/URL `.tar` shard GigaSpeech 2 untuk subset Stage 3.         |
-| `--gs2_manifest`               | `str`                                          | `None`                        | Tidak                  | Manifest JSONL GigaSpeech 2 untuk subset Stage 3.                |
-| `--gs2_max_hours`              | `float`                                        | `None`                        | Tidak                  | Batas jam GigaSpeech 2 Stage 3.                                  |
-| `--gs2_max_samples`            | `int`                                          | `None`                        | Tidak                  | Batas baca sampel GigaSpeech 2.                                  |
-| `--sample_prob`                | `float`                                        | `1.0`                         | Tidak                  | Probabilitas subsampling acak per klip untuk subset Stage 3.     |
-| `--cv_source`                  | `"none"`, `"hf"`, `"tsv"`                      | `"none"`                      | Tidak                  | Sumber Common Voice untuk subset Stage 3.                        |
-| `--cv_dir`                     | `str`                                          | `None`                        | Jika `--cv_source tsv` | Direktori lokal Common Voice.                                    |
-| `--cv_tsv`                     | `str`                                          | `"validated.tsv"`             | Tidak                  | Nama TSV Common Voice.                                           |
-| `--cv_hf_repo`                 | `str`                                          | `"fsicoli/common_voice_17_0"` | Tidak                  | Repo HF Common Voice.                                            |
-| `--cv_hf_config`               | `str`                                          | `"id"`                        | Tidak                  | Config HF Common Voice.                                          |
-| `--cv_split`                   | `str`                                          | `"validated"`                 | Tidak                  | Split HF Common Voice.                                           |
-| `--cv_max_hours`               | `float`                                        | `None`                        | Tidak                  | Batas jam Common Voice Stage 3.                                  |
-| `--min_duration`               | `float`                                        | `0.5`                         | Tidak                  | Durasi minimum audio speech/dev.                                 |
-| `--max_duration`               | `float`                                        | `25.0`                        | Tidak                  | Durasi maksimum audio speech/dev.                                |
-| `--min_words`                  | `int`                                          | `1`                           | Tidak                  | Jumlah kata minimum pada transkrip.                              |
-| `--dev_shard_urls`             | `str`                                          | `None`                        | Tidak                  | Glob/URL `.tar` dev set untuk membuat `stage3_dev_distorted`.    |
-| `--dev_manifest`               | `str`                                          | `None`                        | Tidak                  | Manifest JSONL dev set untuk membuat `stage3_dev_distorted`.     |
-| `--dev_max_hours`              | `float`                                        | `None`                        | Tidak                  | Batas jam dev set terdistorsi.                                   |
-| `--noise_bank`                 | `str`                                          | `None`                        | Tidak                  | Path bank noise eksternal untuk distorsi dev set.                |
-| `--rir_bank`                   | `str`                                          | `None`                        | Tidak                  | Path bank RIR eksternal untuk distorsi dev set.                  |
-| `--eval_seed`                  | `int`                                          | `42`                          | Tidak                  | Seed deterministik untuk distorsi dev set.                       |
-| `--no_tar_shards`              | flag (`store_true`)                            | `False`                       | Tidak                  | Jangan tulis shard `.tar` (hanya JSONL).                         |
-| `--shard_size_mb`              | `int`                                          | `512`                         | Tidak                  | Ukuran rotasi shard `.tar` (MB).                                 |
-| `--log_every`                  | `int`                                          | `500`                         | Tidak                  | Interval log progres.                                            |
-| `--seed`                       | `int`                                          | `42`                          | Tidak                  | Seed umum subsampling & bank noise/RIR.                          |
-| `--hf_repo`                    | `str`                                          | `None`                        | Tidak                  | Repo HF untuk upload otomatis.                                   |
-| `--no_delete_after_upload`     | flag (`store_true`)                            | `False`                       | Tidak                  | Jangan hapus shard lokal setelah upload HF.                      |
-| `--max_pending_uploads`        | `int`                                          | `2`                           | Tidak                  | Antrian maks upload HF.                                          |
-
----
-
-### 7.9 `convert.py`
+### 5.4 `convert.py`
 
 Konversi checkpoint PyTorch (`.pt`) ke `.safetensors`: `python convert.py [FLAGS]`.  
 Sumber: [convert.py](file:///home/framadhita/Documents/Projects/personal/conformer-CTC-encoder/convert.py#L18-L42)
