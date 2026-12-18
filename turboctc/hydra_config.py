@@ -48,10 +48,10 @@ class LhotsePrepConfig:
     max_lines: int = 2_000_000
     num_threads: Optional[int] = None
 
-    # Text normalization, HF Shar export (gs2 / cv / yodas), & Horizon-Labs P&C restoration
+    # Text normalization, HF Shar export (gs2 / cv / yodas / hf), & Horizon-Labs P&C restoration
     text_mode: str = "lowercase"  # "lowercase" or "pnc"
     numbers_to_words: bool = True
-    source: str = "gs2"  # "gs2", "cv", "yodas"
+    source: str = "gs2"  # "gs2", "cv", "yodas", "hf"
     split: Optional[str] = None
     hf_slice: Optional[str] = None
     max_samples: Optional[int] = None
@@ -64,6 +64,13 @@ class LhotsePrepConfig:
     cv_hf_config: str = "id"
     cv_min_up_votes: int = 1
     cv_max_down_votes: int = 0
+    hf_dataset: Optional[str] = None
+    hf_config: Optional[str] = None
+    hf_text_column: Optional[str] = None
+    hf_audio_column: Optional[str] = None
+    hf_dataset_name: Optional[str] = None
+    hf_trust_remote_code: bool = False
+    hf_streaming: bool = True
     pnc_model: str = "Horizon-Labs/multilingual-punctuation-truecase-small"
     pnc_mode: str = "none"  # "none", "always", or "if_missing"
     pnc_cache_db: Optional[str] = None

@@ -28,7 +28,7 @@ from turboctc.prepare.gigaspeech2 import (
 )
 from turboctc.prepare.io import HFShardUploader, TsvLookup, build_sqlite_tsv_index
 from turboctc.prepare.pnc import BatchedPunctuationTruecaser, PncCacheStore, has_pnc_formatting
-from turboctc.prepare.sources import is_yodas_text_clean, iter_yodas_hf
+from turboctc.prepare.sources import is_yodas_text_clean, iter_hf_asr_dataset, iter_yodas_hf
 from turboctc.preprocessing import IndonesianBPETokenizer
 
 
@@ -416,6 +416,99 @@ class TestPrepareDatasets(unittest.TestCase):
             self.assertEqual([r["id"] for r in all_y], ["yodas_yt_1", "yodas_yt_2"])
             pnc_only = list(iter_yodas_hf(config_names="id000", require_pnc=True))
             self.assertEqual([r["id"] for r in pnc_only], ["yodas_yt_2"])
+
+    def test_iter_hf_asr_dataset_generic_columns_and_flags(self):
+        class _FakeHFDS(list):
+            def __init__(self, rows, cols):
+                super().__init__(rows)
+                self.column_names = cols
+                self.cast_calls = []
+
+            def cast_column(self, col, feat):
+                self.cast_calls.append(col)
+                return self
+
+        rows_fleurs = _FakeHFDS(
+            [
+                {
+                    "id": 10,
+                    "audio": {"array": np.ones(16000, dtype=np.float32) * 0.1, "sampling_rate": 16000},
+                    "raw_transcription": "Podcast Startup Indonesia 2026!",
+                    "transcription": "podcast startup indonesia 2026",
+                },
+                {
+                    "id": 11,
+                    "audio": {"array": np.ones(16000, dtype=np.float32) * 0.1, "sampling_rate": 16000},
+                    "raw_transcription": "",
+                    "transcription": "   ",
+                },
+            ],
+            cols=["id", "audio", "raw_transcription", "transcription"],
+        )
+        rows_custom = _FakeHFDS(
+            [
+                {
+                    "segment_id": "seg_a",
+                    "speech": {"array": np.ones(8000, dtype=np.float32) * 0.1, "sampling_rate": 16000},
+                    "transcript": "Halo Jakarta",
+                },
+                {
+                    "segment_id": "seg_b",
+                    "speech": {"array": np.ones(8000, dtype=np.float32) * 0.1, "sampling_rate": 16000},
+                    "transcript": "Apa kabar?",
+                },
+            ],
+            cols=["segment_id", "speech", "transcript"],
+        )
+
+        load_calls = []
+
+        def _fake_load_dataset(*args, **kwargs):
+            load_calls.append((args, kwargs))
+            return rows_fleurs if args[0] == "google/fleurs" else rows_custom
+
+        fake_datasets = types.ModuleType("datasets")
+        fake_datasets.Audio = lambda sampling_rate=16000, decode=True: ("Audio", sampling_rate, decode)
+        fake_datasets.load_dataset = _fake_load_dataset
+
+        with mock.patch.dict(sys.modules, {"datasets": fake_datasets}):
+            fleurs_samples = list(
+                iter_hf_asr_dataset(
+                    repo_id="google/fleurs",
+                    config_name="id_id",
+                    split="train",
+                    text_column="raw_transcription",
+                )
+            )
+            self.assertEqual(len(fleurs_samples), 1)
+            self.assertEqual(fleurs_samples[0]["id"], "fleurs_id_id_10")
+            self.assertEqual(fleurs_samples[0]["dataset"], "fleurs_id_id")
+            self.assertEqual(fleurs_samples[0]["text"], "Podcast Startup Indonesia 2026!")
+            self.assertEqual(load_calls[0][0], ("google/fleurs", "id_id"))
+            self.assertEqual(load_calls[0][1], {"split": "train", "streaming": True})
+
+            custom_samples = list(
+                iter_hf_asr_dataset(
+                    repo_id="SEACrowd/asr_indocsc",
+                    config_name=None,
+                    split="train",
+                    audio_column="speech",
+                    dataset_name="indocsc",
+                    trust_remote_code=True,
+                    streaming=False,
+                    hf_slice=(1, 2),
+                )
+            )
+            self.assertEqual(len(custom_samples), 1)
+            self.assertEqual(custom_samples[0]["id"], "indocsc_seg_b")
+            self.assertEqual(custom_samples[0]["dataset"], "indocsc")
+            self.assertEqual(custom_samples[0]["text"], "Apa kabar?")
+            self.assertIn("speech", rows_custom.cast_calls)
+            self.assertEqual(load_calls[1][0], ("SEACrowd/asr_indocsc",))
+            self.assertEqual(
+                load_calls[1][1],
+                {"split": "train", "streaming": False, "trust_remote_code": True},
+            )
 
 
 if __name__ == "__main__":

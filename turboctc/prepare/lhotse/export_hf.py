@@ -454,9 +454,22 @@ def _build_hf_sample_iterator(
     cv_hf_config: str = "id",
     cv_min_up_votes: int = 1,
     cv_max_down_votes: int = 0,
+    hf_dataset: Optional[str] = None,
+    hf_config: Optional[str] = None,
+    hf_text_column: Optional[str] = None,
+    hf_audio_column: Optional[str] = None,
+    hf_dataset_name: Optional[str] = None,
+    hf_trust_remote_code: bool = False,
+    hf_streaming: bool = True,
 ) -> Tuple[Iterable[Dict[str, Any]], str]:
     from turboctc.prepare.gigaspeech2 import _iter_hf_gigaspeech2_id
-    from turboctc.prepare.sources import iter_common_voice_hf, iter_common_voice_tsv, iter_yodas_hf
+    from turboctc.prepare.sources import (
+        _sanitize_dataset_tag,
+        iter_common_voice_hf,
+        iter_common_voice_tsv,
+        iter_hf_asr_dataset,
+        iter_yodas_hf,
+    )
 
     hf_slice = parse_hf_slice(hf_slice_spec)
     src = source.strip().lower()
@@ -505,7 +518,36 @@ def _build_hf_sample_iterator(
             ),
             f"yodas_{yodas_config.split(',')[0].strip()}",
         )
-    raise ValueError(f"Unsupported source {source!r}; expected 'gs2', 'cv', or 'yodas'.")
+    if src == "hf":
+        if not hf_dataset or not str(hf_dataset).strip():
+            raise ValueError("`--hf_dataset` (or `lhotse.hf_dataset`) is required when `--source hf`.")
+        resolved_split = split or "train"
+        cfg_clean = hf_config.strip() if isinstance(hf_config, str) and hf_config.strip() else None
+        default_ds = (
+            hf_dataset_name.strip()
+            if isinstance(hf_dataset_name, str) and hf_dataset_name.strip()
+            else _sanitize_dataset_tag(
+                f"{hf_dataset.rstrip('/').split('/')[-1]}_{cfg_clean}"
+                if cfg_clean and cfg_clean.lower() != "default"
+                else hf_dataset.rstrip("/").split("/")[-1]
+            )
+        )
+        return (
+            iter_hf_asr_dataset(
+                repo_id=hf_dataset,
+                config_name=cfg_clean,
+                split=resolved_split,
+                text_column=hf_text_column,
+                audio_column=hf_audio_column,
+                dataset_name=default_ds,
+                trust_remote_code=hf_trust_remote_code,
+                max_samples=max_samples,
+                hf_slice=hf_slice,
+                streaming=hf_streaming,
+            ),
+            default_ds,
+        )
+    raise ValueError(f"Unsupported source {source!r}; expected 'gs2', 'cv', 'yodas', or 'hf'.")
 
 
 def _split_sub_shards(ds_shard: Any) -> List[Any]:

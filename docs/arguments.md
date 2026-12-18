@@ -257,8 +257,15 @@ Sumber: [hydra_config.py](file:///home/framadhita/Documents/Projects/personal/co
 | `lhotse.num_threads`             | `Optional[int]`   | `None`                                       | Jumlah thread SentencePiece (`None` = semua CPU).                         |
 | `lhotse.text_mode`               | `str`             | `"lowercase"`                                | Mode normalisasi (`"lowercase"` atau `"pnc"`).                            |
 | `lhotse.numbers_to_words`        | `bool`            | `True`                                       | Konversi digit ke kata terbilang Indonesia.                               |
-| `lhotse.source`                  | `str`             | `"gs2"`                                      | Sumber Hugging Face untuk `export-hf-shar` (`"gs2"`, `"cv"`, `"yodas"`).  |
+| `lhotse.source`                  | `str`             | `"gs2"`                                      | Sumber Hugging Face untuk `export-hf-shar` (`"gs2"`, `"cv"`, `"yodas"`, `"hf"`). |
 | `lhotse.yodas_config`            | `str`             | `"id000"`                                    | Konfigurasi bahasa YODAS (`"id000"`, `"id100"`, atau comma-list).         |
+| `lhotse.hf_dataset`              | `Optional[str]`   | `None`                                       | Repo dataset HF untuk `source="hf"` (mis. `"google/fleurs"`).             |
+| `lhotse.hf_config`               | `Optional[str]`   | `None`                                       | Config/subset dataset HF untuk `source="hf"` (mis. `"id_id"`).            |
+| `lhotse.hf_text_column`          | `Optional[str]`   | `None`                                       | Nama kolom transkrip untuk `source="hf"` (otomatis jika `null`).          |
+| `lhotse.hf_audio_column`         | `Optional[str]`   | `None`                                       | Nama kolom audio untuk `source="hf"` (default `audio`/`wav`).             |
+| `lhotse.hf_dataset_name`         | `Optional[str]`   | `None`                                       | Tag nama dataset di metadata Shar untuk `source="hf"`.                    |
+| `lhotse.hf_trust_remote_code`    | `bool`            | `False`                                      | Izinkan `trust_remote_code=True` untuk `source="hf"`.                     |
+| `lhotse.hf_streaming`            | `bool`            | `True`                                       | Stream dataset HF untuk `source="hf"` (`--hf_no_streaming` untuk non-stream). |
 | `lhotse.pnc_model`               | `str`             | `"Horizon-Labs/multilingual-punctuation-truecase-small"` | Model token classification untuk restorasi P&C.           |
 | `lhotse.pnc_mode`                | `str`             | `"none"`                                     | Mode restorasi P&C (`"none"`, `"always"`, `"if_missing"`).                |
 | `lhotse.pnc_cache_db`            | `Optional[str]`   | `None`                                       | Path SQLite cache untuk resume restorasi P&C.                             |
@@ -413,7 +420,7 @@ _\*Isi salah satu dari `--cuts`, `--supervisions`, atau `--shar_dir` (mendukung 
 
 #### Subcommand `export-hf-shar`
 
-Mengekspor langsung dari Hugging Face (`gs2`, `cv`, `yodas`) ke direktori Lhotse Shar terpisah (`--source`, `--output_dir`, `--yodas_config`, `--yodas_require_pnc`, `--cv_source`, `--hf_slice`, `--text_mode`, `--no_numbers_to_words`, `--pnc_model`, `--pnc_mode`, `--pnc_cache_db`, `--pnc_batch_size`, `--max_hours`, `--shard_size`), serta mendukung streaming upload & hapus lokal otomatis (`--hf_repo`, `--hf_path_prefix`, `--no_delete_after_upload`, `--keep_cuts_local`, `--max_pending_uploads`, `--shard_offset`). Saat selesai, perintah ini juga mengunggah `shar_index.json` (`shar_index.<offset>.json` jika `--shard_offset > 0`) agar statistik jam untuk temperature balancing langsung terbaca tanpa memindai ulang semua manifest.
+Mengekspor langsung dari Hugging Face (`gs2`, `cv`, `yodas`, `hf`) ke direktori Lhotse Shar terpisah (`--source`, `--output_dir`, `--yodas_config`, `--yodas_require_pnc`, `--cv_source`, `--hf_dataset`, `--hf_config`, `--hf_text_column`, `--hf_audio_column`, `--hf_dataset_name`, `--hf_trust_remote_code`, `--hf_no_streaming`, `--hf_slice`, `--text_mode`, `--no_numbers_to_words`, `--pnc_model`, `--pnc_mode`, `--pnc_cache_db`, `--pnc_batch_size`, `--max_hours`, `--shard_size`), serta mendukung streaming upload & hapus lokal otomatis (`--hf_repo`, `--hf_path_prefix`, `--no_delete_after_upload`, `--keep_cuts_local`, `--max_pending_uploads`, `--shard_offset`). Saat selesai, perintah ini juga mengunggah `shar_index.json` (`shar_index.<offset>.json` jika `--shard_offset > 0`) agar statistik jam untuk temperature balancing langsung terbaca tanpa memindai ulang semua manifest.
 
 #### Subcommand `restore-pnc`
 

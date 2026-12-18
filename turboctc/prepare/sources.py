@@ -314,3 +314,110 @@ def iter_yodas_hf(
             yielded += 1
             if seen_sec >= max_sec or (max_samples is not None and yielded >= max_samples):
                 return
+
+
+_DEFAULT_HF_TEXT_COLUMNS = (
+    "raw_transcription",
+    "sentence",
+    "text",
+    "transcription",
+    "transcript",
+)
+
+
+def _resolve_hf_row_text(row: Dict[str, Any], text_column: Optional[str]) -> str:
+    if text_column:
+        return str(row.get(text_column) or "").strip()
+    for col in _DEFAULT_HF_TEXT_COLUMNS:
+        val = row.get(col)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _sanitize_dataset_tag(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", raw).strip("_").lower()
+    return cleaned or "hf_asr"
+
+
+def iter_hf_asr_dataset(
+    repo_id: str,
+    config_name: Optional[str] = None,
+    split: str = "train",
+    text_column: Optional[str] = None,
+    audio_column: Optional[str] = None,
+    dataset_name: Optional[str] = None,
+    id_prefix: Optional[str] = None,
+    trust_remote_code: bool = False,
+    max_hours: Optional[float] = None,
+    max_samples: Optional[int] = None,
+    hf_slice: Optional[Tuple[int, int]] = None,
+    streaming: bool = True,
+) -> Iterator[Dict[str, Any]]:
+    """Stream any Hugging Face ASR dataset (`fleurs`, `librivox`, `indocsc`, etc.) into canonical sample dicts."""
+    from datasets import Audio, load_dataset
+
+    if not repo_id or not str(repo_id).strip():
+        raise ValueError("`repo_id` must be a non-empty Hugging Face dataset repository ID.")
+
+    load_kwargs: Dict[str, Any] = {"split": split, "streaming": streaming}
+    if trust_remote_code:
+        load_kwargs["trust_remote_code"] = True
+
+    cfg_clean = config_name.strip() if isinstance(config_name, str) and config_name.strip() else None
+    if cfg_clean is not None:
+        ds = load_dataset(repo_id, cfg_clean, **load_kwargs)
+    else:
+        ds = load_dataset(repo_id, **load_kwargs)
+
+    audio_col = audio_column.strip() if isinstance(audio_column, str) and audio_column.strip() else None
+    if audio_col and audio_col not in ("audio", "wav"):
+        try:
+            ds = ds.cast_column(audio_col, Audio(sampling_rate=16000, decode=True))
+        except (KeyError, ValueError):
+            pass
+    else:
+        ds = cast_hf_audio_column(ds, decode=True, sampling_rate=16000)
+
+    resolved_dataset = dataset_name.strip() if isinstance(dataset_name, str) and dataset_name.strip() else None
+    if resolved_dataset is None:
+        base_name = repo_id.rstrip("/").split("/")[-1]
+        resolved_dataset = (
+            _sanitize_dataset_tag(f"{base_name}_{cfg_clean}")
+            if cfg_clean and cfg_clean.lower() != "default"
+            else _sanitize_dataset_tag(base_name)
+        )
+    prefix = _sanitize_dataset_tag(id_prefix) if id_prefix else resolved_dataset
+
+    max_sec = max_hours * 3600.0 if max_hours is not None else float("inf")
+    seen_sec = 0.0
+    yielded = 0
+    slice_idx, num_slices = hf_slice if hf_slice is not None else (0, 1)
+
+    for idx, row in enumerate(ds):
+        if num_slices > 1 and (idx % num_slices) != slice_idx:
+            continue
+        text = _resolve_hf_row_text(row, text_column)
+        if not text:
+            continue
+
+        audio_row = {"audio": row.get(audio_col)} if (audio_col and audio_col not in ("audio", "wav")) else row
+        audio_info = extract_hf_audio(audio_row)
+        if audio_info is None:
+            continue
+
+        raw_id = str(
+            row.get("utt_id")
+            or row.get("segment_id")
+            or row.get("id")
+            or os.path.splitext(os.path.basename(str(audio_info.get("path") or "")))[0]
+            or f"{idx:08d}"
+        ).strip()
+        clean_id = raw_id.replace("/", "_")
+        utt_id = clean_id if clean_id.startswith(f"{prefix}_") else f"{prefix}_{clean_id}"
+        sample = build_sample_from_extracted_audio(utt_id, resolved_dataset, text, audio_info)
+        yield sample
+        seen_sec += float(sample["duration"])
+        yielded += 1
+        if seen_sec >= max_sec or (max_samples is not None and yielded >= max_samples):
+            return

@@ -138,8 +138,8 @@ def _parse_args() -> argparse.Namespace:
     p_tok.add_argument("--text_mode", choices=["lowercase", "pnc"], default="lowercase")
     p_tok.add_argument("--no_numbers_to_words", action="store_true")
 
-    p_exp = sub.add_parser("export-hf-shar", help="Stream gs2/cv/yodas directly into separate Lhotse Shar shards")
-    p_exp.add_argument("--source", choices=["gs2", "cv", "yodas"], required=True)
+    p_exp = sub.add_parser("export-hf-shar", help="Stream gs2/cv/yodas/hf directly into separate Lhotse Shar shards")
+    p_exp.add_argument("--source", choices=["gs2", "cv", "yodas", "hf"], required=True)
     p_exp.add_argument("--output_dir", type=str, required=True)
     p_exp.add_argument("--split", type=str, default=None)
     p_exp.add_argument("--hf_slice", type=str, default=None)
@@ -152,6 +152,13 @@ def _parse_args() -> argparse.Namespace:
     p_exp.add_argument("--cv_hf_config", type=str, default="id")
     p_exp.add_argument("--cv_min_up_votes", type=int, default=1)
     p_exp.add_argument("--cv_max_down_votes", type=int, default=0)
+    p_exp.add_argument("--hf_dataset", type=str, default=None, help="HF dataset repo ID for `--source hf` (e.g. google/fleurs)")
+    p_exp.add_argument("--hf_config", type=str, default=None, help="HF dataset config/subset for `--source hf` (e.g. id_id)")
+    p_exp.add_argument("--hf_text_column", type=str, default=None, help="Transcript column name for `--source hf` (auto-detected if omitted)")
+    p_exp.add_argument("--hf_audio_column", type=str, default=None, help="Audio column name for `--source hf` (defaults to audio/wav)")
+    p_exp.add_argument("--hf_dataset_name", type=str, default=None, help="Dataset tag stored in Shar metadata for `--source hf`")
+    p_exp.add_argument("--hf_trust_remote_code", action="store_true", help="Pass trust_remote_code=True when loading `--source hf`")
+    p_exp.add_argument("--hf_no_streaming", action="store_true", help="Download HF dataset locally instead of streaming for `--source hf`")
     p_exp.add_argument("--min_duration", type=float, default=0.5)
     p_exp.add_argument("--max_duration", type=float, default=25.0)
     p_exp.add_argument("--max_hours", type=float, default=None)
@@ -263,6 +270,12 @@ def _namespace_to_config(args: argparse.Namespace) -> LhotsePrepConfig:
         "cv_hf_config": "cv_hf_config",
         "cv_min_up_votes": "cv_min_up_votes",
         "cv_max_down_votes": "cv_max_down_votes",
+        "hf_dataset": "hf_dataset",
+        "hf_config": "hf_config",
+        "hf_text_column": "hf_text_column",
+        "hf_audio_column": "hf_audio_column",
+        "hf_dataset_name": "hf_dataset_name",
+        "hf_trust_remote_code": "hf_trust_remote_code",
         "pnc_model": "pnc_model",
         "pnc_mode": "pnc_mode",
         "pnc_cache_db": "pnc_cache_db",
@@ -318,6 +331,8 @@ def _namespace_to_config(args: argparse.Namespace) -> LhotsePrepConfig:
         cfg.normalize_rms = not d["no_normalize_rms"]
     if "no_delete_after_upload" in d:
         cfg.delete_after_upload = not d["no_delete_after_upload"]
+    if "hf_no_streaming" in d:
+        cfg.hf_streaming = not d["hf_no_streaming"]
     if "vocab_size" in d:
         cfg.vocab_sizes = tuple(int(v) for v in d["vocab_size"])
     if "musan_subsets" in d:
@@ -422,6 +437,13 @@ def _run_export_hf_shar(cfg: LhotsePrepConfig) -> Dict[str, Any]:
         cv_hf_config=cfg.cv_hf_config,
         cv_min_up_votes=cfg.cv_min_up_votes,
         cv_max_down_votes=cfg.cv_max_down_votes,
+        hf_dataset=cfg.hf_dataset,
+        hf_config=cfg.hf_config,
+        hf_text_column=cfg.hf_text_column,
+        hf_audio_column=cfg.hf_audio_column,
+        hf_dataset_name=cfg.hf_dataset_name,
+        hf_trust_remote_code=cfg.hf_trust_remote_code,
+        hf_streaming=cfg.hf_streaming,
     )
     tok = IndonesianBPETokenizer(cfg.tokenizer_path) if cfg.tokenizer_path else None
     restorer, cache_store = _build_restorer_and_cache(

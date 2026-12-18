@@ -28,6 +28,7 @@ from turboctc.prepare.sources import (
     iter_common_voice_tsv,
     iter_gigaspeech2_manifest,
     iter_gigaspeech2_shards,
+    iter_hf_asr_dataset,
     iter_yodas_hf,
 )
 
@@ -84,6 +85,7 @@ __all__ = [
     "iter_common_voice_tsv",
     "iter_gigaspeech2_manifest",
     "iter_gigaspeech2_shards",
+    "iter_hf_asr_dataset",
     "iter_lhotse_texts",
     "iter_yodas_hf",
     "lhotse",

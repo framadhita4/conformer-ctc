@@ -2366,6 +2366,73 @@ class TestLhotseIntegration(unittest.TestCase):
         self.assertIn("cuts.000001.jsonl.gz", sources["cuts"][0])
         self.assertIn("cuts.000003.jsonl.gz", sources["cuts"][-1])
 
+    def test_cli_export_hf_shar_generic_hf_flags_and_export(self):
+        import contextlib
+        import io
+        import json
+        import sys
+        import types
+        from turboctc.prepare.lhotse import cli as lhotse_cli
+        from turboctc.prepare.lhotse.export_hf import _build_hf_sample_iterator
+
+        class _FakeDS(list):
+            column_names = ["id", "audio", "raw_transcription"]
+
+            def cast_column(self, col, feat):
+                return self
+
+        fake_ds = _FakeDS(
+            [
+                {
+                    "id": "fl_0",
+                    "audio": {"array": np.ones(16000, dtype=np.float32) * 0.1, "sampling_rate": 16000},
+                    "raw_transcription": "Podcast tech Jakarta 2026.",
+                }
+            ]
+        )
+        fake_datasets = types.ModuleType("datasets")
+        fake_datasets.Audio = lambda sampling_rate=16000, decode=True: ("Audio", sampling_rate, decode)
+        fake_datasets.load_dataset = lambda *args, **kwargs: fake_ds
+
+        with self.assertRaises(ValueError):
+            _build_hf_sample_iterator(source="hf", hf_dataset=None)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = os.path.join(tmpdir, "fleurs_shar")
+            buf = io.StringIO()
+            with mock.patch.dict(sys.modules, {"datasets": fake_datasets}), mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "turboctc.prepare.lhotse",
+                    "export-hf-shar",
+                    "--source",
+                    "hf",
+                    "--hf_dataset",
+                    "google/fleurs",
+                    "--hf_config",
+                    "id_id",
+                    "--split",
+                    "train",
+                    "--hf_text_column",
+                    "raw_transcription",
+                    "--hf_dataset_name",
+                    "fleurs_id",
+                    "--hf_trust_remote_code",
+                    "--hf_no_streaming",
+                    "--output_dir",
+                    out_dir,
+                    "--text_mode",
+                    "pnc",
+                ],
+            ), contextlib.redirect_stdout(buf):
+                lhotse_cli.main()
+            payload = json.loads(buf.getvalue().strip())
+            self.assertEqual(payload["kept_cuts"], 1)
+            cuts = list(load_lhotse_cuts(shar_dir=out_dir))
+            self.assertEqual(cuts[0].supervisions[0].text, "Podcast tech Jakarta dua ribu dua puluh enam.")
+            self.assertEqual(cuts[0].custom["dataset"], "fleurs_id")
+
 
 if __name__ == "__main__":
     unittest.main()
