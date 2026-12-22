@@ -33,7 +33,7 @@ Entrypoint terpadu: `python -m turboctc.train` (atau langsung pada modul `stage1
 | :-------------------------- | :----------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------- |
 | `stage1` (default `config`) | `model=default`, `train=default`, `data@train=default` | Stage 1 Base CTC training (non-causal)                                                                                 |
 | `stage1_causal`             | `model=causal`, `train=default`, `data@train=default`  | Stage 1 Base CTC training (chunk-wise causal streaming)                                                                |
-| `lhotse_prep`               | `lhotse=default_schema`                                | Persiapan data Lhotse (`prepare-gs2`, `subset`, `to-shar`, `export-hf-shar`, `restore-pnc`, `augment-*`, `train-tokenizer`) |
+| `lhotse_prep`               | `lhotse=default_schema`                                | Persiapan data Lhotse (`prepare-gs2`, `subset`, `to-shar`, `export-hf-shar`, `restore-pnc`, `adjust-pnc`, `augment-*`, `train-tokenizer`) |
 
 ### Preset Groups
 
@@ -229,7 +229,7 @@ Sumber: [hydra_config.py](file:///home/framadhita/Documents/Projects/personal/co
 
 | Key                              | Tipe              | Default                                      | Deskripsi                                                                 |
 | :------------------------------- | :---------------- | :------------------------------------------- | :------------------------------------------------------------------------ |
-| `lhotse.action`                  | `str`             | `"subset"`                                   | Aksi: `"prepare-gs2"`, `"subset"`, `"to-shar"`, `"export-hf-shar"`, `"restore-pnc"`, `"augment-multi-turn"`, `"augment-noise"`, atau `"train-tokenizer"`. |
+| `lhotse.action`                  | `str`             | `"subset"`                                   | Aksi: `"prepare-gs2"`, `"subset"`, `"to-shar"`, `"export-hf-shar"`, `"restore-pnc"`, `"adjust-pnc"`, `"augment-multi-turn"`, `"augment-noise"`, atau `"train-tokenizer"`. |
 | `lhotse.corpus_dir`              | `Optional[str]`   | `None`                                       | Direktori root GigaSpeech 2 (wajib untuk `prepare-gs2`).                  |
 | `lhotse.output_dir`              | `str`             | `"data/lhotse_gs2"`                          | Direktori output untuk `prepare-gs2` dan `to-shar`.                       |
 | `lhotse.languages`               | `Tuple[str, ...]` | `("id",)`                                    | Daftar bahasa GigaSpeech 2 (`th`, `id`, `vi`).                            |
@@ -272,6 +272,11 @@ Sumber: [hydra_config.py](file:///home/framadhita/Documents/Projects/personal/co
 | `lhotse.pnc_mode`                | `str`             | `"none"`                                     | Mode restorasi P&C (`"none"`, `"always"`, `"if_missing"`).                |
 | `lhotse.pnc_cache_db`            | `Optional[str]`   | `None`                                       | Path SQLite cache untuk resume restorasi P&C.                             |
 | `lhotse.pnc_batch_size`          | `int`             | `128`                                        | Batch size inferensi model P&C.                                           |
+| `lhotse.words_to_numbers`        | `bool`            | `False`                                      | Konversi kata angka Indonesia (mis. `"seribu sembilan ratus sembilan puluh"`) menjadi digit (`"1990"`). |
+| `lhotse.convert_single_digit`    | `bool`            | `False`                                      | Jika `true`, konversi juga angka tunggal `"nol"`–`"sembilan"` tanpa konteks numerik. |
+| `lhotse.strip_trailing_period_prob` | `float`        | `0.0`                                        | Probabilitas deterministik (berbasis hash `utt_id`) untuk menghapus bias titik (`.`) di akhir kalimat. |
+| `lhotse.strip_incomplete_trailing_period` | `bool`   | `False`                                      | Hapus titik (`.`) akhir bila kalimat berakhir pada kata tugas menggantung (`dan`, `yang`, `di`, dll.). |
+| `lhotse.period_bias_seed`        | `int`             | `42`                                         | Random seed deterministik untuk `strip_trailing_period_prob`.             |
 | `lhotse.hf_repo`                 | `Optional[str]`   | `None`                                       | Repo dataset HF (mis. `user/indo-asr-shar`) untuk streaming upload shard. |
 | `lhotse.hf_path_prefix`          | `Optional[str]`   | `None`                                       | Subpath di dalam `hf_repo` (`gs2`, `cv`, `yodas`) agar corpus terpisah.   |
 | `lhotse.delete_after_upload`     | `bool`            | `True`                                       | Hapus file shard lokal segera setelah terunggah ke HF Hub.                |
@@ -426,7 +431,11 @@ Mengekspor langsung dari Hugging Face (`gs2`, `cv`, `yodas`, `hf`) ke direktori 
 
 #### Subcommand `restore-pnc`
 
-Menjalankan restorasi P&C batched (`Horizon-Labs/multilingual-punctuation-truecase-small`) pada `--cuts` atau `--shar_dir` (`cuts.*.jsonl.gz` diperbarui atomik tanpa menyentuh audio `.tar`), mendukung `--pnc_mode`, `--pnc_cache_db`, `--pnc_batch_size`, `--no_numbers_to_words`, serta `--hf_repo` dan `--hf_path_prefix` untuk mengunggah ulang `cuts.*.jsonl.gz` dan `shar_index.json` yang telah diperbarui.
+Menjalankan restorasi P&C batched (`Horizon-Labs/multilingual-punctuation-truecase-small`) pada `--cuts` atau `--shar_dir` (`cuts.*.jsonl.gz` diperbarui atomik tanpa menyentuh audio `.tar`), mendukung `--pnc_mode`, `--pnc_cache_db`, `--pnc_batch_size`, `--no_numbers_to_words`, `--words_to_numbers`, `--strip_incomplete_trailing_period`, `--strip_trailing_period_prob`, `--period_bias_seed`, serta `--hf_repo` dan `--hf_path_prefix` untuk mengunggah ulang `cuts.*.jsonl.gz` dan `shar_index.json` yang telah diperbarui.
+
+#### Subcommand `adjust-pnc`
+
+Post-processing ringan khusus metadata `cuts.*.jsonl*` (lokal atau `hf://`) tanpa menjalankan ulang model P&C dan tanpa menulis ulang audio `.tar`. Digunakan untuk mengurangi bias titik akhir (`.`) lewat `--strip_incomplete_trailing_period` (aktif default; nonaktifkan dengan `--no_strip_incomplete_trailing_period`), `--strip_trailing_period_prob`, dan `--period_bias_seed`, serta mengonversi angka terbilang verbose bahasa Indonesia menjadi digit lewat `--words_to_numbers` (opsional `--convert_single_digit`). Contoh: `python -m turboctc.prepare.lhotse adjust-pnc --shar_dir hf://user/repo/gs2 --words_to_numbers --strip_trailing_period_prob 0.35`.
 
 #### Subcommand `augment-multi-turn`
 

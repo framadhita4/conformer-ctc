@@ -311,6 +311,24 @@ class TestHydraConfig(unittest.TestCase):
         self.assertTrue(t_pnc.numbers_to_words)
         self.assertEqual(t_pnc.lhotse_shar_dir, "data/shar_pnc/gs2,data/shar_pnc/cv,data/shar_pnc/yodas")
 
+        cfg_adj = compose_hydra_config(
+            "lhotse_prep",
+            [
+                "lhotse.action=adjust-pnc",
+                "lhotse.shar_dir=hf://user/repo/gs2",
+                "lhotse.words_to_numbers=true",
+                "lhotse.strip_incomplete_trailing_period=true",
+                "lhotse.strip_trailing_period_prob=0.35",
+            ],
+        )
+        from turboctc.hydra_config import LhotsePrepConfig
+
+        l_adj = to_dataclass(cfg_adj.lhotse, LhotsePrepConfig)
+        self.assertEqual(l_adj.action, "adjust-pnc")
+        self.assertTrue(l_adj.words_to_numbers)
+        self.assertTrue(l_adj.strip_incomplete_trailing_period)
+        self.assertAlmostEqual(l_adj.strip_trailing_period_prob, 0.35)
+
 
 if __name__ == "__main__":
     unittest.main()

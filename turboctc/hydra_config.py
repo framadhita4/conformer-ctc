@@ -79,6 +79,11 @@ class LhotsePrepConfig:
     pnc_batch_size: int = 128
     pnc_device: Optional[str] = None
     pnc_dtype: str = "auto"
+    words_to_numbers: bool = False
+    convert_single_digit: bool = False
+    strip_trailing_period_prob: float = 0.0
+    strip_incomplete_trailing_period: bool = False
+    period_bias_seed: int = 42
 
     # Streaming upload to Hugging Face Dataset Hub (bounded local disk)
     hf_repo: Optional[str] = None

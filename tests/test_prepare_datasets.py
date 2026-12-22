@@ -28,7 +28,12 @@ from turboctc.prepare.gigaspeech2 import (
     train_tokenizer_from_texts,
 )
 from turboctc.prepare.io import HFShardUploader, TsvLookup, build_sqlite_tsv_index
-from turboctc.prepare.pnc import BatchedPunctuationTruecaser, PncCacheStore, has_pnc_formatting
+from turboctc.prepare.pnc import (
+    BatchedPunctuationTruecaser,
+    PncCacheStore,
+    adjust_trailing_period_bias,
+    has_pnc_formatting,
+)
 from turboctc.prepare.sources import is_yodas_text_clean, iter_hf_asr_dataset, iter_yodas_hf
 from turboctc.preprocessing import IndonesianBPETokenizer
 
@@ -723,6 +728,64 @@ class TestPrepareDatasets(unittest.TestCase):
 
         self.assertEqual(got, payload[4:20])
         self.assertEqual(seen_ranges, ["bytes=4-19", "bytes=10-19"])
+
+    def test_adjust_trailing_period_bias(self):
+        # Dangling function words are stripped when strip_incomplete_trailing_period=True
+        txt, reason = adjust_trailing_period_bias(
+            "Saya pergi ke pasar dan.",
+            utt_id="gs2_1",
+            strip_incomplete_trailing_period=True,
+        )
+        self.assertEqual(txt, "Saya pergi ke pasar dan")
+        self.assertEqual(reason, "incomplete")
+
+        # Abbreviations, initials, and ellipses are preserved even at prob=1.0
+        for preserved in ("Hadir Budi, dll.", "Nama lengkapnya Dr. A.", "Tunggu sebentar..."):
+            out, r = adjust_trailing_period_bias(
+                preserved,
+                utt_id="gs2_abbr",
+                strip_trailing_period_prob=1.0,
+                strip_incomplete_trailing_period=True,
+            )
+            self.assertEqual(out, preserved)
+            self.assertEqual(r, "unchanged")
+
+        # Non-period endings stay untouched
+        out_q, r_q = adjust_trailing_period_bias(
+            "Apa kabar?",
+            utt_id="gs2_q",
+            strip_trailing_period_prob=1.0,
+            strip_incomplete_trailing_period=True,
+        )
+        self.assertEqual(out_q, "Apa kabar?")
+        self.assertEqual(r_q, "unchanged")
+
+        # Deterministic probabilistic stripping hits approximate target ratio
+        stripped_a = [
+            adjust_trailing_period_bias(
+                f"Ini kalimat lengkap nomor {i}.",
+                utt_id=f"gs2_{i}",
+                strip_trailing_period_prob=0.4,
+                seed=123,
+            )
+            for i in range(500)
+        ]
+        stripped_b = [
+            adjust_trailing_period_bias(
+                f"Ini kalimat lengkap nomor {i}.",
+                utt_id=f"gs2_{i}",
+                strip_trailing_period_prob=0.4,
+                seed=123,
+            )
+            for i in range(500)
+        ]
+        self.assertEqual(stripped_a, stripped_b)
+        drop_rate = sum(1 for _, r in stripped_a if r == "prob") / 500.0
+        self.assertGreater(drop_rate, 0.25)
+        self.assertLess(drop_rate, 0.55)
+
+        with self.assertRaises(ValueError):
+            adjust_trailing_period_bias("Halo dunia.", strip_trailing_period_prob=1.5)
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ from turboctc.data import (
 from turboctc.data.lhotse import inspect_shar_stats
 from turboctc.prepare.io import HFShardUploader
 from turboctc.prepare.lhotse import (
+    adjust_pnc_for_lhotse_cuts,
     convert_manifest_to_lhotse_cuts,
     convert_tar_shards_to_lhotse_shar,
     create_lhotse_proxy_subset,
@@ -810,6 +811,68 @@ class TestLhotseIntegration(unittest.TestCase):
                 # Audio tar remains intact and decodable
                 audio = updated_cuts[0].load_audio()
                 self.assertEqual(audio.shape[0], 1)
+
+    def test_adjust_pnc_for_lhotse_cuts_period_bias_and_words_to_numbers(self):
+        sr = 16000
+        wav = np.zeros(int(sr * 1.0), dtype=np.float32)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shar_dir = os.path.join(tmpdir, "gs2_pnc")
+            samples = [
+                {
+                    "id": "gs2_0",
+                    "dataset": "gigaspeech2_id",
+                    "text": "Tahun seribu sembilan ratus sembilan puluh.",
+                    "duration": 1.0,
+                    "audio_array": wav,
+                    "sample_rate": sr,
+                },
+                {
+                    "id": "gs2_1",
+                    "dataset": "gigaspeech2_id",
+                    "text": "Saya pergi ke pasar dan.",
+                    "duration": 1.0,
+                    "audio_array": wav,
+                    "sample_rate": sr,
+                },
+                {
+                    "id": "gs2_2",
+                    "dataset": "gigaspeech2_id",
+                    "text": "Harga dua ratus lima puluh ribu, dll.",
+                    "duration": 1.0,
+                    "audio_array": wav,
+                    "sample_rate": sr,
+                },
+            ]
+            export_samples_to_lhotse_shar(
+                samples=samples,
+                output_dir=shar_dir,
+                text_mode="pnc",
+                numbers_to_words=False,
+                pnc_mode="none",
+                shard_size=2,
+                log_every=0,
+            )
+
+            stats = adjust_pnc_for_lhotse_cuts(
+                shar_dir=shar_dir,
+                words_to_numbers=True,
+                strip_incomplete_trailing_period=True,
+                strip_trailing_period_prob=1.0,
+                period_bias_seed=7,
+            )
+            self.assertEqual(stats["manifests_updated"], 2)
+            self.assertEqual(stats["updated_cuts"], 3)
+            self.assertEqual(stats["trailing_period_before"], 3)
+            self.assertEqual(stats["trailing_period_after"], 1)  # only dll. kept
+            self.assertEqual(stats["stripped_incomplete_period"], 1)
+            self.assertEqual(stats["stripped_prob_period"], 1)
+            self.assertEqual(stats["words_to_numbers_changed"], 2)
+
+            cuts = {c.id: c for c in load_lhotse_cuts(shar_dir=shar_dir)}
+            self.assertEqual(cuts["gs2_0"].supervisions[0].text, "Tahun 1990")
+            self.assertEqual(cuts["gs2_1"].supervisions[0].text, "Saya pergi ke pasar dan")
+            self.assertEqual(cuts["gs2_2"].supervisions[0].text, "Harga 250000, dll.")
+            self.assertEqual(cuts["gs2_0"].load_audio().shape[0], 1)
 
     def test_gs2_shar_worker_parallel_encoding_without_pnc(self):
         import queue

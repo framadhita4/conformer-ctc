@@ -12,6 +12,7 @@ from turboctc.models import ChunkedBlockSelfAttention, ConformerConvModule, Gran
 from turboctc.preprocessing import (
     AcousticFrontend,
     indonesian_number_to_words,
+    indonesian_words_to_numbers,
     is_ctc_length_valid,
     normalize_indonesian_numbers,
     normalize_indonesian_pnc_text,
@@ -460,6 +461,88 @@ class TestModelsAndPreprocessing(unittest.TestCase):
         self.assertEqual(
             normalize_text_for_mode("Halo, Dunia! 2024.", text_mode="pnc"),
             "Halo, Dunia! Dua ribu dua puluh empat.",
+        )
+
+    def test_indonesian_words_to_numbers_itn(self):
+        self.assertEqual(
+            indonesian_words_to_numbers("seribu sembilan ratus sembilan puluh"),
+            "1990",
+        )
+        self.assertEqual(
+            indonesian_words_to_numbers("Tahun seribu sembilan ratus sembilan puluh, Budi lahir."),
+            "Tahun 1990, Budi lahir.",
+        )
+        self.assertEqual(
+            indonesian_words_to_numbers("dua ribu dua puluh empat"),
+            "2024",
+        )
+        self.assertEqual(
+            indonesian_words_to_numbers("satu juta dua ratus lima puluh ribu"),
+            "1250000",
+        )
+        self.assertEqual(
+            indonesian_words_to_numbers("dua koma lima juta"),
+            "2,5 juta",
+        )
+        self.assertEqual(
+            indonesian_words_to_numbers("tiga koma satu empat"),
+            "3,14",
+        )
+        self.assertEqual(
+            indonesian_words_to_numbers("nol delapan satu dua"),
+            "0812",
+        )
+        self.assertEqual(
+            indonesian_words_to_numbers("tahun seribu sembilan ratus tujuh puluh enam tiga puluh persen"),
+            "tahun 1976 30 persen",
+        )
+        self.assertEqual(
+            indonesian_words_to_numbers("dua puluh satu dua puluh"),
+            "21 20",
+        )
+        self.assertEqual(
+            indonesian_words_to_numbers("salah satu orang dan satu sama lain satu-satunya"),
+            "salah satu orang dan satu sama lain satu-satunya",
+        )
+        self.assertEqual(
+            indonesian_words_to_numbers("satu dua hari lalu"),
+            "satu dua hari lalu",
+        )
+        self.assertEqual(
+            indonesian_words_to_numbers("nomor dua pukul lima lima persen"),
+            "nomor 2 pukul 5 5 persen",
+        )
+        self.assertEqual(
+            indonesian_words_to_numbers("salah satu orang", convert_single_digit=True),
+            "salah 1 orang",
+        )
+        self.assertEqual(
+            indonesian_words_to_numbers("dua miliar lima ratus ribu"),
+            "2000500000",
+        )
+        self.assertEqual(
+            indonesian_words_to_numbers("seratus sepuluh sebelas"),
+            "110 11",
+        )
+        self.assertEqual(
+            indonesian_words_to_numbers("Seribu sembilan ratus delapan puluh lima."),
+            "1985.",
+        )
+        self.assertEqual(
+            normalize_text_for_mode(
+                "Tahun seribu sembilan ratus sembilan puluh, harga sepuluh ribu.",
+                text_mode="pnc",
+                words_to_numbers=True,
+            ),
+            "Tahun 1990, harga 10000.",
+        )
+        self.assertEqual(
+            normalize_text_for_mode(
+                "Tahun seribu sembilan ratus sembilan puluh.",
+                text_mode="lowercase",
+                words_to_numbers=True,
+            ),
+            "tahun 1990",
         )
 
 

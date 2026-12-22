@@ -4,7 +4,7 @@ from turboctc.prepare.lhotse.cli import main, run_lhotse_prep_from_config
 from turboctc.prepare.lhotse.export_hf import export_samples_to_lhotse_shar
 from turboctc.prepare.lhotse.multi_turn import augment_shar_multi_turn
 from turboctc.prepare.lhotse.noise import augment_shar_noise
-from turboctc.prepare.lhotse.pnc import restore_pnc_for_lhotse_cuts
+from turboctc.prepare.lhotse.pnc import adjust_pnc_for_lhotse_cuts, restore_pnc_for_lhotse_cuts
 from turboctc.prepare.lhotse.shar import (
     convert_tar_shards_to_lhotse_shar,
     export_lhotse_shar,
@@ -32,6 +32,7 @@ __all__ = [
     "export_samples_to_lhotse_shar",
     "augment_shar_multi_turn",
     "augment_shar_noise",
+    "adjust_pnc_for_lhotse_cuts",
     "restore_pnc_for_lhotse_cuts",
     "run_lhotse_prep_from_config",
     "main",

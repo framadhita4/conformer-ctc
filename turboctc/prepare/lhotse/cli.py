@@ -21,7 +21,11 @@ from turboctc.prepare.lhotse.export_hf import (
 )
 from turboctc.prepare.lhotse.multi_turn import augment_shar_multi_turn
 from turboctc.prepare.lhotse.noise import augment_shar_noise
-from turboctc.prepare.lhotse.pnc import _build_restorer_and_cache, restore_pnc_for_lhotse_cuts
+from turboctc.prepare.lhotse.pnc import (
+    _build_restorer_and_cache,
+    adjust_pnc_for_lhotse_cuts,
+    restore_pnc_for_lhotse_cuts,
+)
 from turboctc.prepare.lhotse.shar import (
     _maybe_create_uploader,
     convert_tar_shards_to_lhotse_shar,
@@ -52,6 +56,7 @@ __all__ = [
     "export_samples_to_lhotse_shar",
     "augment_shar_multi_turn",
     "augment_shar_noise",
+    "adjust_pnc_for_lhotse_cuts",
     "restore_pnc_for_lhotse_cuts",
     "run_lhotse_prep_from_config",
     "main",
@@ -205,8 +210,30 @@ def _parse_args() -> argparse.Namespace:
     p_pnc.add_argument("--pnc_device", type=str, default=None)
     p_pnc.add_argument("--pnc_dtype", choices=["auto", "fp16", "bf16", "fp32"], default="auto")
     p_pnc.add_argument("--no_numbers_to_words", action="store_true")
+    p_pnc.add_argument("--words_to_numbers", action="store_true")
+    p_pnc.add_argument("--strip_trailing_period_prob", type=float, default=0.0)
+    p_pnc.add_argument("--strip_incomplete_trailing_period", action="store_true")
+    p_pnc.add_argument("--period_bias_seed", type=int, default=42)
     p_pnc.add_argument("--hf_repo", type=str, default=None)
     p_pnc.add_argument("--hf_path_prefix", type=str, default=None)
+
+    p_adj = sub.add_parser(
+        "adjust-pnc",
+        help="Adjust trailing `.` bias and convert Indonesian spoken number words to digits in Lhotse CutSet or Shar metadata",
+    )
+    p_adj.add_argument("--cuts", type=str, default=None)
+    p_adj.add_argument("--shar_dir", type=str, default=None)
+    p_adj.add_argument("--output_manifest", type=str, default=None)
+    p_adj.add_argument("--output_dir", type=str, default=None)
+    p_adj.add_argument("--words_to_numbers", action="store_true")
+    p_adj.add_argument("--convert_single_digit", action="store_true")
+    p_adj.add_argument("--strip_trailing_period_prob", type=float, default=0.0)
+    p_adj.add_argument("--strip_incomplete_trailing_period", action="store_true", default=True)
+    p_adj.add_argument("--no_strip_incomplete_trailing_period", action="store_false", dest="strip_incomplete_trailing_period")
+    p_adj.add_argument("--period_bias_seed", type=int, default=42)
+    p_adj.add_argument("--hf_repo", type=str, default=None)
+    p_adj.add_argument("--hf_path_prefix", type=str, default=None)
+    p_adj.add_argument("--max_pending_uploads", type=int, default=2)
 
     p_mt = sub.add_parser("augment-multi-turn", help="Concatenate turns from Shar shards into multi-turn Shar shards")
     p_mt.add_argument("--shar_dir", type=str, required=True)
@@ -301,6 +328,11 @@ def _namespace_to_config(args: argparse.Namespace) -> LhotsePrepConfig:
         "pnc_batch_size": "pnc_batch_size",
         "pnc_device": "pnc_device",
         "pnc_dtype": "pnc_dtype",
+        "words_to_numbers": "words_to_numbers",
+        "convert_single_digit": "convert_single_digit",
+        "strip_trailing_period_prob": "strip_trailing_period_prob",
+        "strip_incomplete_trailing_period": "strip_incomplete_trailing_period",
+        "period_bias_seed": "period_bias_seed",
         "hf_repo": "hf_repo",
         "hf_path_prefix": "hf_path_prefix",
         "keep_cuts_local": "keep_cuts_local",
@@ -550,8 +582,29 @@ def _run_restore_pnc(cfg: LhotsePrepConfig) -> Dict[str, Any]:
         pnc_cache_db=cfg.pnc_cache_db,
         pnc_batch_size=cfg.pnc_batch_size,
         numbers_to_words=num_to_words,
+        words_to_numbers=cfg.words_to_numbers,
+        strip_trailing_period_prob=cfg.strip_trailing_period_prob,
+        strip_incomplete_trailing_period=cfg.strip_incomplete_trailing_period,
+        period_bias_seed=cfg.period_bias_seed,
         device=cfg.pnc_device,
         dtype=cfg.pnc_dtype,
+        hf_repo=cfg.hf_repo,
+        hf_path_prefix=cfg.hf_path_prefix,
+        max_pending_uploads=cfg.max_pending_uploads,
+    )
+
+
+def _run_adjust_pnc(cfg: LhotsePrepConfig) -> Dict[str, Any]:
+    return adjust_pnc_for_lhotse_cuts(
+        cuts_path=cfg.cuts_path,
+        shar_dir=cfg.shar_dir,
+        output_manifest=cfg.output_manifest,
+        output_dir=(None if cfg.output_dir == "data/lhotse_gs2" and cfg.shar_dir is not None else cfg.output_dir),
+        words_to_numbers=cfg.words_to_numbers,
+        convert_single_digit=cfg.convert_single_digit,
+        strip_trailing_period_prob=cfg.strip_trailing_period_prob,
+        strip_incomplete_trailing_period=cfg.strip_incomplete_trailing_period,
+        period_bias_seed=cfg.period_bias_seed,
         hf_repo=cfg.hf_repo,
         hf_path_prefix=cfg.hf_path_prefix,
         max_pending_uploads=cfg.max_pending_uploads,
@@ -670,6 +723,7 @@ _ACTION_HANDLERS: Dict[str, Callable[[LhotsePrepConfig], Dict[str, Any]]] = {
     "to-shar": _run_to_shar,
     "export-hf-shar": _run_export_hf_shar,
     "restore-pnc": _run_restore_pnc,
+    "adjust-pnc": _run_adjust_pnc,
     "augment-multi-turn": _run_augment_multi_turn,
     "augment-noise": _run_augment_noise,
     "train-tokenizer": _run_train_tokenizer,

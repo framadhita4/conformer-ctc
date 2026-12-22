@@ -20,6 +20,7 @@ from turboctc.prepare.pnc import (
     DEFAULT_PNC_MODEL,
     BatchedPunctuationTruecaser,
     PncCacheStore,
+    adjust_trailing_period_bias,
     has_pnc_formatting,
 )
 from turboctc.prepare.sources import (
@@ -44,6 +45,7 @@ _LAZY_SUBMODULE_ATTRS = {
     "export_samples_to_lhotse_shar": ("turboctc.prepare.lhotse", "export_samples_to_lhotse_shar"),
     "iter_lhotse_texts": ("turboctc.prepare.lhotse", "iter_lhotse_texts"),
     "prepare_gigaspeech2_lhotse": ("turboctc.prepare.lhotse", "prepare_gigaspeech2_lhotse"),
+    "adjust_pnc_for_lhotse_cuts": ("turboctc.prepare.lhotse", "adjust_pnc_for_lhotse_cuts"),
     "restore_pnc_for_lhotse_cuts": ("turboctc.prepare.lhotse", "restore_pnc_for_lhotse_cuts"),
     "train_tokenizer_from_lhotse": ("turboctc.prepare.lhotse", "train_tokenizer_from_lhotse"),
     "filter_and_prepare_records": ("turboctc.prepare.gigaspeech2", "filter_and_prepare_records"),
@@ -68,6 +70,8 @@ __all__ = [
     "PncCacheStore",
     "TarAndManifestWriter",
     "TsvLookup",
+    "adjust_pnc_for_lhotse_cuts",
+    "adjust_trailing_period_bias",
     "build_sqlite_tsv_index",
     "convert_manifest_to_lhotse_cuts",
     "convert_tar_shards_to_lhotse_shar",
