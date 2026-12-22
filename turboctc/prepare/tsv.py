@@ -11,21 +11,25 @@ from turboctc.prepare.io_progress import make_progress_bar
 SQLITE_TSV_THRESHOLD_BYTES = 10 * 1024 * 1024
 
 
+def _parse_tsv_line(line: str) -> Optional[Tuple[str, str]]:
+    line = line.rstrip("\r\n")
+    if not line:
+        return None
+    parts = line.split("\t", 1)
+    if len(parts) < 2:
+        return None
+    seg_id = parts[0].strip()
+    return (seg_id, parts[1].strip()) if seg_id else None
+
+
 def parse_tsv_map_file(local_path: str) -> Dict[str, str]:
     """Load `<segment_id>\\t<text>` lines into an in-memory dictionary."""
     mapping: Dict[str, str] = {}
     with open(local_path, "r", encoding="utf-8") as f:
         for line in f:
-            line = line.rstrip("\r\n")
-            if not line:
-                continue
-            parts = line.split("\t", 1)
-            if len(parts) < 2:
-                continue
-            seg_id = parts[0].strip()
-            text = parts[1].strip()
-            if seg_id:
-                mapping[seg_id] = text
+            parsed = _parse_tsv_line(line)
+            if parsed is not None:
+                mapping[parsed[0]] = parsed[1]
     return mapping
 
 
@@ -45,16 +49,9 @@ def build_sqlite_tsv_index(tsv_local_path: str, db_path: str) -> int:
         with open(tsv_local_path, "r", encoding="utf-8") as f:
             for line in f:
                 bytes_since_update += len(line.encode("utf-8"))
-                line = line.rstrip("\r\n")
-                if not line:
-                    continue
-                parts = line.split("\t", 1)
-                if len(parts) < 2:
-                    continue
-                seg_id = parts[0].strip()
-                text = parts[1].strip()
-                if seg_id:
-                    batch.append((seg_id, text))
+                parsed = _parse_tsv_line(line)
+                if parsed is not None:
+                    batch.append(parsed)
                     count += 1
                     if len(batch) >= 50_000:
                         conn.executemany("INSERT OR REPLACE INTO tsv (id, text) VALUES (?, ?)", batch)
