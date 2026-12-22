@@ -143,8 +143,24 @@ def _parse_args() -> argparse.Namespace:
     p_exp.add_argument("--output_dir", type=str, required=True)
     p_exp.add_argument("--split", type=str, default=None)
     p_exp.add_argument("--hf_slice", type=str, default=None)
-    p_exp.add_argument("--yodas_repo", type=str, default="espnet/yodas3.1", help="YODAS v3 HF dataset repo (default: espnet/yodas3.1)")
-    p_exp.add_argument("--yodas_config", type=str, default="id", help="YODAS v3 language config (e.g. 'id', 'en')")
+    p_exp.add_argument(
+        "--yodas_repo",
+        type=str,
+        default="espnet/yodas_owsmv4",
+        help="YODAS OWSM v4 HF dataset repo (default: espnet/yodas_owsmv4)",
+    )
+    p_exp.add_argument(
+        "--yodas_subset",
+        type=str,
+        default="yodas0.10",
+        help="YODAS OWSM v4 subset under dump/raw/ (default: yodas0.10)",
+    )
+    p_exp.add_argument(
+        "--yodas_config",
+        type=str,
+        default="id",
+        help="YODAS OWSM v4 language filter (default: 'id', mapped to 'ind')",
+    )
     p_exp.add_argument("--yodas_require_pnc", action="store_true")
     p_exp.add_argument("--cv_source", choices=["hf", "tsv"], default="hf")
     p_exp.add_argument("--cv_dir", type=str, default=None)
@@ -263,6 +279,7 @@ def _namespace_to_config(args: argparse.Namespace) -> LhotsePrepConfig:
         "split": "split",
         "hf_slice": "hf_slice",
         "yodas_repo": "yodas_repo",
+        "yodas_subset": "yodas_subset",
         "yodas_config": "yodas_config",
         "yodas_require_pnc": "yodas_require_pnc",
         "cv_source": "cv_source",
@@ -431,8 +448,11 @@ def _run_export_hf_shar(cfg: LhotsePrepConfig) -> Dict[str, Any]:
         max_samples=cfg.max_samples,
         hf_slice_spec=cfg.hf_slice,
         yodas_repo=cfg.yodas_repo,
+        yodas_subset=cfg.yodas_subset,
         yodas_config=cfg.yodas_config,
         yodas_require_pnc=cfg.yodas_require_pnc,
+        max_duration_sec=cfg.max_duration_sec,
+        decode_workers=resolve_num_workers(cfg.num_jobs),
         cv_source=cfg.cv_source,
         cv_dir=cfg.cv_dir,
         cv_tsv=cfg.cv_tsv,

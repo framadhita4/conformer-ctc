@@ -337,6 +337,10 @@ def export_samples_to_lhotse_shar(
     eff_batch = 128 if pnc_mode == "none" else max(1024, int(pnc_batch_size) * 8)
     eff_workers = max(1, int(num_workers))
     pool: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(max_workers=eff_workers) if eff_workers > 1 else None
+    start_idx = 0
+    if resume_seen > 0 and hasattr(samples, "skip_initial"):
+        samples.skip_initial(resume_seen)
+        start_idx = resume_seen
     sample_queue, stop_prefetch, prefetch_thread = _start_prefetch_thread(samples)
 
     try:
@@ -356,7 +360,7 @@ def export_samples_to_lhotse_shar(
             )
             prev_closed_shards = 0
             resume_log_every = max(log_every * 10, 5000) if log_every > 0 else 5000
-            for idx, sample in enumerate(_iter_prefetched_queue(sample_queue)):
+            for idx, sample in enumerate(_iter_prefetched_queue(sample_queue), start=start_idx):
                 if idx < resume_seen:
                     if (idx + 1) % resume_log_every == 0 or (idx + 1) == resume_seen:
                         print(
@@ -451,9 +455,12 @@ def _build_hf_sample_iterator(
     split: Optional[str] = None,
     max_samples: Optional[int] = None,
     hf_slice_spec: Optional[str] = None,
-    yodas_repo: str = "espnet/yodas3.1",
+    yodas_repo: str = "espnet/yodas_owsmv4",
+    yodas_subset: str = "yodas0.10",
     yodas_config: str = "id",
     yodas_require_pnc: bool = False,
+    max_duration_sec: float = 25.0,
+    decode_workers: Optional[int] = None,
     cv_source: str = "hf",
     cv_dir: Optional[str] = None,
     cv_tsv: str = "validated.tsv",
@@ -515,17 +522,20 @@ def _build_hf_sample_iterator(
         )
     if src == "yodas":
         resolved_split = split or "train"
-        cfg_tag = yodas_config.split(",")[0].strip()
+        cfg_tag = yodas_config.split(",")[0].strip() or "id"
         return (
             iter_yodas_hf(
                 repo_id=yodas_repo,
                 config_names=yodas_config,
                 split=resolved_split,
+                subset=yodas_subset,
                 require_pnc=yodas_require_pnc,
                 max_samples=max_samples,
+                max_segment_sec=max_duration_sec,
                 hf_slice=hf_slice,
+                decode_workers=decode_workers,
             ),
-            f"yodas3_{cfg_tag}",
+            f"yodas_owsmv4_{cfg_tag}",
         )
     if src == "hf":
         if not hf_dataset or not str(hf_dataset).strip():

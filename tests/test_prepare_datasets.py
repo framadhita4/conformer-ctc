@@ -10,6 +10,7 @@ import tempfile
 import threading
 import types
 from types import SimpleNamespace
+from typing import Tuple
 import unittest
 from unittest import mock
 import wave
@@ -527,77 +528,104 @@ class TestPrepareDatasets(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "datasets<4.0.0"):
                 list(iter_hf_asr_dataset(repo_id="SEACrowd/indspeech_news_lvcsr", split="train"))
 
-    def test_yodas3_1_parquet_metadata_and_tar_slicing(self):
-        import io
-        import json
-        import tarfile
-        import wave
+    def test_yodas_owsmv4_indonesian_lockstep_and_ark_slicing(self):
+        import numpy as np
+        from turboctc.preprocessing.audio import array_to_16k_flac
 
-        def _make_wav_bytes(num_samples: int = 32000, sr: int = 16000) -> bytes:
-            buf = io.BytesIO()
-            with wave.open(buf, "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(sr)
-                wf.writeframes(b"\x01\x00" * num_samples)
-            return buf.getvalue()
+        def _make_kaldi_audio_record(utt_id: str, flac_bytes: bytes) -> Tuple[bytes, int]:
+            prefix = f"{utt_id} ".encode("utf-8")
+            len_bytes = (len(flac_bytes).bit_length() + 7) // 8 or 1
+            header = b"AUDIO" + bytes([len_bytes]) + len(flac_bytes).to_bytes(len_bytes, "little")
+            return prefix + header + flac_bytes, len(prefix)
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            tar_path = os.path.join(tmpdir, "0000.tar")
-            wav_bytes = _make_wav_bytes(32000, 16000)
-            with tarfile.open(tar_path, "w") as tf:
-                info = tarfile.TarInfo("abc123.webm")
-                info.size = len(wav_bytes)
-                tf.addfile(info, io.BytesIO(wav_bytes))
+            ark_path = os.path.join(tmpdir, "data_wav.ark")
+            wav_scp_path = os.path.join(tmpdir, "wav.scp")
+            text_path = os.path.join(tmpdir, "text")
 
-            transcript_segments = json.dumps(
-                [
-                    {"start": 0, "duration": 1000, "text": "Selamat pagi, podcast!"},
-                    {"start": 1000, "duration": 500, "text": "[Musik]"},
-                    {"start": 1200, "duration": 800, "text": "halo dunia baru"},
-                ]
-            )
-            fake_meta_rows = [
-                {"id": "abc123", "shard": "0000", "transcript": transcript_segments},
+            flac_2s = array_to_16k_flac(np.full(32000, 0.05, dtype=np.float32), 16000)
+            flac_28s = array_to_16k_flac(np.full(28 * 16000, 0.05, dtype=np.float32), 16000)
+
+            entries = [
+                (
+                    "aaa_000000000_000002000_ind_asr",
+                    "<ind><asr><0.00> Selamat pagi, podcast!<2.00>",
+                    flac_2s,
+                ),
+                (
+                    "bbb_000000000_000002000_vie_asr",
+                    "<vie><asr><0.00> xin chao cac ban<2.00>",
+                    flac_2s,
+                ),
+                (
+                    "ccc_000000000_000002000_ind_asr",
+                    "<ind><asr><0.00> [Musik]<2.00>",
+                    flac_2s,
+                ),
+                (
+                    "ddd_000000000_000028000_ind_asr",
+                    (
+                        "<ind><asr><0.00> halo dunia baru satu<14.00>"
+                        "<14.10> kabar baik hari ini<22.00>"
+                        "<22.10> selamat sore semua<28.00>"
+                    ),
+                    flac_28s,
+                ),
             ]
-            load_calls = []
 
-            def _fake_load_dataset(*args, **kwargs):
-                load_calls.append((args, kwargs))
-                self.assertNotIn("trust_remote_code", kwargs)
-                return fake_meta_rows
+            wav_lines = []
+            text_lines = []
+            cursor = 0
+            with open(ark_path, "wb") as af:
+                for uid, txt_body, flac_bytes in entries:
+                    rec_bytes, uid_len = _make_kaldi_audio_record(uid, flac_bytes)
+                    af.write(rec_bytes)
+                    wav_lines.append(f"{uid} dump/raw/org/yodas0.00/data/format.1/data_wav.ark:{cursor + uid_len}")
+                    text_lines.append(f"{uid} {txt_body}")
+                    cursor += len(rec_bytes)
 
-            fake_datasets = types.ModuleType("datasets")
-            fake_datasets.load_dataset = _fake_load_dataset
+            with open(wav_scp_path, "w", encoding="utf-8") as wf:
+                wf.write("\n".join(wav_lines) + "\n")
+            with open(text_path, "w", encoding="utf-8") as tf:
+                tf.write("\n".join(text_lines) + "\n")
 
-            class _FakeHfApi:
-                def list_repo_files(self, repo_id, repo_type="dataset", revision="main"):
-                    self.repo_id = repo_id
-                    return [
-                        "data/id/metadata/0000.parquet",
-                        "data/id/audio/0000.tar",
-                    ]
-
+            path_map = {
+                "dump/raw/yodas0.10/wav.scp": wav_scp_path,
+                "dump/raw/yodas0.10/text": text_path,
+                "dump/raw/org/yodas0.00/data/format.1/data_wav.ark": ark_path,
+            }
             fake_hf_hub = types.ModuleType("huggingface_hub")
-            fake_hf_hub.HfApi = _FakeHfApi
-            fake_hf_hub.hf_hub_url = (
-                lambda repo_id, path, repo_type="dataset", revision="main": (
-                    tar_path if path.endswith(".tar") else f"https://hf/{repo_id}/{path}"
+            fake_hf_hub.hf_hub_url = lambda repo_id, path, repo_type="dataset", revision="main": path_map[path]
+
+            with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf_hub}):
+                samples = list(iter_yodas_hf(config_names="id", subset="yodas0.10", max_segment_sec=25.0))
+                self.assertEqual(
+                    [s["id"] for s in samples],
+                    [
+                        "yodas_owsmv4_aaa_000000000_000002000_ind_asr",
+                        "yodas_owsmv4_ddd_000000000_000028000_ind_asr_00",
+                        "yodas_owsmv4_ddd_000000000_000028000_ind_asr_01",
+                    ],
                 )
-            )
+                self.assertEqual(samples[0]["dataset"], "yodas_owsmv4_id")
+                self.assertEqual(samples[0]["audio_ext"], "flac")
+                self.assertAlmostEqual(samples[0]["duration"], 2.0, places=2)
+                self.assertAlmostEqual(samples[1]["duration"], 22.0, places=2)
+                self.assertAlmostEqual(samples[2]["duration"], 5.9, places=2)
 
-            with mock.patch.dict(sys.modules, {"datasets": fake_datasets, "huggingface_hub": fake_hf_hub}):
-                samples = list(iter_yodas_hf(config_names="id", require_pnc=False))
-                self.assertEqual(len(samples), 2)
-                self.assertEqual(samples[0]["id"], "yodas3_abc123_0000")
-                self.assertEqual(samples[0]["dataset"], "yodas3_id")
-                self.assertAlmostEqual(samples[0]["duration"], 1.0, places=2)
-                self.assertEqual(samples[1]["id"], "yodas3_abc123_0002")
-                self.assertAlmostEqual(samples[1]["duration"], 0.8, places=2)
-                self.assertEqual(load_calls[0][0], ("parquet",))
+                pnc_samples = list(
+                    iter_yodas_hf(config_names="id", subset="yodas0.10", require_pnc=True, max_segment_sec=25.0)
+                )
+                self.assertEqual([s["id"] for s in pnc_samples], ["yodas_owsmv4_aaa_000000000_000002000_ind_asr"])
 
-                pnc_samples = list(iter_yodas_hf(config_names="id", require_pnc=True))
-                self.assertEqual([s["id"] for s in pnc_samples], ["yodas3_abc123_0000"])
+                s0 = list(iter_yodas_hf(config_names="id", hf_slice=(0, 2), max_segment_sec=25.0))
+                s1 = list(iter_yodas_hf(config_names="id", hf_slice=(1, 2), max_segment_sec=25.0))
+                self.assertEqual([s["id"] for s in s0], [samples[0]["id"], samples[2]["id"]])
+                self.assertEqual([s["id"] for s in s1], [samples[1]["id"]])
+
+                resumed_it = iter_yodas_hf(config_names="id", max_segment_sec=25.0)
+                resumed_it.skip_initial(2)
+                self.assertEqual([s["id"] for s in resumed_it], [samples[2]["id"]])
 
     def test_open_tar_stream_resumes_http_range_on_mid_stream_drop(self):
         import http.client
@@ -648,61 +676,53 @@ class TestPrepareDatasets(unittest.TestCase):
         self.assertEqual(seen_ranges, [None, f"bytes={split_at}-"])
         self.assertEqual(members, [("sample.txt", payload)])
 
-    def test_yodas3_shard_retries_and_skips_truncated_tar_without_crashing(self):
-        import contextlib
-        import io
-        import json
-        import tarfile
-        import wave
-        from turboctc.prepare.sources import _iter_yodas3_shard_samples
+    def test_fetch_byte_range_resumes_http_partial_and_retries(self):
+        import http.client
+        import urllib.request
+        from turboctc.data.streaming import fetch_byte_range
 
-        def _make_wav_bytes(num_samples: int = 16000, sr: int = 16000) -> bytes:
-            buf = io.BytesIO()
-            with wave.open(buf, "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(sr)
-                wf.writeframes(b"\x01\x00" * num_samples)
-            return buf.getvalue()
+        payload = b"0123456789abcdefghijklmnopqrstuvwxyz"
+        seen_ranges = []
 
-        tar_buf = io.BytesIO()
-        wav_bytes = _make_wav_bytes(16000, 16000)
-        with tarfile.open(fileobj=tar_buf, mode="w") as tf:
-            for key in ("u1", "u2"):
-                info = tarfile.TarInfo(f"{key}.webm")
-                info.size = len(wav_bytes)
-                tf.addfile(info, io.BytesIO(wav_bytes))
-        # Truncate inside the second member so tarfile raises ReadError("unexpected end of data")
-        truncated_bytes = tar_buf.getvalue()[:-10000]
-        shard_meta = {
-            "u1": json.dumps([{"start": 0, "duration": 900, "text": "Selamat pagi dunia"}]),
-            "u2": json.dumps([{"start": 0, "duration": 900, "text": "Halo Jakarta sore"}]),
-        }
+        class _FakeRangeResp:
+            def __init__(self, chunk, total_expected, raise_partial=b""):
+                self._data = chunk
+                self._pos = 0
+                self._raise_partial = raise_partial
+                self.status = 206
+                self.headers = {"Content-Length": str(total_expected)}
 
-        @contextlib.contextmanager
-        def _fake_open_tar_stream(_uri):
-            with tarfile.open(fileobj=io.BytesIO(truncated_bytes), mode="r|*") as tf:
-                yield tf
+            def read(self, size=-1):
+                if self._raise_partial:
+                    part = self._raise_partial
+                    self._raise_partial = b""
+                    raise http.client.IncompleteRead(part)
+                if self._pos >= len(self._data):
+                    return b""
+                end = len(self._data) if size < 0 else self._pos + size
+                out = self._data[self._pos : end]
+                self._pos = end
+                return out
 
-        with mock.patch("turboctc.prepare.sources.open_tar_stream", side_effect=_fake_open_tar_stream), \
-             mock.patch("turboctc.prepare.sources.time.sleep"):
-            with self.assertWarns(RuntimeWarning):
-                samples = list(
-                    _iter_yodas3_shard_samples(
-                        tar_url="https://example.com/0000.tar",
-                        shard_meta=shard_meta,
-                        lang="id",
-                        min_words=2,
-                        require_pnc=False,
-                        slice_idx=0,
-                        num_slices=1,
-                        shard_level_slice=True,
-                        row_counter=[0],
-                    )
-                )
+            def close(self):
+                pass
 
-        # u1 was yielded once (not duplicated across retries), and truncated u2 did not crash
-        self.assertEqual([s["id"] for s in samples], ["yodas3_u1_0000"])
+        def _fake_urlopen(req, timeout=60):
+            range_hdr = req.headers["Range"]
+            seen_ranges.append(range_hdr)
+            bounds = range_hdr.split("=", 1)[1]
+            s_str, e_str = bounds.split("-", 1)
+            s_i, e_i = int(s_str), int(e_str)
+            if len(seen_ranges) == 1:
+                return _FakeRangeResp(b"", e_i - s_i + 1, raise_partial=payload[s_i : s_i + 6])
+            return _FakeRangeResp(payload[s_i : e_i + 1], e_i - s_i + 1)
+
+        with mock.patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen), \
+             mock.patch("turboctc.data.streaming.time.sleep"):
+            got = fetch_byte_range("https://example.com/data_wav.ark", 4, 19)
+
+        self.assertEqual(got, payload[4:20])
+        self.assertEqual(seen_ranges, ["bytes=4-19", "bytes=10-19"])
 
 
 if __name__ == "__main__":

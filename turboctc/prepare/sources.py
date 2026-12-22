@@ -1,16 +1,22 @@
-"""Shared speech corpus iterators (GigaSpeech 2, Common Voice, YODAS v3, generic HF) for Stage 1 prep."""
+"""Shared speech corpus iterators (GigaSpeech 2, Common Voice, YODAS OWSM v4, generic HF) for Stage 1 prep."""
 
-from collections import Counter, deque
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import csv
 import json
 import os
 import re
-import time
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 import warnings
 
-from turboctc.data.streaming import _STREAM_READ_ERRORS, open_tar_stream, resolve_shard_urls
+from turboctc.data.streaming import (
+    _STREAM_READ_ERRORS,
+    fetch_byte_range,
+    iter_stream_lines,
+    open_binary_stream,
+    open_tar_stream,
+    resolve_shard_urls,
+)
 from turboctc.prepare.hf_gs2 import build_sample_from_extracted_audio
 from turboctc.prepare.io import cast_hf_audio_column, extract_hf_audio
 from turboctc.prepare.pnc import has_pnc_formatting
@@ -363,353 +369,544 @@ def iter_common_voice_hf(
     yield from _limit_samples(_generate(), max_hours=max_hours, max_samples=max_samples)
 
 
-def _extract_yodas3_transcripts(meta_ds: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
-    return {
-        str(r["id"]): r["transcript"]
-        for r in meta_ds
-        if r.get("id") is not None and r.get("transcript")
-    }
+_DEFAULT_YODAS_OWSMV4_REPO = "espnet/yodas_owsmv4"
+_DEFAULT_YODAS_OWSMV4_SUBSET = "yodas0.10"
+_YODAS_OWSMV4_LANG_ALIASES: Dict[str, str] = {
+    "id": "ind",
+    "id_id": "ind",
+    "ind": "ind",
+    "en": "eng",
+    "eng": "eng",
+    "vi": "vie",
+    "vie": "vie",
+    "ja": "jpn",
+    "jpn": "jpn",
+    "ko": "kor",
+    "kor": "kor",
+    "zh": "zho",
+    "zho": "zho",
+    "fr": "fra",
+    "fra": "fra",
+    "de": "deu",
+    "deu": "deu",
+    "es": "spa",
+    "spa": "spa",
+    "pt": "por",
+    "por": "por",
+    "ru": "rus",
+    "rus": "rus",
+    "it": "ita",
+    "ita": "ita",
+    "tr": "tur",
+    "tur": "tur",
+    "nl": "nld",
+    "nld": "nld",
+    "pl": "pol",
+    "pol": "pol",
+    "uk": "ukr",
+    "ukr": "ukr",
+    "th": "tha",
+    "tha": "tha",
+    "hi": "hin",
+    "hin": "hin",
+    "ar": "ara",
+    "ara": "ara",
+}
+_OWSMV4_SEG_RE = re.compile(r"<([0-9]+(?:\.[0-9]+)?)>\s*([^<]+?)\s*<([0-9]+(?:\.[0-9]+)?)>")
+_OWSMV4_TAG_RE = re.compile(r"<[^>]+>")
 
 
-def _decode_yodas3_member_segments(
-    key: str,
-    segments: List[Any],
-    raw_bytes: bytes,
-    lang: str,
+def _resolve_yodas_owsmv4_lang(cfg_name: str) -> Tuple[str, str]:
+    """Map a YODAS config name (e.g. `'id'`, `'id000'`, `'ind'`) to `(dataset_tag, owsm_lang_code)`."""
+    raw = cfg_name.strip().lower()
+    if raw.endswith("_metadata"):
+        raw = raw[: -len("_metadata")]
+    base = re.sub(r"\d+$", "", raw) or raw
+    owsm_lang = _YODAS_OWSMV4_LANG_ALIASES.get(raw) or _YODAS_OWSMV4_LANG_ALIASES.get(base) or base
+    tag = base if base in _YODAS_OWSMV4_LANG_ALIASES else owsm_lang
+    return tag, owsm_lang
+
+
+def _resolve_yodas_owsmv4_subset_dir(subset: str) -> str:
+    cleaned = str(subset or _DEFAULT_YODAS_OWSMV4_SUBSET).strip().strip("/")
+    if not cleaned:
+        return f"dump/raw/{_DEFAULT_YODAS_OWSMV4_SUBSET}"
+    return cleaned if "/" in cleaned else f"dump/raw/{cleaned}"
+
+
+def _parse_owsmv4_utt_duration(utt_id: str) -> Optional[float]:
+    parts = utt_id.rsplit("_", 4)
+    if len(parts) < 5:
+        return None
+    try:
+        start_ms = int(parts[-4])
+        end_ms = int(parts[-3])
+    except ValueError:
+        return None
+    dur = (end_ms - start_ms) / 1000.0
+    return dur if dur > 0.0 else None
+
+
+def _parse_owsmv4_segments(body: str) -> List[Tuple[float, float, str]]:
+    segs: List[Tuple[float, float, str]] = []
+    for start_s, txt, end_s in _OWSMV4_SEG_RE.findall(body):
+        cleaned = _MULTI_SPACE_RE.sub(" ", txt).strip()
+        if not cleaned:
+            continue
+        start_f = float(start_s)
+        end_f = float(end_s)
+        if end_f > start_f:
+            segs.append((start_f, end_f, cleaned))
+    return segs
+
+
+def _plan_owsmv4_utterance_chunks(
+    utt_id: str,
+    body: str,
+    lang_tag: str,
     min_words: int,
     require_pnc: bool,
-) -> Optional[List[Tuple[int, Dict[str, Any]]]]:
-    """Decode one YODAS v3 audio member and slice clean transcript segments."""
+    max_segment_sec: Optional[float],
+    max_gap_sec: float = 2.0,
+) -> List[Dict[str, Any]]:
+    """Plan clean output chunks for one OWSM v4 utterance before fetching audio bytes."""
+    segments = _parse_owsmv4_segments(body)
+    utt_dur = _parse_owsmv4_utt_duration(utt_id)
+    planned: List[Dict[str, Any]] = []
+
+    if not segments:
+        plain = _MULTI_SPACE_RE.sub(" ", _OWSMV4_TAG_RE.sub(" ", body)).strip()
+        if not plain or not is_yodas_text_clean(plain, min_words=min_words):
+            return []
+        if require_pnc and not has_pnc_formatting(plain):
+            return []
+        if max_segment_sec is not None and utt_dur is not None and utt_dur > max_segment_sec:
+            return []
+        return [
+            {
+                "sub_idx": None,
+                "start_sec": None,
+                "end_sec": None,
+                "text": plain,
+                "est_dur": utt_dur,
+                "lang_tag": lang_tag,
+            }
+        ]
+
+    total_dur = utt_dur if utt_dur is not None else max(e for _, e, _ in segments)
+    if max_segment_sec is None or total_dur <= max_segment_sec:
+        full_text = _MULTI_SPACE_RE.sub(" ", " ".join(t for _, _, t in segments)).strip()
+        if is_yodas_text_clean(full_text, min_words=min_words) and (
+            not require_pnc or has_pnc_formatting(full_text)
+        ):
+            return [
+                {
+                    "sub_idx": None,
+                    "start_sec": None,
+                    "end_sec": None,
+                    "text": full_text,
+                    "est_dur": total_dur,
+                    "lang_tag": lang_tag,
+                }
+            ]
+        return []
+
+    groups: List[Tuple[float, float, List[str]]] = []
+    grp_start, grp_end, grp_texts = segments[0][0], segments[0][1], [segments[0][2]]
+    for s, e, txt in segments[1:]:
+        if (e - grp_start) <= max_segment_sec and (s - grp_end) <= max_gap_sec:
+            grp_end = e
+            grp_texts.append(txt)
+        else:
+            groups.append((grp_start, grp_end, grp_texts))
+            grp_start, grp_end, grp_texts = s, e, [txt]
+    groups.append((grp_start, grp_end, grp_texts))
+
+    for idx, (gs, ge, gtexts) in enumerate(groups):
+        gtext = _MULTI_SPACE_RE.sub(" ", " ".join(gtexts)).strip()
+        if not is_yodas_text_clean(gtext, min_words=min_words):
+            continue
+        if require_pnc and not has_pnc_formatting(gtext):
+            continue
+        planned.append(
+            {
+                "sub_idx": idx,
+                "start_sec": gs,
+                "end_sec": ge,
+                "text": gtext,
+                "est_dur": ge - gs,
+                "lang_tag": lang_tag,
+            }
+        )
+    return planned
+
+
+def _parse_kaldi_ark_record(buf: bytes, rel_offset: int) -> Tuple[Optional[bytes], Optional[int]]:
+    """Extract embedded audio bytes (`AUDIO` or `RIFF` Kaldi ark record) starting at `rel_offset`."""
+    if rel_offset < 0 or rel_offset >= len(buf):
+        return None, None
+    if buf[rel_offset : rel_offset + 5] == b"AUDIO":
+        if rel_offset + 6 > len(buf):
+            return None, None
+        len_bytes = buf[rel_offset + 5]
+        if not (1 <= len_bytes <= 8):
+            return None, None
+        header_len = 6 + len_bytes
+        if rel_offset + header_len > len(buf):
+            return None, None
+        payload_len = int.from_bytes(buf[rel_offset + 6 : rel_offset + header_len], "little")
+        if payload_len <= 0:
+            return None, None
+        total_needed = header_len + payload_len
+        if rel_offset + total_needed <= len(buf):
+            return buf[rel_offset + header_len : rel_offset + total_needed], total_needed
+        return None, total_needed
+    if buf[rel_offset : rel_offset + 4] == b"RIFF":
+        if rel_offset + 8 > len(buf):
+            return None, None
+        payload_len = int.from_bytes(buf[rel_offset + 4 : rel_offset + 8], "little") + 8
+        if payload_len <= 8:
+            return None, None
+        if rel_offset + payload_len <= len(buf):
+            return buf[rel_offset : rel_offset + payload_len], payload_len
+        return None, payload_len
+    return None, None
+
+
+def _build_owsmv4_sample_from_raw(
+    utt_id: str,
+    raw_audio: bytes,
+    chunks: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Convert raw Kaldi ark audio bytes and planned text chunks into canonical sample dicts."""
+    if not raw_audio or not chunks:
+        return []
+
+    if len(chunks) == 1 and chunks[0]["sub_idx"] is None:
+        ch = chunks[0]
+        sr, channels, probed_dur = probe_audio_bytes_info(raw_audio)
+        if sr is not None and sr > 0 and probed_dur is not None and probed_dur > 0.0:
+            ext = "wav" if raw_audio[:4] == b"RIFF" else "flac"
+            return [
+                {
+                    "id": f"yodas_owsmv4_{utt_id}",
+                    "dataset": f"yodas_owsmv4_{ch['lang_tag']}",
+                    "text": ch["text"],
+                    "duration": float(probed_dur),
+                    "audio_bytes": raw_audio,
+                    "audio_ext": ext,
+                    "sample_rate": int(sr),
+                    "channels": int(channels or 1),
+                }
+            ]
+        try:
+            arr, sr_dec, dur_dec = decode_audio_to_float32_mono(raw_audio)
+        except Exception:
+            return []
+        if dur_dec <= 0.0 or len(arr) == 0:
+            return []
+        mono_16k = arr if sr_dec == 16000 else resample_audio_array_mono(arr, sr_dec, target_sr=16000)
+        return [
+            {
+                "id": f"yodas_owsmv4_{utt_id}",
+                "dataset": f"yodas_owsmv4_{ch['lang_tag']}",
+                "text": ch["text"],
+                "duration": float(len(mono_16k) / 16000.0),
+                "audio_array": mono_16k,
+                "sample_rate": 16000,
+            }
+        ]
+
     try:
-        arr, sr, _ = decode_audio_to_float32_mono(raw_bytes)
+        arr, sr_dec, _ = decode_audio_to_float32_mono(raw_audio)
     except Exception:
-        return None
-    mono_16k = arr if sr == 16000 else resample_audio_array_mono(arr, sr, target_sr=16000)
+        return []
+    mono_16k = arr if sr_dec == 16000 else resample_audio_array_mono(arr, sr_dec, target_sr=16000)
     if len(mono_16k) == 0:
-        return None
+        return []
 
-    out: List[Tuple[int, Dict[str, Any]]] = []
-    for seg_idx, seg in enumerate(segments):
-        if not isinstance(seg, dict):
-            continue
-        text = str(seg.get("text") or "").strip()
-        if not is_yodas_text_clean(text, min_words=min_words):
-            continue
-        if require_pnc and not has_pnc_formatting(text):
-            continue
-
-        start_ms = float(seg.get("start") or 0.0)
-        dur_ms = float(seg.get("duration") or 0.0)
-        if dur_ms <= 0.0:
-            continue
-        start_i = max(0, int(round((start_ms / 1000.0) * 16000.0)))
-        end_i = min(len(mono_16k), int(round(((start_ms + dur_ms) / 1000.0) * 16000.0)))
+    out: List[Dict[str, Any]] = []
+    for ch in chunks:
+        start_i = max(0, int(round(float(ch["start_sec"]) * 16000.0)))
+        end_i = min(len(mono_16k), int(round(float(ch["end_sec"]) * 16000.0)))
         seg_wav = mono_16k[start_i:end_i]
         if len(seg_wav) == 0:
             continue
-
+        sub_tag = f"_{int(ch['sub_idx']):02d}" if ch["sub_idx"] is not None else ""
         out.append(
-            (
-                seg_idx,
-                {
-                    "id": f"yodas3_{key}_{seg_idx:04d}",
-                    "dataset": f"yodas3_{lang}",
-                    "text": text,
-                    "duration": float(len(seg_wav) / 16000.0),
-                    "audio_array": seg_wav,
-                    "sample_rate": 16000,
-                },
-            )
+            {
+                "id": f"yodas_owsmv4_{utt_id}{sub_tag}",
+                "dataset": f"yodas_owsmv4_{ch['lang_tag']}",
+                "text": ch["text"],
+                "duration": float(len(seg_wav) / 16000.0),
+                "audio_array": seg_wav,
+                "sample_rate": 16000,
+            }
         )
     return out
 
 
-def _yield_decoded_yodas3_member(
-    decoded: Optional[List[Tuple[int, Dict[str, Any]]]],
-    segments: List[Any],
-    slice_idx: int,
-    num_slices: int,
-    shard_level_slice: bool,
-    row_counter: List[int],
-) -> Iterator[Dict[str, Any]]:
-    if decoded is None:
-        return
-    if shard_level_slice or num_slices <= 1:
-        for seg_idx, seg in enumerate(segments):
-            if isinstance(seg, dict):
-                row_counter[0] += 1
-        for _, sample in decoded:
-            yield sample
-        return
-
-    by_idx = dict(decoded)
-    for seg_idx, seg in enumerate(segments):
-        if not isinstance(seg, dict):
-            continue
-        keep = (row_counter[0] % num_slices) == slice_idx
-        row_counter[0] += 1
-        if keep and seg_idx in by_idx:
-            yield by_idx[seg_idx]
-
-
-def _iter_yodas3_shard_samples(
-    tar_url: str,
-    shard_meta: Dict[str, Any],
-    lang: str,
-    min_words: int,
-    require_pnc: bool,
-    slice_idx: int,
-    num_slices: int,
-    shard_level_slice: bool,
-    row_counter: List[int],
-    decode_workers: Optional[int] = None,
-) -> Iterator[Dict[str, Any]]:
-    """Stream segment dicts from one YODAS v3 `.tar` shard."""
-    is_remote = "://" in tar_url
-    max_attempts = 3 if is_remote else 1
-    completed_keys = set()
-    workers = max(1, int(decode_workers)) if decode_workers is not None else min(8, max(1, os.cpu_count() or 4))
-    max_in_flight = max(2, workers * 2)
-
-    for attempt in range(max_attempts):
-        try:
-            with open_tar_stream(tar_url) as archive:
-                if workers <= 1:
-                    for member in archive:
-                        if not member.isfile():
-                            continue
-                        key = os.path.splitext(os.path.basename(member.name))[0]
-                        if key in completed_keys:
-                            continue
-                        raw_transcript = shard_meta.get(key)
-                        if not raw_transcript:
-                            continue
-                        try:
-                            segments = json.loads(raw_transcript) if isinstance(raw_transcript, str) else raw_transcript
-                        except Exception:
-                            continue
-                        if not isinstance(segments, list) or not segments:
-                            continue
-
-                        fobj = archive.extractfile(member)
-                        if fobj is None:
-                            continue
-                        raw_bytes = fobj.read()
-                        if not raw_bytes:
-                            continue
-
-                        decoded = _decode_yodas3_member_segments(
-                            key=key,
-                            segments=segments,
-                            raw_bytes=raw_bytes,
-                            lang=lang,
-                            min_words=min_words,
-                            require_pnc=require_pnc,
-                        )
-                        yield from _yield_decoded_yodas3_member(
-                            decoded=decoded,
-                            segments=segments,
-                            slice_idx=slice_idx,
-                            num_slices=num_slices,
-                            shard_level_slice=shard_level_slice,
-                            row_counter=row_counter,
-                        )
-                        completed_keys.add(key)
-                    return
-
-                in_flight: deque = deque()
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    try:
-                        for member in archive:
-                            if not member.isfile():
-                                continue
-                            key = os.path.splitext(os.path.basename(member.name))[0]
-                            if key in completed_keys:
-                                continue
-                            raw_transcript = shard_meta.get(key)
-                            if not raw_transcript:
-                                continue
-                            try:
-                                segments = json.loads(raw_transcript) if isinstance(raw_transcript, str) else raw_transcript
-                            except Exception:
-                                continue
-                            if not isinstance(segments, list) or not segments:
-                                continue
-
-                            fobj = archive.extractfile(member)
-                            if fobj is None:
-                                continue
-                            raw_bytes = fobj.read()
-                            if not raw_bytes:
-                                continue
-
-                            fut = pool.submit(
-                                _decode_yodas3_member_segments,
-                                key,
-                                segments,
-                                raw_bytes,
-                                lang,
-                                min_words,
-                                require_pnc,
-                            )
-                            in_flight.append((key, segments, fut))
-                            if len(in_flight) >= max_in_flight:
-                                done_key, done_segs, done_fut = in_flight.popleft()
-                                yield from _yield_decoded_yodas3_member(
-                                    decoded=done_fut.result(),
-                                    segments=done_segs,
-                                    slice_idx=slice_idx,
-                                    num_slices=num_slices,
-                                    shard_level_slice=shard_level_slice,
-                                    row_counter=row_counter,
-                                )
-                                completed_keys.add(done_key)
-                    except _STREAM_READ_ERRORS:
-                        while in_flight:
-                            done_key, done_segs, done_fut = in_flight.popleft()
-                            yield from _yield_decoded_yodas3_member(
-                                decoded=done_fut.result(),
-                                segments=done_segs,
-                                slice_idx=slice_idx,
-                                num_slices=num_slices,
-                                shard_level_slice=shard_level_slice,
-                                row_counter=row_counter,
-                            )
-                            completed_keys.add(done_key)
-                        raise
-
-                    while in_flight:
-                        done_key, done_segs, done_fut = in_flight.popleft()
-                        yield from _yield_decoded_yodas3_member(
-                            decoded=done_fut.result(),
-                            segments=done_segs,
-                            slice_idx=slice_idx,
-                            num_slices=num_slices,
-                            shard_level_slice=shard_level_slice,
-                            row_counter=row_counter,
-                        )
-                        completed_keys.add(done_key)
-            return
-        except _STREAM_READ_ERRORS as exc:
-            if attempt + 1 < max_attempts:
-                time.sleep(min(2.0 * (attempt + 1), 10.0))
-                continue
-            warnings.warn(
-                f"Skipping remainder of truncated/corrupt YODAS shard '{tar_url}' "
-                f"after {max_attempts} attempt(s): {exc}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            return
-
-
-def _iter_yodas3_samples(
+def _fetch_owsmv4_window(
     repo_id: str,
-    lang: str,
-    split: str = "train",
-    min_words: int = 2,
-    require_pnc: bool = False,
-    hf_slice: Optional[Tuple[int, int]] = None,
-    streaming: bool = True,
-    decode_workers: Optional[int] = None,
-) -> Iterator[Dict[str, Any]]:
-    """Stream YODAS v3 (`espnet/yodas3.1`) Parquet metadata + WebDataset `.tar` audio shards."""
-    from datasets import load_dataset
-    from huggingface_hub import HfApi, hf_hub_url
+    ark_rel_path: str,
+    win_items: List[Tuple[int, str, int, List[Dict[str, Any]]]],
+    tail_pad_bytes: int = 1024 * 1024,
+) -> List[Tuple[int, Dict[str, Any]]]:
+    """Fetch one coalesced byte window from a `data_wav.ark` file and decode matching samples."""
+    from huggingface_hub import hf_hub_url
 
-    repo_files = HfApi().list_repo_files(repo_id, repo_type="dataset")
-    audio_prefix = f"data/{lang}/audio/"
-    meta_prefix = f"data/{lang}/metadata/"
+    uri = hf_hub_url(repo_id, ark_rel_path, repo_type="dataset")
+    win_start = win_items[0][2]
+    win_end = win_items[-1][2] + tail_pad_bytes - 1
+    results: List[Tuple[int, Dict[str, Any]]] = []
+    try:
+        buf = fetch_byte_range(uri, win_start, win_end)
+    except _STREAM_READ_ERRORS as exc:
+        warnings.warn(
+            f"Skipping YODAS OWSM v4 window '{ark_rel_path}' [{win_start}:{win_end}]: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return results
 
-    audio_by_shard = {
-        f[len(audio_prefix) : -4]: f
-        for f in repo_files
-        if f.startswith(audio_prefix) and f.endswith(".tar")
-    }
-    meta_by_shard = {
-        f[len(meta_prefix) : -8]: f
-        for f in repo_files
-        if f.startswith(meta_prefix) and f.endswith(".parquet")
-    }
-    if not audio_by_shard:
-        raise FileNotFoundError(
-            f"No `{audio_prefix}*.tar` shards found in `{repo_id}` for language {lang!r}."
+    for order_idx, utt_id, offset, chunks in win_items:
+        rel_off = offset - win_start
+        raw_audio, needed_total = _parse_kaldi_ark_record(buf, rel_off)
+        if raw_audio is None and needed_total is not None and needed_total > 0:
+            try:
+                full_rec = fetch_byte_range(uri, offset, offset + needed_total - 1)
+                raw_audio, _ = _parse_kaldi_ark_record(full_rec, 0)
+            except _STREAM_READ_ERRORS:
+                raw_audio = None
+        if not raw_audio:
+            continue
+        for smp in _build_owsmv4_sample_from_raw(utt_id, raw_audio, chunks):
+            results.append((order_idx, smp))
+    return results
+
+
+def _materialize_owsmv4_batch(
+    batch: List[Tuple[str, str, int, List[Dict[str, Any]]]],
+    repo_id: str,
+    pool: Optional[ThreadPoolExecutor] = None,
+    max_gap_bytes: int = 2 * 1024 * 1024,
+    max_window_bytes: int = 8 * 1024 * 1024,
+) -> List[Dict[str, Any]]:
+    """Coalesce nearby `data_wav.ark` offsets into Range windows and fetch/decode in parallel."""
+    if not batch:
+        return []
+
+    by_ark: Dict[str, List[Tuple[int, str, int, List[Dict[str, Any]]]]] = {}
+    for order_idx, (utt_id, ark_rel_path, offset, chunks) in enumerate(batch):
+        by_ark.setdefault(ark_rel_path, []).append((order_idx, utt_id, offset, chunks))
+
+    windows: List[Tuple[str, List[Tuple[int, str, int, List[Dict[str, Any]]]]]] = []
+    for ark_rel_path, items in by_ark.items():
+        items.sort(key=lambda x: x[2])
+        cur_win: List[Tuple[int, str, int, List[Dict[str, Any]]]] = [items[0]]
+        win_start = items[0][2]
+        prev_off = items[0][2]
+        for it in items[1:]:
+            off = it[2]
+            if (off - prev_off) <= max_gap_bytes and (off - win_start) <= max_window_bytes:
+                cur_win.append(it)
+            else:
+                windows.append((ark_rel_path, cur_win))
+                cur_win = [it]
+                win_start = off
+            prev_off = off
+        windows.append((ark_rel_path, cur_win))
+
+    ordered_samples: List[Tuple[int, Dict[str, Any]]] = []
+    if pool is not None and len(windows) > 1:
+        futs = [pool.submit(_fetch_owsmv4_window, repo_id, ark_path, win_items) for ark_path, win_items in windows]
+        for fut in futs:
+            ordered_samples.extend(fut.result())
+    else:
+        for ark_path, win_items in windows:
+            ordered_samples.extend(_fetch_owsmv4_window(repo_id, ark_path, win_items))
+
+    ordered_samples.sort(key=lambda x: x[0])
+    return [smp for _, smp in ordered_samples]
+
+
+def _next_kaldi_entry(line_iter: Iterator[bytes]) -> Optional[Tuple[bytes, bytes]]:
+    for raw in line_iter:
+        parts = raw.split(None, 1)
+        if len(parts) == 2:
+            return parts[0], parts[1]
+    return None
+
+
+class _YodasOwsmV4Iterator:
+    """Streaming iterator over `espnet/yodas_owsmv4` (`wav.scp` + `text` + Range-fetched `data_wav.ark`)."""
+
+    def __init__(
+        self,
+        repo_id: str = _DEFAULT_YODAS_OWSMV4_REPO,
+        config_names: Union[str, Sequence[str]] = ("id",),
+        subset: str = _DEFAULT_YODAS_OWSMV4_SUBSET,
+        min_words: int = 2,
+        require_pnc: bool = False,
+        max_hours: Optional[float] = None,
+        max_samples: Optional[int] = None,
+        max_segment_sec: Optional[float] = 25.0,
+        hf_slice: Optional[Tuple[int, int]] = None,
+        decode_workers: Optional[int] = None,
+        batch_size: int = 128,
+    ) -> None:
+        raw_configs = config_names.split(",") if isinstance(config_names, str) else config_names
+        configs = [str(c).strip() for c in raw_configs if str(c).strip()]
+        if not configs:
+            raise ValueError("Provide at least one YODAS language config (e.g. 'id').")
+
+        self.repo_id = repo_id
+        self.subset_dir = _resolve_yodas_owsmv4_subset_dir(subset)
+        self.min_words = min_words
+        self.require_pnc = require_pnc
+        self.max_hours = max_hours
+        self.max_samples = max_samples
+        self.max_segment_sec = max_segment_sec
+        self.hf_slice = hf_slice
+        self.decode_workers = decode_workers
+        self.batch_size = max(1, int(batch_size))
+        self._skip_remaining = 0
+        self._iter: Optional[Iterator[Dict[str, Any]]] = None
+
+        self.suffix_to_tag: Dict[bytes, str] = {}
+        for cfg_name in configs:
+            tag, owsm_lang = _resolve_yodas_owsmv4_lang(cfg_name)
+            self.suffix_to_tag[f"_{owsm_lang}_asr".encode("ascii")] = tag
+        self.target_suffixes = tuple(self.suffix_to_tag.keys())
+
+    def skip_initial(self, count: int) -> None:
+        """Skip `count` initial output samples before fetching `data_wav.ark` audio bytes."""
+        self._skip_remaining = max(0, int(count))
+
+    def __iter__(self) -> Iterator[Dict[str, Any]]:
+        return self
+
+    def __next__(self) -> Dict[str, Any]:
+        if self._iter is None:
+            self._iter = _limit_samples(
+                self._generate(),
+                max_hours=self.max_hours,
+                max_samples=self.max_samples,
+            )
+        return next(self._iter)
+
+    def _generate(self) -> Iterator[Dict[str, Any]]:
+        from huggingface_hub import hf_hub_url
+
+        wav_url = hf_hub_url(self.repo_id, f"{self.subset_dir}/wav.scp", repo_type="dataset")
+        text_url = hf_hub_url(self.repo_id, f"{self.subset_dir}/text", repo_type="dataset")
+        slice_idx, num_slices = self.hf_slice if self.hf_slice is not None else (0, 1)
+        workers = (
+            max(1, int(self.decode_workers))
+            if self.decode_workers is not None
+            else min(8, max(1, os.cpu_count() or 4))
         )
 
-    paired_shards = sorted(set(audio_by_shard) & set(meta_by_shard))
-    all_shards = paired_shards or sorted(audio_by_shard)
-    slice_idx, num_slices = hf_slice if hf_slice is not None else (0, 1)
-    shard_level_slice = num_slices > 1 and len(all_shards) >= num_slices
-
-    global_meta: Optional[Dict[str, Any]] = None
-    if not paired_shards:
-        meta_ds = load_dataset(repo_id, f"{lang}_metadata", split=split, streaming=streaming)
-        global_meta = _extract_yodas3_transcripts(meta_ds)
-
-    row_counter = [0]
-    for s_idx, shard_key in enumerate(all_shards):
-        if shard_level_slice and (s_idx % num_slices) != slice_idx:
-            continue
-
-        if paired_shards:
-            meta_url = hf_hub_url(repo_id, meta_by_shard[shard_key], repo_type="dataset")
-            meta_ds = load_dataset("parquet", data_files=meta_url, split="train", streaming=True)
-            shard_meta = _extract_yodas3_transcripts(meta_ds)
-        else:
-            assert global_meta is not None
-            shard_meta = global_meta
-
-        if not shard_meta:
-            continue
-
-        tar_url = hf_hub_url(repo_id, audio_by_shard[shard_key], repo_type="dataset")
-        yield from _iter_yodas3_shard_samples(
-            tar_url=tar_url,
-            shard_meta=shard_meta,
-            lang=lang,
-            min_words=min_words,
-            require_pnc=require_pnc,
-            slice_idx=slice_idx,
-            num_slices=num_slices,
-            shard_level_slice=shard_level_slice,
-            row_counter=row_counter,
-            decode_workers=decode_workers,
+        planned_idx = 0
+        eff_batch_size = (
+            min(self.batch_size, max(1, int(self.max_samples)))
+            if self.max_samples is not None
+            else self.batch_size
         )
+        batch: List[Tuple[str, str, int, List[Dict[str, Any]]]] = []
+        pool: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+        try:
+            with open_binary_stream(wav_url) as wav_stream, open_binary_stream(text_url) as text_stream:
+                wav_lines = iter_stream_lines(wav_stream)
+                text_lines = iter_stream_lines(text_stream)
+                w_entry = _next_kaldi_entry(wav_lines)
+                t_entry = _next_kaldi_entry(text_lines)
+
+                while w_entry is not None and t_entry is not None:
+                    w_uid_b, w_val_b = w_entry
+                    t_uid_b, t_val_b = t_entry
+
+                    if w_uid_b == t_uid_b:
+                        if w_uid_b.endswith(self.target_suffixes):
+                            lang_tag = next(
+                                tag for sfx, tag in self.suffix_to_tag.items() if w_uid_b.endswith(sfx)
+                            )
+                            utt_id = w_uid_b.decode("utf-8", errors="replace")
+                            ark_spec = w_val_b.decode("utf-8", errors="replace").strip()
+                            body = t_val_b.decode("utf-8", errors="replace")
+                            if ":" in ark_spec:
+                                ark_rel_path, off_str = ark_spec.rsplit(":", 1)
+                                try:
+                                    offset = int(off_str)
+                                except ValueError:
+                                    offset = -1
+                                if offset >= 0:
+                                    planned = _plan_owsmv4_utterance_chunks(
+                                        utt_id=utt_id,
+                                        body=body,
+                                        lang_tag=lang_tag,
+                                        min_words=self.min_words,
+                                        require_pnc=self.require_pnc,
+                                        max_segment_sec=self.max_segment_sec,
+                                    )
+                                    kept_chunks: List[Dict[str, Any]] = []
+                                    for ch in planned:
+                                        keep_slice = (num_slices <= 1) or ((planned_idx % num_slices) == slice_idx)
+                                        planned_idx += 1
+                                        if not keep_slice:
+                                            continue
+                                        if self._skip_remaining > 0:
+                                            self._skip_remaining -= 1
+                                            continue
+                                        kept_chunks.append(ch)
+                                    if kept_chunks:
+                                        batch.append((utt_id, ark_rel_path, offset, kept_chunks))
+                                        if len(batch) >= eff_batch_size:
+                                            yield from _materialize_owsmv4_batch(batch, self.repo_id, pool=pool)
+                                            batch.clear()
+                        w_entry = _next_kaldi_entry(wav_lines)
+                        t_entry = _next_kaldi_entry(text_lines)
+                    elif w_uid_b < t_uid_b:
+                        w_entry = _next_kaldi_entry(wav_lines)
+                    else:
+                        t_entry = _next_kaldi_entry(text_lines)
+
+            if batch:
+                yield from _materialize_owsmv4_batch(batch, self.repo_id, pool=pool)
+                batch.clear()
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
 
 
 def iter_yodas_hf(
-    repo_id: str = "espnet/yodas3.1",
+    repo_id: str = _DEFAULT_YODAS_OWSMV4_REPO,
     config_names: Union[str, Sequence[str]] = ("id",),
     split: str = "train",
+    subset: str = _DEFAULT_YODAS_OWSMV4_SUBSET,
     min_words: int = 2,
     require_pnc: bool = False,
     max_hours: Optional[float] = None,
     max_samples: Optional[int] = None,
+    max_segment_sec: Optional[float] = 25.0,
     hf_slice: Optional[Tuple[int, int]] = None,
     streaming: bool = True,
     decode_workers: Optional[int] = None,
 ) -> Iterator[Dict[str, Any]]:
-    """Stream speech utterances from Hugging Face YODAS v3 (`espnet/yodas3.1`, e.g. `id`, `en`)."""
-    raw_configs = config_names.split(",") if isinstance(config_names, str) else config_names
-    configs = [str(c).strip() for c in raw_configs if str(c).strip()]
-    if not configs:
-        raise ValueError("Provide at least one YODAS v3 language config (e.g. 'id').")
-
-    def _generate() -> Iterator[Dict[str, Any]]:
-        for cfg_name in configs:
-            lang = cfg_name[: -len("_metadata")] if cfg_name.endswith("_metadata") else cfg_name
-            yield from _iter_yodas3_samples(
-                repo_id=repo_id,
-                lang=lang,
-                split=split,
-                min_words=min_words,
-                require_pnc=require_pnc,
-                hf_slice=hf_slice,
-                streaming=streaming,
-                decode_workers=decode_workers,
-            )
-
-    yield from _limit_samples(_generate(), max_hours=max_hours, max_samples=max_samples)
+    """Stream speech utterances from Hugging Face YODAS OWSM v4 (`espnet/yodas_owsmv4`, `yodas0.10`, e.g. `id`)."""
+    del split, streaming
+    return _YodasOwsmV4Iterator(
+        repo_id=repo_id,
+        config_names=config_names,
+        subset=subset,
+        min_words=min_words,
+        require_pnc=require_pnc,
+        max_hours=max_hours,
+        max_samples=max_samples,
+        max_segment_sec=max_segment_sec,
+        hf_slice=hf_slice,
+        decode_workers=decode_workers,
+    )
 
 
 def _resolve_hf_row_text(row: Dict[str, Any], text_column: Optional[str]) -> str:

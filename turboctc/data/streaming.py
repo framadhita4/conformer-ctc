@@ -176,6 +176,131 @@ class _ResumableHTTPStream:
 
 
 @contextlib.contextmanager
+def open_binary_stream(uri: str, timeout: float = 60.0, max_retries: int = 5):
+    """Open a local or HTTP/HTTPS binary file stream with Range resume on mid-stream drops."""
+    if "://" in uri:
+        stream = _ResumableHTTPStream(uri, timeout=timeout, max_retries=max_retries)
+        try:
+            yield stream
+        finally:
+            stream.close()
+    else:
+        with open(uri, "rb") as f:
+            yield f
+
+
+def iter_stream_lines(stream: Any, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
+    """Yield newline-stripped lines (`bytes`) from a binary `.read(n)` stream."""
+    rem = b""
+    while True:
+        chunk = stream.read(chunk_size)
+        if not chunk:
+            if rem:
+                yield rem.rstrip(b"\r\n")
+            return
+        data = rem + chunk
+        lines = data.split(b"\n")
+        rem = lines.pop()
+        for line in lines:
+            yield line.rstrip(b"\r")
+
+
+def fetch_byte_range(
+    uri: str,
+    start: int,
+    end: int,
+    timeout: float = 60.0,
+    max_retries: int = 5,
+) -> bytes:
+    """Fetch inclusive byte range `[start, end]` from a local file or HTTP/HTTPS URI with retries."""
+    if start < 0 or end < start:
+        raise ValueError(f"Invalid byte range [{start}, {end}]")
+
+    if "://" not in uri:
+        with open(uri, "rb") as f:
+            f.seek(start)
+            return f.read(end - start + 1)
+
+    import urllib.error
+    import urllib.request
+
+    cur = start
+    chunks: List[bytes] = []
+    attempt = 0
+
+    while cur <= end:
+        req = urllib.request.Request(uri, headers={"Range": f"bytes={cur}-{end}"})
+        try:
+            resp = urllib.request.urlopen(req, timeout=float(timeout))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416:
+                break
+            if exc.code in _ResumableHTTPStream._NON_RETRYABLE_HTTP_CODES or attempt >= max_retries:
+                raise
+            attempt += 1
+            time.sleep(min(0.5 * (2 ** (attempt - 1)), 8.0))
+            continue
+        except (OSError, http.client.HTTPException, urllib.error.URLError):
+            if attempt >= max_retries:
+                raise
+            attempt += 1
+            time.sleep(min(0.5 * (2 ** (attempt - 1)), 8.0))
+            continue
+
+        resp_headers = getattr(resp, "headers", None)
+        raw_len = resp_headers.get("Content-Length") if resp_headers is not None else None
+        expected_len = int(str(raw_len).strip()) if (raw_len is not None and str(raw_len).strip().isdigit()) else None
+        if getattr(resp, "status", None) == 200 and cur > 0:
+            resp.close()
+            raise OSError(f"HTTP server ignored Range header at byte {cur} for {uri}")
+
+        read_this_resp = 0
+        try:
+            while cur <= end:
+                want = min(262144, end - cur + 1)
+                part = resp.read(want)
+                if not part:
+                    break
+                chunks.append(part)
+                cur += len(part)
+                read_this_resp += len(part)
+        except http.client.IncompleteRead as exc:
+            if exc.partial:
+                take = exc.partial[: end - cur + 1]
+                chunks.append(take)
+                cur += len(take)
+                read_this_resp += len(take)
+            if cur <= end:
+                if attempt >= max_retries:
+                    raise
+                attempt += 1
+                time.sleep(min(0.5 * (2 ** (attempt - 1)), 8.0))
+                continue
+        except (OSError, http.client.HTTPException, urllib.error.URLError):
+            if attempt >= max_retries:
+                raise
+            attempt += 1
+            time.sleep(min(0.5 * (2 ** (attempt - 1)), 8.0))
+            continue
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+        if cur > end:
+            break
+        if expected_len is None or read_this_resp >= expected_len:
+            break
+        if attempt >= max_retries:
+            raise EOFError(f"HTTP range stream interrupted at byte {cur}/{end} for {uri}")
+        attempt += 1
+        time.sleep(min(0.5 * (2 ** (attempt - 1)), 8.0))
+
+    return b"".join(chunks)
+
+
+@contextlib.contextmanager
 def open_tar_stream(uri: str):
     """Open a local or HTTP/HTTPS `.tar` stream safely as a context manager."""
     if "://" in uri:

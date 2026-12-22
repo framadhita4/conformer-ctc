@@ -258,8 +258,9 @@ Sumber: [hydra_config.py](file:///home/framadhita/Documents/Projects/personal/co
 | `lhotse.text_mode`               | `str`             | `"lowercase"`                                | Mode normalisasi (`"lowercase"` atau `"pnc"`).                            |
 | `lhotse.numbers_to_words`        | `bool`            | `True`                                       | Konversi digit ke kata terbilang Indonesia.                               |
 | `lhotse.source`                  | `str`             | `"gs2"`                                      | Sumber Hugging Face untuk `export-hf-shar` (`"gs2"`, `"cv"`, `"yodas"`, `"hf"`). |
-| `lhotse.yodas_repo`              | `str`             | `"espnet/yodas3.1"`                          | Repo dataset YODAS v3 di Hugging Face (`"espnet/yodas3.1"`).            |
-| `lhotse.yodas_config`            | `str`             | `"id"`                                       | Konfigurasi bahasa YODAS v3 (`"id"`, `"en"`, dll.).                      |
+| `lhotse.yodas_repo`              | `str`             | `"espnet/yodas_owsmv4"`                      | Repo dataset YODAS OWSM v4 di Hugging Face (`"espnet/yodas_owsmv4"`). |
+| `lhotse.yodas_subset`            | `str`             | `"yodas0.10"`                                | Subset YODAS OWSM v4 di bawah `dump/raw/` (`"yodas0.10"`).             |
+| `lhotse.yodas_config`            | `str`             | `"id"`                                       | Filter bahasa YODAS OWSM v4 (`"id"` dipetakan ke `"ind"`).              |
 | `lhotse.hf_dataset`              | `Optional[str]`   | `None`                                       | Repo dataset HF untuk `source="hf"` (mis. `"google/fleurs"`).             |
 | `lhotse.hf_config`               | `Optional[str]`   | `None`                                       | Config/subset dataset HF untuk `source="hf"` (mis. `"id_id"`).            |
 | `lhotse.hf_text_column`          | `Optional[str]`   | `None`                                       | Nama kolom transkrip untuk `source="hf"` (otomatis jika `null`).          |
@@ -421,7 +422,7 @@ _\*Isi salah satu dari `--cuts`, `--supervisions`, atau `--shar_dir` (mendukung 
 
 #### Subcommand `export-hf-shar`
 
-Mengekspor langsung dari Hugging Face (`gs2`, `cv`, `yodas`, `hf`) ke direktori Lhotse Shar terpisah (`--source`, `--output_dir`, `--yodas_repo`, `--yodas_config`, `--yodas_require_pnc`, `--cv_source`, `--hf_dataset`, `--hf_config`, `--hf_text_column`, `--hf_audio_column`, `--hf_dataset_name`, `--hf_trust_remote_code`, `--hf_no_streaming`, `--hf_slice`, `--text_mode`, `--no_numbers_to_words`, `--pnc_model`, `--pnc_mode`, `--pnc_cache_db`, `--pnc_batch_size`, `--max_hours`, `--shard_size`), serta mendukung streaming upload & hapus lokal otomatis (`--hf_repo`, `--hf_path_prefix`, `--no_delete_after_upload`, `--keep_cuts_local`, `--max_pending_uploads`, `--shard_offset`). Saat selesai, perintah ini juga mengunggah `shar_index.json` (`shar_index.<offset>.json` jika `--shard_offset > 0`) agar statistik jam untuk temperature balancing langsung terbaca tanpa memindai ulang semua manifest.
+Mengekspor langsung dari Hugging Face (`gs2`, `cv`, `yodas`, `hf`) ke direktori Lhotse Shar terpisah (`--source`, `--output_dir`, `--yodas_repo`, `--yodas_subset`, `--yodas_config`, `--yodas_require_pnc`, `--cv_source`, `--hf_dataset`, `--hf_config`, `--hf_text_column`, `--hf_audio_column`, `--hf_dataset_name`, `--hf_trust_remote_code`, `--hf_no_streaming`, `--hf_slice`, `--text_mode`, `--no_numbers_to_words`, `--pnc_model`, `--pnc_mode`, `--pnc_cache_db`, `--pnc_batch_size`, `--max_hours`, `--shard_size`), serta mendukung streaming upload & hapus lokal otomatis (`--hf_repo`, `--hf_path_prefix`, `--no_delete_after_upload`, `--keep_cuts_local`, `--max_pending_uploads`, `--shard_offset`). Saat selesai, perintah ini juga mengunggah `shar_index.json` (`shar_index.<offset>.json` jika `--shard_offset > 0`) agar statistik jam untuk temperature balancing langsung terbaca tanpa memindai ulang semua manifest.
 
 #### Subcommand `restore-pnc`
 

@@ -100,7 +100,7 @@ python -m turboctc.training.stage1_base --preset indonesian_mini --lhotse_shar_d
 # 1. Proses & streaming upload audio ke HF tanpa model P&C (`--pnc_mode none`)
 python -m turboctc.prepare.lhotse export-hf-shar --source gs2 --split train --output_dir data/shar_pnc/gs2 --hf_repo <USER>/indo-asr-shar --hf_path_prefix gs2 --text_mode pnc --pnc_mode none --num_workers 4 --resume
 python -m turboctc.prepare.lhotse export-hf-shar --source cv --split validated --output_dir data/shar_pnc/cv --hf_repo <USER>/indo-asr-shar --hf_path_prefix cv --text_mode pnc --pnc_mode none
-python -m turboctc.prepare.lhotse export-hf-shar --source yodas --yodas_config id000 --output_dir data/shar_pnc/yodas --hf_repo <USER>/indo-asr-shar --hf_path_prefix yodas --text_mode pnc --pnc_mode none --num_workers 4 --resume
+python -m turboctc.prepare.lhotse export-hf-shar --source yodas --yodas_config id --output_dir data/shar_pnc/yodas --hf_repo <USER>/indo-asr-shar --hf_path_prefix yodas --text_mode pnc --pnc_mode none --num_workers 4 --resume
 
 # 2. Restorasi P&C + normalisasi transkrip langsung dari `hf://`
 python -m turboctc.prepare.lhotse restore-pnc --shar_dir hf://<USER>/indo-asr-shar/gs2 --pnc_mode always --pnc_cache_db data/shar_pnc/gs2_pnc.sqlite --pnc_batch_size 128
