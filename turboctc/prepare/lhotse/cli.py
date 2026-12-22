@@ -143,8 +143,8 @@ def _parse_args() -> argparse.Namespace:
     p_tok.add_argument("--text_mode", choices=["lowercase", "pnc"], default="lowercase")
     p_tok.add_argument("--no_numbers_to_words", action="store_true")
 
-    p_exp = sub.add_parser("export-hf-shar", help="Stream gs2/cv/yodas/hf directly into separate Lhotse Shar shards")
-    p_exp.add_argument("--source", choices=["gs2", "cv", "yodas", "hf"], required=True)
+    p_exp = sub.add_parser("export-hf-shar", help="Stream gs2/cv/yodas/lemas/hf directly into separate Lhotse Shar shards")
+    p_exp.add_argument("--source", choices=["gs2", "cv", "yodas", "lemas", "hf"], required=True)
     p_exp.add_argument("--output_dir", type=str, required=True)
     p_exp.add_argument("--split", type=str, default=None)
     p_exp.add_argument("--hf_slice", type=str, default=None)
@@ -167,6 +167,18 @@ def _parse_args() -> argparse.Namespace:
         help="YODAS OWSM v4 language filter (default: 'id', mapped to 'ind')",
     )
     p_exp.add_argument("--yodas_require_pnc", action="store_true")
+    p_exp.add_argument(
+        "--lemas_repo",
+        type=str,
+        default="LEMAS-Project/LEMAS-Dataset-train",
+        help="LEMAS HF dataset repo (default: LEMAS-Project/LEMAS-Dataset-train)",
+    )
+    p_exp.add_argument(
+        "--lemas_config",
+        type=str,
+        default="id",
+        help="LEMAS language directory under <split>/ (default: 'id')",
+    )
     p_exp.add_argument("--cv_source", choices=["hf", "tsv"], default="hf")
     p_exp.add_argument("--cv_dir", type=str, default=None)
     p_exp.add_argument("--cv_tsv", type=str, default="validated.tsv")
@@ -309,6 +321,8 @@ def _namespace_to_config(args: argparse.Namespace) -> LhotsePrepConfig:
         "yodas_subset": "yodas_subset",
         "yodas_config": "yodas_config",
         "yodas_require_pnc": "yodas_require_pnc",
+        "lemas_repo": "lemas_repo",
+        "lemas_config": "lemas_config",
         "cv_source": "cv_source",
         "cv_dir": "cv_dir",
         "cv_tsv": "cv_tsv",
@@ -483,6 +497,8 @@ def _run_export_hf_shar(cfg: LhotsePrepConfig) -> Dict[str, Any]:
         yodas_subset=cfg.yodas_subset,
         yodas_config=cfg.yodas_config,
         yodas_require_pnc=cfg.yodas_require_pnc,
+        lemas_repo=cfg.lemas_repo,
+        lemas_config=cfg.lemas_config,
         max_duration_sec=cfg.max_duration_sec,
         decode_workers=resolve_num_workers(cfg.num_jobs),
         cv_source=cfg.cv_source,

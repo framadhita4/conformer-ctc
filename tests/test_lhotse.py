@@ -2496,6 +2496,146 @@ class TestLhotseIntegration(unittest.TestCase):
             self.assertEqual(cuts[0].supervisions[0].text, "Podcast tech Jakarta dua ribu dua puluh enam.")
             self.assertEqual(cuts[0].custom["dataset"], "fleurs_id")
 
+    def test_cli_export_hf_shar_lemas_paired_tar_jsonl(self):
+        import contextlib
+        import io
+        import json
+        import sys
+        import tarfile
+        import types
+        import wave
+        from turboctc.prepare.lhotse import cli as lhotse_cli
+        from turboctc.prepare.sources import _match_lemas_shard_pairs, iter_lemas_hf
+
+        def _make_wav_bytes(sr: int = 16000, seconds: float = 1.0) -> bytes:
+            buf = io.BytesIO()
+            samples = np.zeros(int(sr * seconds), dtype=np.int16)
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(samples.tobytes())
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_files = [
+                "train/en/en000.jsonl",
+                "train/en/en000.tar.gz",
+                "train/id/id000.jsonl",
+                "train/id/id000.tar.gz",
+                "train/id/id001.jsonl",
+                "train/id/id001.tar.gz",
+                "train/id/id002.jsonl",  # unmatched, should be ignored
+            ]
+            self.assertEqual(
+                _match_lemas_shard_pairs(repo_files, split="train", config_name="id"),
+                [
+                    ("train/id/id000.jsonl", "train/id/id000.tar.gz"),
+                    ("train/id/id001.jsonl", "train/id/id001.tar.gz"),
+                ],
+            )
+
+            wav_bytes = _make_wav_bytes(16000, 1.0)
+            for idx, (stem, entries) in enumerate(
+                [
+                    (
+                        "id000",
+                        [
+                            {
+                                "key": "id_train_553-18-2",
+                                "audio": "id000/553-18-2.wav",
+                                "dur": 1.0,
+                                "txt": "MELAKUKAN KOMUNIKASI KEMBALI",
+                            },
+                            {
+                                "key": "id_train_empty",
+                                "audio": "id000/empty.wav",
+                                "dur": 1.0,
+                                "txt": "   ",
+                            },
+                            {
+                                "key": "id_train_missing_tar",
+                                "audio": "id000/missing.wav",
+                                "dur": 1.0,
+                                "txt": "TIDAK ADA DI TAR",
+                            },
+                        ],
+                    ),
+                    (
+                        "id001",
+                        [
+                            {
+                                "key": "id_train_900-1-1",
+                                "audio": "id001/900-1-1.wav",
+                                "dur": 1.0,
+                                "txt": "KETERANGAN PARA SAKSI",
+                            }
+                        ],
+                    ),
+                ]
+            ):
+                shard_dir = os.path.join(tmpdir, "train", "id")
+                os.makedirs(shard_dir, exist_ok=True)
+                jpath = os.path.join(shard_dir, f"{stem}.jsonl")
+                with open(jpath, "w", encoding="utf-8") as jf:
+                    for row in entries:
+                        jf.write(json.dumps(row) + "\n")
+                tpath = os.path.join(shard_dir, f"{stem}.tar.gz")
+                with tarfile.open(tpath, "w:gz") as tf:
+                    if idx == 0:
+                        info = tarfile.TarInfo(name="./id000/553-18-2.wav")
+                        info.size = len(wav_bytes)
+                        tf.addfile(info, io.BytesIO(wav_bytes))
+                    else:
+                        info = tarfile.TarInfo(name="id001/900-1-1.wav")
+                        info.size = len(wav_bytes)
+                        tf.addfile(info, io.BytesIO(wav_bytes))
+
+            class _FakeHfApi:
+                def list_repo_files(self, repo_id, repo_type="dataset"):
+                    return repo_files
+
+            fake_hf = types.ModuleType("huggingface_hub")
+            fake_hf.HfApi = _FakeHfApi
+            fake_hf.hf_hub_url = lambda repo_id, filename, repo_type="dataset": os.path.join(tmpdir, filename)
+
+            with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf}):
+                sliced = list(iter_lemas_hf(hf_slice=(1, 2)))
+                self.assertEqual([s["id"] for s in sliced], ["lemas_id_id_train_900-1-1"])
+
+                skipped = iter_lemas_hf()
+                skipped.skip_initial(1)
+                self.assertEqual([s["id"] for s in skipped], ["lemas_id_id_train_900-1-1"])
+
+                out_dir = os.path.join(tmpdir, "lemas_shar")
+                buf = io.StringIO()
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "turboctc.prepare.lhotse",
+                        "export-hf-shar",
+                        "--source",
+                        "lemas",
+                        "--lemas_config",
+                        "id",
+                        "--split",
+                        "train",
+                        "--output_dir",
+                        out_dir,
+                        "--text_mode",
+                        "lowercase",
+                    ],
+                ), contextlib.redirect_stdout(buf):
+                    lhotse_cli.main()
+                payload = json.loads(buf.getvalue().strip())
+                self.assertEqual(payload["kept_cuts"], 2)
+                cuts = sorted(load_lhotse_cuts(shar_dir=out_dir), key=lambda c: c.id)
+                self.assertEqual([c.id for c in cuts], ["lemas_id_id_train_553-18-2", "lemas_id_id_train_900-1-1"])
+                self.assertEqual(cuts[0].supervisions[0].text, "melakukan komunikasi kembali")
+                self.assertEqual(cuts[0].custom["dataset"], "lemas_id")
+                self.assertAlmostEqual(cuts[0].duration, 1.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

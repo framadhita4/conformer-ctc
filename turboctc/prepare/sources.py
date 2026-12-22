@@ -995,3 +995,227 @@ def iter_hf_asr_dataset(
             yield build_sample_from_extracted_audio(utt_id, resolved_dataset, text, audio_info)
 
     yield from _limit_samples(_generate(), max_hours=max_hours, max_samples=max_samples)
+
+
+_DEFAULT_LEMAS_REPO = "LEMAS-Project/LEMAS-Dataset-train"
+
+
+def _normalize_archive_relpath(path: str) -> str:
+    cleaned = str(path or "").replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
+
+
+def _match_lemas_shard_pairs(
+    repo_files: Sequence[str],
+    split: str = "train",
+    config_name: str = "id",
+) -> List[Tuple[str, str]]:
+    """Pair `<stem>.jsonl` and `<stem>.tar.gz`/`.tgz`/`.tar` files under `<split>/<config_name>/`."""
+    prefix = f"{split.strip('/')}/{config_name.strip('/')}/".lower()
+    jsonl_by_stem: Dict[str, str] = {}
+    tar_by_stem: Dict[str, str] = {}
+    tar_exts = (".tar.gz", ".tgz", ".tar")
+
+    for rel in repo_files:
+        norm = _normalize_archive_relpath(rel)
+        low = norm.lower()
+        if not low.startswith(prefix):
+            continue
+        if low.endswith(".jsonl"):
+            jsonl_by_stem[low[:-6]] = rel
+            continue
+        for ext in tar_exts:
+            if low.endswith(ext):
+                stem = low[: -len(ext)]
+                # Prefer .tar.gz over .tgz/.tar if duplicates ever exist.
+                if stem not in tar_by_stem or ext == ".tar.gz":
+                    tar_by_stem[stem] = rel
+                break
+
+    common_stems = sorted(set(jsonl_by_stem) & set(tar_by_stem))
+    return [(jsonl_by_stem[stem], tar_by_stem[stem]) for stem in common_stems]
+
+
+def _load_lemas_shard_metadata(jsonl_url: str) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Optional[Dict[str, Any]]]]:
+    """Stream one LEMAS `.jsonl` shard into relative-path and unambiguous-basename lookup dicts."""
+    meta_by_path: Dict[str, Dict[str, Any]] = {}
+    meta_by_name: Dict[str, Optional[Dict[str, Any]]] = {}
+
+    with open_binary_stream(jsonl_url) as stream:
+        for raw_line in iter_stream_lines(stream):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            audio_rel = _normalize_archive_relpath(str(obj.get("audio") or ""))
+            text = str(obj.get("txt") or obj.get("text") or "").strip()
+            if not audio_rel or not text:
+                continue
+            meta_by_path[audio_rel] = obj
+            base = os.path.basename(audio_rel)
+            if base in meta_by_name:
+                meta_by_name[base] = None
+            else:
+                meta_by_name[base] = obj
+    return meta_by_path, meta_by_name
+
+
+class _LemasHfIterator:
+    """Streaming iterator over paired `.jsonl` + `.tar.gz` shards in `LEMAS-Project/LEMAS-Dataset-train`."""
+
+    def __init__(
+        self,
+        repo_id: str = _DEFAULT_LEMAS_REPO,
+        config_name: str = "id",
+        split: str = "train",
+        dataset_name: Optional[str] = None,
+        max_hours: Optional[float] = None,
+        max_samples: Optional[int] = None,
+        hf_slice: Optional[Tuple[int, int]] = None,
+    ) -> None:
+        self.repo_id = repo_id
+        self.config_name = config_name.strip() or "id"
+        self.split = split.strip() or "train"
+        self.dataset_name = (
+            dataset_name.strip()
+            if isinstance(dataset_name, str) and dataset_name.strip()
+            else _sanitize_dataset_tag(f"lemas_{self.config_name}")
+        )
+        self.max_hours = max_hours
+        self.max_samples = max_samples
+        self.hf_slice = hf_slice
+        self._skip_remaining = 0
+        self._iter: Optional[Iterator[Dict[str, Any]]] = None
+
+    def skip_initial(self, count: int) -> None:
+        """Skip `count` initial yielded samples without decoding audio bytes."""
+        self._skip_remaining = max(0, int(count))
+
+    def __iter__(self) -> Iterator[Dict[str, Any]]:
+        return self
+
+    def __next__(self) -> Dict[str, Any]:
+        if self._iter is None:
+            self._iter = _limit_samples(
+                self._generate(),
+                max_hours=self.max_hours,
+                max_samples=self.max_samples,
+            )
+        return next(self._iter)
+
+    def _generate(self) -> Iterator[Dict[str, Any]]:
+        from huggingface_hub import HfApi, hf_hub_url
+
+        repo_files = HfApi().list_repo_files(self.repo_id, repo_type="dataset")
+        pairs = _match_lemas_shard_pairs(repo_files, split=self.split, config_name=self.config_name)
+        if not pairs:
+            raise FileNotFoundError(
+                f"No paired .jsonl/.tar.gz shards found in '{self.repo_id}' "
+                f"under '{self.split}/{self.config_name}/'."
+            )
+
+        slice_idx, num_slices = self.hf_slice if self.hf_slice is not None else (0, 1)
+        sliced_pairs = [
+            pair for idx, pair in enumerate(pairs) if num_slices <= 1 or (idx % num_slices) == slice_idx
+        ]
+        prefix = _sanitize_dataset_tag(self.dataset_name)
+
+        for jsonl_rel, tar_rel in sliced_pairs:
+            jsonl_url = hf_hub_url(self.repo_id, jsonl_rel, repo_type="dataset")
+            tar_url = hf_hub_url(self.repo_id, tar_rel, repo_type="dataset")
+            try:
+                meta_by_path, meta_by_name = _load_lemas_shard_metadata(jsonl_url)
+            except _STREAM_READ_ERRORS as exc:
+                warnings.warn(
+                    f"Skipping LEMAS metadata shard '{jsonl_rel}': {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
+            if not meta_by_path:
+                continue
+
+            try:
+                with open_tar_stream(tar_url) as tf:
+                    for member in tf:
+                        if not member.isfile():
+                            continue
+                        norm_name = _normalize_archive_relpath(member.name)
+                        meta = meta_by_path.get(norm_name)
+                        if meta is None:
+                            meta = meta_by_name.get(os.path.basename(norm_name))
+                        if meta is None:
+                            continue
+
+                        ext = os.path.splitext(norm_name)[1].lower()
+                        if ext not in AUDIO_EXT_SET:
+                            continue
+
+                        if self._skip_remaining > 0:
+                            self._skip_remaining -= 1
+                            continue
+
+                        fobj = tf.extractfile(member)
+                        if fobj is None:
+                            continue
+                        raw_audio = fobj.read()
+                        if not raw_audio:
+                            continue
+
+                        raw_key = str(
+                            meta.get("key")
+                            or os.path.splitext(os.path.basename(norm_name))[0]
+                        ).strip().replace("/", "_")
+                        utt_id = raw_key if raw_key.startswith(f"{prefix}_") else f"{prefix}_{raw_key}"
+                        text = str(meta.get("txt") or meta.get("text") or "").strip()
+                        raw_dur = meta.get("dur")
+                        dur: Optional[float] = None
+                        if raw_dur is not None:
+                            try:
+                                parsed_dur = float(raw_dur)
+                                if parsed_dur > 0.0:
+                                    dur = parsed_dur
+                            except (TypeError, ValueError):
+                                dur = None
+
+                        yield {
+                            "id": utt_id,
+                            "dataset": self.dataset_name,
+                            "text": text,
+                            "duration": dur,
+                            "audio_bytes": raw_audio,
+                            "audio_ext": ext.lstrip("."),
+                        }
+            except _STREAM_READ_ERRORS as exc:
+                warnings.warn(
+                    f"Interrupted while streaming LEMAS tar shard '{tar_rel}': {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
+
+
+def iter_lemas_hf(
+    repo_id: str = _DEFAULT_LEMAS_REPO,
+    config_name: str = "id",
+    split: str = "train",
+    dataset_name: Optional[str] = None,
+    max_hours: Optional[float] = None,
+    max_samples: Optional[int] = None,
+    hf_slice: Optional[Tuple[int, int]] = None,
+) -> Iterator[Dict[str, Any]]:
+    """Stream paired `.jsonl` + `.tar.gz` utterances for a language subset (e.g. `id`) from LEMAS on Hugging Face."""
+    return _LemasHfIterator(
+        repo_id=repo_id,
+        config_name=config_name,
+        split=split,
+        dataset_name=dataset_name,
+        max_hours=max_hours,
+        max_samples=max_samples,
+        hf_slice=hf_slice,
+    )

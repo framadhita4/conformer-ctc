@@ -459,6 +459,8 @@ def _build_hf_sample_iterator(
     yodas_subset: str = "yodas0.10",
     yodas_config: str = "id",
     yodas_require_pnc: bool = False,
+    lemas_repo: str = "LEMAS-Project/LEMAS-Dataset-train",
+    lemas_config: str = "id",
     max_duration_sec: float = 25.0,
     decode_workers: Optional[int] = None,
     cv_source: str = "hf",
@@ -482,6 +484,7 @@ def _build_hf_sample_iterator(
         iter_common_voice_hf,
         iter_common_voice_tsv,
         iter_hf_asr_dataset,
+        iter_lemas_hf,
         iter_yodas_hf,
     )
 
@@ -537,6 +540,25 @@ def _build_hf_sample_iterator(
             ),
             f"yodas_owsmv4_{cfg_tag}",
         )
+    if src == "lemas":
+        resolved_split = split or "train"
+        cfg_clean = lemas_config.strip() or "id"
+        ds_tag = (
+            hf_dataset_name.strip()
+            if isinstance(hf_dataset_name, str) and hf_dataset_name.strip()
+            else _sanitize_dataset_tag(f"lemas_{cfg_clean}")
+        )
+        return (
+            iter_lemas_hf(
+                repo_id=lemas_repo,
+                config_name=cfg_clean,
+                split=resolved_split,
+                dataset_name=ds_tag,
+                max_samples=max_samples,
+                hf_slice=hf_slice,
+            ),
+            ds_tag,
+        )
     if src == "hf":
         if not hf_dataset or not str(hf_dataset).strip():
             raise ValueError("`--hf_dataset` (or `lhotse.hf_dataset`) is required when `--source hf`.")
@@ -566,7 +588,7 @@ def _build_hf_sample_iterator(
             ),
             default_ds,
         )
-    raise ValueError(f"Unsupported source {source!r}; expected 'gs2', 'cv', 'yodas', or 'hf'.")
+    raise ValueError(f"Unsupported source {source!r}; expected 'gs2', 'cv', 'yodas', 'lemas', or 'hf'.")
 
 
 def _split_sub_shards(ds_shard: Any) -> List[Any]:

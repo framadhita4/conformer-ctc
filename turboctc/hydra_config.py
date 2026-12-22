@@ -48,10 +48,10 @@ class LhotsePrepConfig:
     max_lines: int = 2_000_000
     num_threads: Optional[int] = None
 
-    # Text normalization, HF Shar export (gs2 / cv / yodas / hf), & Horizon-Labs P&C restoration
+    # Text normalization, HF Shar export (gs2 / cv / yodas / lemas / hf), & Horizon-Labs P&C restoration
     text_mode: str = "lowercase"  # "lowercase" or "pnc"
     numbers_to_words: bool = True
-    source: str = "gs2"  # "gs2", "cv", "yodas", "hf"
+    source: str = "gs2"  # "gs2", "cv", "yodas", "lemas", "hf"
     split: Optional[str] = None
     hf_slice: Optional[str] = None
     max_samples: Optional[int] = None
@@ -59,6 +59,8 @@ class LhotsePrepConfig:
     yodas_subset: str = "yodas0.10"
     yodas_config: str = "id"
     yodas_require_pnc: bool = False
+    lemas_repo: str = "LEMAS-Project/LEMAS-Dataset-train"
+    lemas_config: str = "id"
     cv_source: str = "hf"
     cv_dir: Optional[str] = None
     cv_tsv: str = "validated.tsv"
